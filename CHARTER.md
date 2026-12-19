@@ -1,34 +1,61 @@
-# The goal
+# What success means
 
-A person with an ordinary computer can use the exact open-weight model they selected through a local API, even if the publisher stops hosting it. Other people contribute bounded portions of computers they already own. No single serving machine holds the whole model, no participant can approve its own computation alone, and no operator is indispensable.
+> To democratize frontier open-weight AI by building a secure, anonymous distributed network that turns ordinary computers people already own into shared infrastructure for inference, training, and compute.
 
-These are the fixed requirements for work in this repository. They follow the [published goals](https://permanentunderclass.me/technical/goals-and-limits) and the [recorded product decisions](docs/sources/project.md). Proposed tests and implementations may change. A contributor cannot change success by changing the test.
+**The promise.** If a provider disappears, people should still be able to use powerful open models together. Donating spare capacity should never mean handing a stranger control of your computer. Asking for help should never mean handing a stranger your prompt.
 
-## What counts as success
+This charter governs three parallel research tracks. It fixes outcomes while [the architecture](docs/architecture.md) fixes who is responsible for each decision. The mechanisms and their feasibility remain open. **No track is cleared for release.**
 
-| ID | Requirement | Evidence required before claiming it |
-| --- | --- | --- |
-| G1 | **Real consumer participation.** A four-core x86-64 machine with 8 GB of RAM and no discrete GPU can offer two cores and 2 GB total. No purchase, enclave, datacenter, special cable or separate accelerator is required of this contributor. | Enforce the cap and report exact bytes including guest overhead, runtime, weights, cache and buffers. Trace a nonempty, necessary CPU result from that host into a verified committed generation. Test install, limiting, restart, withdrawal and removal. |
-| G2 | **Exact distributed model.** Primary computation runs on volunteer CPUs, including embedding, first and last blocks, normalization and output projection. The requester tokenizes, samples checked scores and renders locally. | Native publisher revisions and precision of Amazon Ergo-1.0 and Kimi K3.1 Pro, each split across machines. Match publisher behavior and the pinned arithmetic control. Show shards, coverage and no whole-model serving node. GLM-5.3 is a regression case. |
-| G3 | **Address anonymity in both directions.** No account, clear peer IP, public lookup, stable requester identity or direct fallback. Every inter-machine product connection uses full Tor v3 onion circuits, including recovery, discovery, downloads and settlement. | Independent review and egress tests across the entire lifecycle. Fail before disclosure when isolation, Tor or pinned authentication cannot be established. |
-| G4 | **Every accepted computation is checked.** Independent evaluators reproduce all required results and state transitions byte for byte. Default to qualified independent GPU replay of CPU groups. Independent qualified CPUs can cover unsupported paths. | Complete operator graph, independent inputs and weights, deterministic profiles, fault tests and a reviewed selection and collusion argument for the actual protocol. Missing, disputed or inconclusive work cannot advance. |
-| G5 | **Bound the risk honestly.** At most 0.001 probability of complete capture anywhere in one conversation under a stated fixed-coalition assumption of at most 10% of remaining feasible selection weight at every draw. Count setup failures, replacements and cold retries. | Verify the implemented selector against its argument. Disclose the unobservable premise, lineage budget, effects of churn and limits before use. The whole-stage result does not certify grouped replay. |
-| G6 | **No central dependency.** Replace any single participant, including the owner. At least seven independent directory authorities, owner at most one. Three of five independent release signatures. | Remove each operator and its dependencies in turn. A fresh user can verify a release, find shards, pay, run, repair and settle. Test expired, rolled-back and conflicting directories and releases. |
-| G7 | **Private, bounded Monero settlement.** At least two independent usable five-of-seven mints. Pay in Monero only. Preserve issuer separation, blind notes, bounded prepayment and signed acceptance. | Independently review issuance, custody, private claims, reserves, recovery, legal readiness and grouped pricing. Demonstrate conservation and no double charge through retries. No live funds in research. |
-| G8 | **Usable speed and recovery.** For each target model, deliver a correct tested patch in at most ten minutes on a fixed assignment normally taking about five. Include public Tor, checking, tools, retries and payment overhead. | Pair with an equivalent conventional run. Publish all trials, latency distribution, bytes, failures and total cost. Resume exactly when eligible spares, authenticated history and budgets remain. Stop safely otherwise. No token-rate proxy passes this gate. |
+## Guarantees shared across workloads
 
-All eight apply together to a release. Every open-weight architecture remains in scope. Support is earned per revision and modality, including actual media tests for image and voice. Native model identities, task fixtures and acceptable determinism profiles must be frozen before measurement.
+### G1 · Existing hardware does useful work
 
-## Precisely what a user can rely on
+A contributor with four x86-64 CPU cores, 8 GB of RAM and no dedicated GPU can offer two cores and 2 GB total. No purchase, specialized interconnect or hardware enclave is required. Measure peak bytes including runtime, guest overhead, weights, caches and buffers. Show a necessary result from that machine in an accepted job, plus install, limits, restart, withdrawal and removal. Seeding and idle capacity alone do not count.
 
-A peer should learn no network address of another participant from the application connection. The person may still be identifiable. Entry workers can decode token IDs. Intermediate states and scores can expose content to workers and checkers. Timing, payment metadata and identifying text can link activity. A compromised endpoint or an observer of both ends can defeat the intended protection.
+### G3 · Network addresses stay hidden from peers
 
-There is no demonstrated way in this design to keep arbitrary prompts secret from hostile compute owners. Restrict experiments to public data. If a request requires content confidentiality, refuse the remote operation. Show the exposure before the first request. The [security contract](SECURITY.md) specifies what fails closed.
+Use full Tor v3 onion circuits for every inter-machine product connection, including setup, distribution, repair and payment. No account, stable requester identity, direct fallback or public peer lookup. Audit every permitted connection. Refuse on loss of isolation or authentication. Tor has [known limits](SECURITY.md), including correlation by an observer of both ends.
 
-## What can change
+### G9 · One operator cannot reconstruct the prompt
 
-Layer boundaries, block schedules, runtimes, cache layouts, exact encodings and hardware assignments are engineering choices subject to evidence. An alternative return path that projects verified hidden states locally is a separately labeled experiment. The default requester holds no model weights.
+One remote operator must be unable to reconstruct the original prompt from **everything they can observe together**. Count all machines, roles, saved copies, conversations in scope, retries and replacements under their control. Protect derived data too. There is no consent switch to weaken this rule, no prompt reuse for training and no reclassification through a compute job.
 
-Do not replace a necessary CPU contribution with seeding or dummy work. Do not count a fleet of virtual guests as independent homes. The historic 2,048-guest benchmark is a separate scale test. Its guest count is neither a route-size minimum nor a substitute for G1–G8.
+A single remote operator may never run the whole route. Derive the minimum independent operator count for each approved protocol and verify that the actual assignment satisfies its rules. Extra identities and machines prove nothing about ownership. Unknown thresholds or unverified separation block dispatch. [The privacy specification](docs/privacy.md) explains the unmet proof and admission requirements.
 
-If no design satisfies the requirements, publish the limiting assumption and stop that branch. Changes to the goal require a separate, explicit owner decision, preserved prior criteria, revised threat model and new acceptance evidence.
+### G4 · Check every accepted result
+
+Derive the required operations and state changes independently of the worker. Require complete coverage and independent byte-exact replay of logical results and state under an approved arithmetic profile. Qualified independent GPUs normally check groups of CPU assignments. Qualified CPUs can take over to the same standard. A checker must meet G9. Missing, disputed or inconclusive work cannot advance.
+
+### G5 · State the limits of the integrity claim
+
+Across an entire conversation, training run or compute job, bound the probability that a fixed coalition can dictate **any required result or state transition** through complete capture to at most 0.001. Assume the coalition holds at most 10% of residual feasible selection weight at every draw. Count every dependency, failed setup, repair and retry together. Disclose this unobservable assumption. Require a reviewed argument for the actual selector, workload and checker arrangement.
+
+The [earlier bound](experiments/README.md) applies only to replicated whole stages. It proves neither grouped verification nor confidentiality. G9 allows no probability of prompt reconstruction to be traded for speed.
+
+### G6 · No indispensable operator
+
+Remove any one operator, including the project owner, and all of their infrastructure. A new user must still be able to verify a release, find work, pay, run, repair and settle. Require at least seven independent directory authorities with the owner running at most one. Require three of five independent release signatures.
+
+### G7 · Bound spending and custody
+
+Use Monero only for paid work, with at least two independent usable five-of-seven mints. Keep issuer-local blind notes, bounded prepayment, signed acceptance, private claims and refunds. Require independent review of custody, recovery, reserves, liabilities, legal readiness and pricing for each workload. No live funds in research.
+
+## Inference acceptance tests
+
+### G2 · Run the exact distributed model
+
+Evaluate the native publisher revisions and precision of Amazon Ergo-1.0 and Kimi K3.1 Pro, each split across ordinary machines. No serving node holds a whole model. GLM-5.3 is a regression case. Other open-weight architectures and modalities qualify separately on their actual inputs and outputs.
+
+The target keeps primary model arithmetic on volunteer CPUs, including both boundaries, and keeps the text requester weight-free. The requester tokenizes and samples locally. Remote arithmetic must operate on protected representations. The older readable token and score path is restricted to public controls. If private execution needs different placement, record the conflict and seek a separate decision. Never substitute a smaller model, weaker arithmetic or readable data to pass.
+
+### G8 · Finish useful work and survive departures
+
+For each target model, produce a correct tested patch within ten minutes on a frozen coding assignment normally taking about five minutes. Include prompt protection, public Tor, independent verification, tools, retries and payment overhead. Report every paired trial, cost and failure. Resume exactly when authorized history, qualifying replacements and budgets remain. Otherwise stop safely.
+
+## Training and compute acceptance tests
+
+[Training](docs/tracks/training.md) starts with one reproducible update. [Compute](docs/tracks/compute.md) starts with a bounded operation and no uploaded executables. Both must meet the shared guarantees and define their own correctness, isolation, recovery and performance tests before release. Inference benchmarks grant neither track credit. An example or successful pilot cannot authorize a live network.
+
+## Change control
+
+The [previous product decisions](docs/sources/project.md) established the original inference targets. This revision adds training, general compute, mandatory prompt privacy and operator separation. The [decision record](docs/decisions.md) preserves the change. A change to the mission, a guarantee or its acceptance bar needs a separate owner decision. If the goals prove incompatible, publish the constraint and hold release.

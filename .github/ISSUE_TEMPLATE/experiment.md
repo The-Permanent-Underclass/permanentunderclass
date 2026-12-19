@@ -1,21 +1,21 @@
 ---
-name: Experiment
-about: Propose one falsifiable change using a public fixture
+name: Research experiment
+about: Test one claim against a public control
 title: ""
-labels: ""
-assignees: ""
 ---
+
+<!-- Read CONTRIBUTING.md first. Use SECURITY.md for sensitive findings. -->
 
 ## Question
 
-Which work item and goal does this test? What observation would disprove it?
+Which track and charter goal does this address? What would disprove the claim?
 
-## Control and comparison
+## Smallest useful comparison
 
-What stays fixed? What one thing changes? Which public fixture and commands will another contributor use?
+Name the public fixture, the control, one change, the files to add and the exact offline command. Link any dependency. What can start now?
 
-## Acceptance and stop rule
+## Done when
 
-What must pass, what stops the experiment, and what decision depends on it?
-
-Use only coarse aggregates. Report security-sensitive findings privately.
+- [ ] Another contributor can reproduce the expected observation.
+- [ ] A specified failure is detected before any result is accepted.
+- [ ] The limits of the evidence and any new operator observations are recorded.

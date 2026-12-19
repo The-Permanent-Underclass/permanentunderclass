@@ -5,11 +5,12 @@ Fleet bins count distinct machines by usable memory. No machine IDs or routes.
 """
 
 import argparse
-import json
 from itertools import accumulate, combinations
 from pathlib import Path
 
-EXAMPLE = Path(__file__).resolve().parent / "experiments" / "placement.json"
+from .fixtures import load_fixture
+
+EXAMPLE = Path(__file__).with_name("placement.json")
 FIELDS = {
     "layer_mib", "allowed_cuts", "max_layers", "workspace_mib",
     "kv_mib_per_layer", "replicas", "spares_per_stage", "fleet",
@@ -80,27 +81,12 @@ def plan(case):
     return None
 
 
-def unique_keys(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return obj
-
-
-def load_case(path):
-    with path.open("rb") as source:
-        raw = source.read(131073)
-    if len(raw) > 131072:
-        raise ValueError("input exceeds 128 KiB")
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", type=Path, nargs="?", default=EXAMPLE)
     args = parser.parse_args()
     try:
-        case = load_case(args.case)
+        case = load_fixture(args.case)
         rows = plan(case)
     except (ValueError, OSError, RecursionError) as error:
         parser.error(str(error))

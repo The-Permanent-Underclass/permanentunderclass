@@ -1,15 +1,19 @@
-## Claim
+## Change
 
-Work item and goal IDs, one variable changed, and the result that would disprove the claim.
+Refs #<!-- issue number, leave the issue open until independent reproduction -->
 
-## Evidence
+Which track and question? Describe one change and what it demonstrates.
 
-Control, exact commands, revision, public fixtures, result scope and failures. Link the result record for measurements.
+## How to check
 
-## Review
+Give the revision, exact commands, public inputs, expected and observed result, and a case that must fail. Link any measurement record. For docs, show the reader path you checked.
 
-- [ ] I ran `python check.py` and the affected experiment.
-- [ ] I included the failure case and described rollback.
-- [ ] I checked identity exposure, verification, recovery, payment and resource limits.
-- [ ] I checked provenance, notices and the diff for sensitive data.
-- [ ] I identified what still needs independent reproduction or review.
+## Limits and review
+
+What remains unproven? What could one operator see across machines, roles and retries? Note any change to resource limits, integrity, recovery or payment. Link any required decision.
+
+- [ ] I ran `python check.py` and checked the relevant example or documentation.
+- [ ] I reviewed the diff, source permissions and notices. No sensitive data is included.
+- [ ] I described how to reproduce the change independently and how to back it out.
+
+<!-- Reviewer instructions are in GOVERNANCE.md. Sensitive reports go through SECURITY.md. -->

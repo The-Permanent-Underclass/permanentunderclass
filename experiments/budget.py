@@ -1,12 +1,13 @@
 """Offline arithmetic for the historical replicated-stage protocol only."""
 
 import argparse
-import json
 from fractions import Fraction
 from math import comb
 from pathlib import Path
 
-DEFAULT = Path(__file__).parent / "experiments" / "routes.json"
+from .fixtures import load_fixture
+
+DEFAULT = Path(__file__).with_name("routes.json")
 MAX_SHARE = Fraction(1, 10)
 TARGET = Fraction(1, 1000)
 
@@ -45,11 +46,11 @@ def main():
     parser.add_argument("scenarios", nargs="?", type=Path, default=DEFAULT)
     args = parser.parse_args()
     try:
-        cases = json.loads(args.scenarios.read_text(encoding="utf-8"))
+        cases = load_fixture(args.scenarios)
         if not isinstance(cases, dict) or not cases:
             raise ValueError("expected a nonempty object of named scenarios")
         results = [(name, estimate(**params)) for name, params in cases.items()]
-    except (OSError, TypeError, ValueError) as error:
+    except (OSError, TypeError, ValueError, RecursionError) as error:
         parser.error(str(error))
 
     print("Illustrations only | whole stages | assumed 10% per draw | target <= 0.001")

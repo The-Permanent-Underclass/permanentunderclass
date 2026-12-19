@@ -1,18 +1,36 @@
-# Run the offline checks
+# Offline experiments
 
 Start at the repository root with an unmodified checkout and Python 3.9 or newer. On Windows substitute `py -3` if needed. No virtual environment or package installation is required.
 
 ```sh
 python check.py
-python budget.py
-python planner.py
+python -m experiments.walkthrough
+python -m experiments.budget
+python -m experiments.planner
 ```
 
 These are deterministic calculations. They send no traffic and load no model. Use a separate path under the ignored `local/` directory for your own inputs. Do not put participant identities or real routes in them.
 
+Both calculators use the same [fixture reader](fixtures.py). Use local UTF-8 JSON up to 128 KiB with unique keys. Each experiment must also validate its own fields, types and limits.
+
+The calculators now live here. The previous root commands `python budget.py` and `python planner.py` are replaced by the module commands above.
+
+## What is a checked step?
+
+[The walkthrough](walkthrough.py) uses fixed public inputs and known answers in one process. Run the first check with `python -m unittest discover -s tests -p test_walkthrough.py`.
+
+| Track | Control | Result |
+| --- | --- | --- |
+| [Inference](../docs/tracks/inference.md) | Reassemble two score ranges in planned order | First maximum at index 2 |
+| [Training](../docs/tracks/training.md) | Check two gradients and apply one update | Weight 1 becomes 2 |
+| [Compute](../docs/tracks/compute.md) | Check two partial sums | Total 8 |
+| Failure | Leave one assignment out | Refuse the result |
+
+This example has no cryptography, separate operators, durable state or transport. The actors are labels in a teaching example. No operator threshold is known. All three tracks share the [privacy requirement](../docs/privacy.md).
+
 ## Can the model fit?
 
-`python planner.py experiments/placement.json` enumerates legal cuts in a synthetic eight-layer model. Each copy reserves the sum of its weights, key/value cache at a fixed context length and a fixed workspace. A larger application must also reserve guest and runtime overhead. Subtract other commitments from available capacity first.
+`python -m experiments.planner experiments/placement.json` enumerates legal cuts in a synthetic eight-layer model. Each copy reserves the sum of its weights, key/value cache at a fixed context length and a fixed workspace. A larger application must also reserve guest and runtime overhead. Subtract other commitments from available capacity first.
 
 | Input | Meaning |
 | --- | --- |
@@ -27,11 +45,11 @@ The example needs four machines per stage. Each four-layer span needs 4,864 MiB,
 
 ## Can the route meet its time and risk budgets?
 
-`python budget.py experiments/routes.json` reproduces the earlier [replicated-stage schedule](https://permanentunderclass.me/technical/inference#decode-step-latency). Inputs are integers. `one_way_ms` is one sequential crossing, not round-trip time. `compute_ms` is the total serial compute cost per step. `accepted_tenths` is the average number of accepted tokens per step times ten. For example, 25 represents 2.5.
+`python -m experiments.budget experiments/routes.json` reproduces the earlier [replicated-stage schedule](https://permanentunderclass.me/technical/inference#decode-step-latency). Inputs are integers. `one_way_ms` is one sequential crossing. Use one-way delay here. `compute_ms` is the total serial compute cost per step. `accepted_tenths` is the average number of accepted tokens per step times ten. For example, 25 represents 2.5.
 
 For S stages and delay d, one client send, S pledge exchanges and S onward sends including the final return take `(1 + 2S) × d`. Add compute once. Divide the accepted tokens by the elapsed seconds. Parallel fanout, equal delay, adequate bandwidth, timely installation and no failures are optimistic assumptions. In reality more replicas and wider drafts can increase step cost.
 
-For uniform replica count R and lifetime draws D per stage, the [published whole-stage bound](https://permanentunderclass.me/technical/anonymity) reduces to `min(1, S × choose(D,R) × 0.1^R)`. Count every possible R-member subset drawn during the conversation. A fixed coalition must control at most 10% of the remaining feasible weight at each draw. The arithmetic never establishes this premise. It cannot certify grouped CPU/GPU execution.
+For uniform replica count R and lifetime draws D per stage, the [published whole-stage bound](https://permanentunderclass.me/technical/anonymity) reduces to `min(1, S × choose(D,R) × 0.1^R)`. Count every possible R-member subset drawn during the conversation. A fixed coalition must control at most 10% of the remaining feasible weight at each draw. The arithmetic never establishes this premise. It cannot certify grouped CPU/GPU execution, independent operators or prompt privacy.
 
 | Eight stages at 100 ms per crossing | Conditional upper bound | Interpretation |
 | --- | ---: | --- |

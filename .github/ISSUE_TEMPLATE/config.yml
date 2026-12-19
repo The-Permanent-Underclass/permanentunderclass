@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security and privacy reporting
+    url: https://github.com/ethan03805/permanentunderclass-network/blob/main/SECURITY.md
+    about: Read how to request a confidential contact. Do not file sensitive details in an issue.

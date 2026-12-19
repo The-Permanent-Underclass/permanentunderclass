@@ -1,6 +1,6 @@
 # Reconcile the Permanent Underclass designs
 
-Use the [public documentation](https://permanentunderclass.me/technical) and the [archived decisions](https://github.com/ethan03805/permanentunderclass/blob/a4ac5c616e894c22d49f1295f2996bee177bab41/docs/spec/decisions.md) as the product baseline for this software effort. The [charter](../../CHARTER.md) restates the requirements here so outside contributors can work without access to private repos. Hardware studies offer useful counterexamples. They do not override this contract.
+Use the [public documentation](https://permanentunderclass.me/technical) and the [archived decisions](https://github.com/ethan03805/permanentunderclass/blob/a4ac5c616e894c22d49f1295f2996bee177bab41/docs/spec/decisions.md) as the historical inference baseline. [D07–D09](../decisions.md) expand the scope and require prompt confidentiality and operator separation. The previous readable paths are public-test controls only. The [charter](../../CHARTER.md) restates the requirements here so outside contributors can work without access to private repos. Hardware studies offer useful counterexamples. They do not override this contract.
 
 ## What survived review
 

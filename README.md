@@ -1,37 +1,40 @@
 # Permanent Underclass
 
-Run a frontier open-weight model across computers people already own. Keep both sides' network addresses hidden from peers, check every result independently, and finish a real coding job fast enough to be useful.
+> To democratize frontier open-weight AI by building a secure, anonymous distributed network that turns ordinary computers people already own into shared infrastructure for inference, training, and compute.
 
-**Design and offline experiments only.** No live network, private prompts, real payments or working integration. The [charter](CHARTER.md) defines success. [Address anonymity has limits](SECURITY.md). Workers can read or reconstruct content.
+A model can be open to download and still be too large for one person to run. We want people to share the work, check each other’s results and keep using the model if a provider disappears.
 
-## The first question
+**Research stage.** The examples run locally on public numbers. There is no live network. No design here has yet shown that a remote operator cannot reconstruct a prompt. Do not send private data.
 
-Can a verified generation step finish in time **even if every computer calculates instantly**? Measure the communication floor before optimizing kernels. In parallel, test whether enough machines can hold the model and whether honest workers can reproduce each other exactly.
+[How it works](docs/architecture.md) · [What must be true](CHARTER.md) · [Find a first issue](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22good+first+issue%22) · [Contribute](CONTRIBUTING.md)
+
+## See the idea in a minute
+
+From the repository root, use Python 3.9 or newer. Once you have a checkout, the examples need no packages, accounts, models or GPU.
 
 ```sh
+python -m experiments.walkthrough
 python check.py
-python budget.py
-python planner.py
 ```
 
-Use Python 3.9 or newer from the repository root. These commands use the standard library, run offline and need no model, GPU, key or account. They check the repo, reproduce the timing and capture arithmetic, and find which layer ranges fit a given mix of computers. All supplied inputs are illustrative.
+Two simulated workers each return part of a result. The example checks both pieces against known answers and shows why a missing piece must stop the job.
 
-## How the pieces fit
+## Three tracks, one rule
 
-| Source | Take | Leave outside the product |
+| Track | What one step produces | Start here |
 | --- | --- | --- |
-| [EXO](docs/sources/exo.md) | Local memory planning, legal layer cuts and parity tests | Full-request broadcast, discovery, distributed collectives across volunteers |
-| [Petals](docs/sources/petals.md) | Balancing consecutive layer ranges, reserving cache, recovering a failed range | Public swarm, fastest-peer selection and open-ended retries |
-| [dfin](docs/sources/dfin.md) | Rust stage runtime, onion transport tests and benchmark harness | Direct modes, readable relays, one hub and client-owned transformer layers |
-| [Permanent Underclass](docs/sources/project.md) | Typed cuts, independent verification, volunteer budgets, directory and payment rules | Transferring a proof or speed result to a different protocol |
+| [Inference](docs/tracks/inference.md) | A checked answer from the model the user chose | [Inference issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+inference%22) |
+| [Training](docs/tracks/training.md) | A checked update to one model version | [Training issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+training%22) |
+| [Compute](docs/tracks/compute.md) | A checked result from a bounded operation | [Compute issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+compute%22) |
 
-**Optimize the work before choosing the people.** A public model plan defines legal work units. Every client follows the same selection rules. Faster machines may change a future plan. They cannot buy a place on a particular user's route by answering first.
+**No one remote operator may run the entire route or reconstruct the user’s prompt.** A person may control many machines. The minimum number of independent operators must follow from a reviewed design. It is unknown today. [Why counting machines fails](docs/privacy.md) · [Shared work](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+shared%22)
 
-## Where to start
+## Where to work
 
-- **Building a component?** Read the [architecture and example transaction](docs/architecture.md), then pick one [work item](docs/roadmap.md).
-- **Testing an assumption?** Start with [the experiment protocol](experiments/README.md) and the [first transport trial](experiments/transport.md).
-- **Reviewing a claim?** Read the [threat model and failure tests](SECURITY.md) and [decision record](docs/decisions.md). Source reviews link to pinned revisions. A few historical references require access, but the experiments are self-contained.
-- **Opening a change?** Follow [the contribution guide](CONTRIBUTING.md). One claim, one controlled change, one reproducible result.
+- **New here?** [Choose an unassigned task](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked), comment with a plan and follow the [short contribution guide](CONTRIBUTING.md).
+- **Designing a component?** Read the [contracts](docs/contracts.md), [decisions](docs/decisions.md) and [roadmap](docs/roadmap.md).
+- **Testing a claim?** Start with the [experiments](experiments/README.md) and [security requirements](SECURITY.md).
 
-Original material in this repository is under the [MIT license](LICENSE). No upstream runtime or model is bundled.
+[How decisions are made](GOVERNANCE.md) · [Conduct](CODE_OF_CONDUCT.md) · [Public-readiness checklist](docs/public-readiness.md)
+
+The project draws on [EXO](docs/sources/exo.md), [Petals](docs/sources/petals.md), [dfin](docs/sources/dfin.md) and [earlier Permanent Underclass work](docs/sources/project.md). No upstream runtime or model ships here. [MIT license](LICENSE).

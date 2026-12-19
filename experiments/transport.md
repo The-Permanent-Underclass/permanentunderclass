@@ -1,12 +1,12 @@
 # T1 · Measure communication without a model
 
-**Question.** How much of the 600-second budget is consumed by messages alone? This is a proposed experiment. The repository currently supplies its [offline comparison](README.md). No transport harness has been built here.
+**Question.** How much of the 600-second budget is consumed by messages alone? This is a proposed experiment. The repository currently supplies its [offline comparison](README.md). All cases here use public synthetic inputs. The readable controls omit protection overhead and cannot qualify a private path. No transport harness has been built here.
 
 ## Build in three changes
 
 1. **In-memory trace.** Implement a deterministic event queue with a virtual clock, fixed public payloads and role-local contexts. Record only aggregate critical-path times and bytes. Start at eight stages, five replicas, one spare draw, 100 ms per one-way transfer, no queue, no serialization and zero compute. Check 17 sequential crossings and 1,700 ms. A same-stage pledge fanout uses R × (R − 1) directed messages per stage. For R = 5 this is 20, even though it consumes only one ideal crossing.
 2. **Local onion harness.** Adapt the isolated [dfin transport tests](../docs/sources/dfin.md) into separate requester, worker and checker processes with public fixtures. Strip direct paths from the candidate transport. Use a dedicated test Tor network and disposable keys. Instrument permitted sockets and attempts at the application boundary. Test failures before moving to multiple machines. Configuration that cannot verify the required Tor protections is ineligible for anonymity evidence.
-3. **Several owned hosts.** Preserve the same frames and state transitions. Separate client timing from worker-local durations with monotonic clocks. Verify role placement without publishing host identifiers. Report physical hosts and emulated roles separately. No real prompts, accounts or funds. No public Tor load generation.
+3. **Several owned hosts.** Preserve the same frames and state transitions. Separate client timing from worker-local durations with monotonic clocks. Verify role placement without publishing host identifiers. Report physical hosts and emulated roles separately. No real prompts, accounts or funds. Independent approval is required before leaving an isolated lab. No public Tor load generation.
 
 ## Freeze the inputs
 

@@ -1,8 +1,8 @@
-import json
 import unittest
 from fractions import Fraction
 
-from budget import DEFAULT, estimate
+from experiments.budget import DEFAULT, estimate
+from experiments.fixtures import load_fixture
 
 
 class BudgetTests(unittest.TestCase):
@@ -44,7 +44,7 @@ class BudgetTests(unittest.TestCase):
                 self.case(**{key: value})
 
     def test_all_examples_parse(self):
-        cases = json.loads(DEFAULT.read_text(encoding="utf-8"))
+        cases = load_fixture(DEFAULT)
         self.assertTrue(cases)
         for case in cases.values():
             estimate(**case)

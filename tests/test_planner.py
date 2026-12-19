@@ -1,12 +1,12 @@
-import json
 import unittest
 
-from planner import EXAMPLE, load_case, plan, unique_keys
+from experiments.fixtures import load_fixture
+from experiments.planner import EXAMPLE, plan
 
 
 class PlacementTests(unittest.TestCase):
     def setUp(self):
-        self.case = load_case(EXAMPLE)
+        self.case = load_fixture(EXAMPLE)
 
     def test_example_uses_small_bins_and_breaks_ties_by_earliest_cut(self):
         expected = [(0, 2, 2560), (2, 4, 2560), (4, 8, 4864)]
@@ -54,8 +54,6 @@ class PlacementTests(unittest.TestCase):
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 plan(dict(self.case, **change))
-        with self.assertRaises(ValueError):
-            json.loads('{"replicas":1,"replicas":3}', object_pairs_hook=unique_keys)
 
 
 if __name__ == "__main__":
