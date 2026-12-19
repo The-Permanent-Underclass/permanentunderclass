@@ -16,9 +16,9 @@
 | Attempts, successes, errors and timeouts | | | |
 | Peak resident memory and bytes transferred | | | |
 | Setup, first response and p50/p95 step time | | | |
-| Verified accepted tokens, discarded work and end-to-end time | | | |
+| Accepted tokens, training examples or checked operations per second | | | |
 | Exactness, missing coverage, invalid commits and privacy checks | | | |
-| Repair, workload outcome and cost per correct answer | | | |
+| Repair, end-to-end time, workload outcome and cost per verified result | | | |
 
 Use “unmeasured” or “inapplicable” with a reason. Never enter zero for an observation you did not make.
 

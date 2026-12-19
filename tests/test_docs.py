@@ -16,7 +16,7 @@ class DocumentationTests(unittest.TestCase):
         (self.root / "README.md").write_text("# Start here\n", encoding="utf-8")
 
     def test_local_paths_and_headings(self):
-        for link in ("../README.md#start-here", "start.md", "#what-now", "#what-now-1"):
+        for link in ("../README.md#start-here", "../", "start.md", "#what-now", "#what-now-1"):
             with self.subTest(link=link):
                 self.assertTrue(valid_link(self.page, link, self.root))
         for link in ("../readme.md", "../../README.md", "#ignored", "#missing", "absent.md",

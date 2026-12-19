@@ -26,7 +26,7 @@ Use `Refs #number` until reproduction is recorded. Close the individual issue af
 | `privacy` in addition | Combined operator visibility, omissions, retries and refusal before disclosure |
 | `decision` in addition | Which agreed rule would change, alternatives, consequences and rollback |
 
-The repository owner currently routes reviews. As maintainers join, delegate one track at a time using reviewed work and explicit consent. Have a backup reviewer before relying on a single person. A person may review another track's work. The author cannot supply independent reproduction.
+The repository owner currently routes reviews. In the private pilot, the owner must approve the second reviewer’s access and check their permissions before sharing the revision. If no eligible reviewer has access, leave the result open with `needs reproduction`. Never export a private patch to obtain a review. As maintainers join, delegate one track at a time using reviewed work and explicit consent. Have a backup reviewer before relying on a single person. A person may review another track's work. The author cannot supply independent reproduction.
 
 **Reviewer note to paste into the PR**
 
@@ -39,6 +39,18 @@ Decision and remaining questions
 ```
 
 Review the actual diff before running unfamiliar code. Use a disposable, unprivileged environment with no credentials or personal data. Do not run an untrusted contribution on a personal runner. Recheck after changes that affect the result. A green workflow cannot establish privacy, operator independence or release readiness.
+
+## When hosted checks are unavailable
+
+Check whether GitHub actually ran the job. A test failure needs investigation. If the runner could not start, keep the hosted status visible. For the private research phase, a second person can inspect the diff, check out the exact PR revision in a clean disposable environment and run the same suite locally.
+
+```sh
+git rev-parse HEAD
+python --version
+python check.py
+```
+
+Record the revision, environment, result and reason for local verification in the review. Exercise the specific failure case too. A new commit needs a new check. Local results cannot override a failing test, replace an independent reviewer or authorize a release. Restore hosted checks and test enforcement before scaling access.
 
 ## Who can decide?
 

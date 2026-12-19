@@ -11,6 +11,12 @@ class FixtureTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "case.json"
 
+    def test_every_included_json_fixture_parses(self):
+        experiments = Path(__file__).resolve().parents[1] / "experiments"
+        for fixture in experiments.rglob("*.json"):
+            with self.subTest(fixture=fixture):
+                load_fixture(fixture)
+
     def test_limit_is_inclusive_and_measured_in_bytes(self):
         self.path.write_bytes(b"{}" + b" " * (MAX_BYTES - 2))
         self.assertEqual(load_fixture(self.path), {})

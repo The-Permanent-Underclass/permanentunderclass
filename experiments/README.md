@@ -17,7 +17,7 @@ The calculators now live here. The previous root commands `python budget.py` and
 
 ## What is a checked step?
 
-[The walkthrough](walkthrough.py) uses fixed public inputs and known answers in one process. Run the first check with `python -m unittest discover -s tests -p test_walkthrough.py`.
+[The walkthrough](walkthrough.py) uses fixed public inputs and known answers in one process. Run the first check with `python check.py tests/test_walkthrough.py`.
 
 | Track | Control | Result |
 | --- | --- | --- |

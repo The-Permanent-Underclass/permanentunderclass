@@ -18,6 +18,8 @@ The [local walkthrough](../experiments/walkthrough.py) demonstrates hand-checked
 
 Finish the [first milestone](https://github.com/ethan03805/permanentunderclass-network/milestone/1) by recording reviewed results and remaining gaps. It confers no release status. A second contributor reproduces the control, a failure and the key finding at an identified revision.
 
+Browse [review files](reviews/) and [closed milestone issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aclosed+milestone%3A%22First+evidence+across+all+three+tracks%22) for findings, failures and the revisions used to reproduce them.
+
 ## Shared work after the first examples
 
 - **Q2 · Protected execution.** After Q1, compare established mechanisms on one fixed public operation. Include the cost of input protection, checking, error handling and recovery. Review the [operator proof and enforcement](privacy.md) independently. A conditional or incomplete construction stays experimental.

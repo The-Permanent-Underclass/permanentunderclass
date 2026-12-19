@@ -4,6 +4,8 @@ Pick a small question, change one thing and make the result easy for someone els
 
 [First issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22good+first+issue%22) · [All available work](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked) · [Results to reproduce](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aopen+label%3A%22needs+reproduction%22) · [Propose a change](https://github.com/ethan03805/permanentunderclass-network/issues/new/choose)
 
+This private pilot is for people the owner has granted access. Maintainers must [review permissions](docs/public-readiness.md) before adding authors or reviewers. Keep private references inside the repository.
+
 ## 1. Run a control
 
 Use a reviewed checkout. Read the [one-page architecture](docs/architecture.md) and run these commands from the repository root with Python 3.9 or newer. On Windows `py -3` also works. No install, API keys, model or GPU needed.
@@ -12,6 +14,10 @@ Use a reviewed checkout. Read the [one-page architecture](docs/architecture.md) 
 python check.py
 python -m experiments.walkthrough
 ```
+
+`python check.py` runs the full offline suite used by CI, including all three example commands and the Markdown checks. If GitHub cannot start a runner, follow the [manual review procedure](GOVERNANCE.md#when-hosted-checks-are-unavailable).
+
+To run one test file, use `python check.py tests/test_walkthrough.py`. A missing or empty test file must fail. Run the full suite before requesting review.
 
 Expect a passing suite, index 2 for inference, weight 2 for training, sum 8 for compute and a refusal when a piece is missing. See the [experiment guide](experiments/README.md) for separate memory and time controls.
 
@@ -29,7 +35,7 @@ Use a branch in an authorized checkout, or a fork when available. Keep one quest
 | --- | --- |
 | Offline experiment | `experiments/<short_name>.py` and `tests/test_<short_name>.py` |
 | Public fixture | A distinct, small JSON file under `experiments/` |
-| Independent review | `docs/reviews/<short-name>.md` |
+| Independent review | [`docs/reviews/<short-name>.md`](docs/reviews/) |
 | Measured result | Copy the [result template](experiments/result-template.md) to `experiments/results/<issue>-<short-name>.md` |
 | Shared design change | Start with a [decision proposal](https://github.com/ethan03805/permanentunderclass-network/issues/new?template=decision.md) and the [decision record](docs/decisions.md) |
 

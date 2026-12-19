@@ -22,10 +22,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run tests and check documentation
+      - name: Check the documentation, unit tests and example commands
         run: python3 check.py
-      - name: Exercise the public examples
-        run: |
-          python3 -m experiments.walkthrough
-          python3 -m experiments.planner
-          python3 -m experiments.budget

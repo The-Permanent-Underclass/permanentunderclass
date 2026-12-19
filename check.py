@@ -1,5 +1,6 @@
 """Run the offline tests and check the repository's Markdown conventions."""
 
+import argparse
 import re
 import sys
 import unittest
@@ -41,7 +42,10 @@ def anchors(source):
 
 def valid_link(source, link, root=ROOT):
     """Check paths and fragments offline. Require pinned GitHub source links."""
-    url = urlsplit(link)
+    try:
+        url = urlsplit(link)
+    except ValueError:
+        return False
     if url.scheme == "https" and url.netloc:
         match = UPSTREAM.match(url.path) if url.hostname == "github.com" else None
         return not match or bool(re.fullmatch("[0-9a-f]{40}", match[1]))
@@ -61,7 +65,9 @@ def valid_link(source, link, root=ROOT):
             target = target / part
             if target.is_symlink() or root not in target.resolve().parents:
                 return False
-    if not target.is_file():
+    if target.is_dir():
+        target = target / "README.md"
+    if not target.is_file() or target.is_symlink():
         return False
     return not url.fragment or (target.suffix == ".md" and unquote(url.fragment) in anchors(target))
 
@@ -88,8 +94,22 @@ def check_docs(root=ROOT):
     return not failures
 
 
-if __name__ == "__main__":
-    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"))
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("test", nargs="?", type=Path, help="one test file, e.g. tests/test_walkthrough.py")
+    requested = parser.parse_args().test
+    pattern = "test_*.py"
+    if requested:
+        if requested.parent != Path("tests") or not re.fullmatch(r"test_\w+\.py", requested.name):
+            parser.error("expected a file named tests/test_<name>.py")
+        pattern = requested.name
+    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern=pattern)
+    if not suite.countTestCases():
+        parser.error(f"no tests found for tests/{pattern}")
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     docs_ok = check_docs()
-    sys.exit(0 if result.testsRun and result.wasSuccessful() and docs_ok else 1)
+    return 0 if result.wasSuccessful() and docs_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
