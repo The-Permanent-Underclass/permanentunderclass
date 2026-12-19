@@ -1,0 +1,13 @@
+{
+  "layer_mib": [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024],
+  "allowed_cuts": [2, 4, 6],
+  "max_layers": 4,
+  "workspace_mib": 256,
+  "kv_mib_per_layer": 128,
+  "replicas": 3,
+  "spares_per_stage": 1,
+  "fleet": [
+    {"available_mib": 5120, "count": 4},
+    {"available_mib": 3072, "count": 8}
+  ]
+}
