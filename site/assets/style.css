@@ -1,0 +1,261 @@
+/* The original locally hosted Plex family and wordmark proportions. */
+@font-face {
+  font-family:"IBM Plex Sans";
+  src:url("/fonts/IBMPlexSans-Light.woff2") format("woff2");
+  font-weight:300;
+  font-display:swap;
+}
+@font-face {
+  font-family:"IBM Plex Sans";
+  src:url("/fonts/IBMPlexSans-Regular.woff2") format("woff2");
+  font-weight:400;
+  font-display:swap;
+}
+@font-face {
+  font-family:"IBM Plex Sans";
+  src:url("/fonts/IBMPlexSans-SemiBold.woff2") format("woff2");
+  font-weight:600;
+  font-display:swap;
+}
+
+:root {
+  color-scheme:dark;
+  --paper:#131614;
+  --ink:#edf1ee;
+  --body:#c9d1cc;
+  --muted:#abb5af;
+  --rule:#364039;
+  --accent:#a6d9bd;
+  --focus:#c4f2d8;
+  --warning:#f1cb9e;
+  --gutter:clamp(1.25rem,6vw,6rem);
+  --space:clamp(3rem,7.5vw,7.5rem);
+  --column-gap:clamp(2.25rem,7vw,7rem);
+}
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+html { -webkit-text-size-adjust:100%; scroll-padding-top:1rem }
+body {
+  margin:0;
+  color:var(--body);
+  background:var(--paper);
+  font:400 1.1rem/1.6 "IBM Plex Sans",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;
+  overflow-wrap:break-word;
+}
+.frame { width:min(100% - 2 * var(--gutter),80rem); margin-inline:auto }
+::selection { background:#a6d9bd; color:#131614 }
+:focus-visible { outline:2px solid var(--focus); outline-offset:5px }
+:where(h1,h2,h3,p,ol,dl,dd) { margin:0 }
+h1,h2,h3 { color:var(--ink); text-wrap:balance; font-weight:300 }
+h1 { font-size:clamp(3.3rem,6.4vw,6.5rem); line-height:1.03; letter-spacing:-.055em }
+h2 { font-size:clamp(2.2rem,3.6vw,3.6rem); line-height:1.09; letter-spacing:-.041em }
+h3 { font-size:clamp(1.38rem,2vw,1.85rem); line-height:1.25; letter-spacing:-.025em }
+p { max-width:60ch; text-wrap:pretty }
+p+p { margin-top:1em }
+a { color:var(--accent); text-decoration-color:#709282; text-underline-offset:.21em; text-decoration-thickness:1px }
+a:hover { color:var(--focus); text-decoration-color:currentColor }
+a,summary { transition:color .16s }
+.skip { position:absolute; top:-10rem; left:var(--gutter); padding:.6rem 1rem; background:var(--paper); z-index:3 }
+.skip:focus { top:1rem }
+.masthead,.footline,nav,.next { display:flex; flex-wrap:wrap; align-items:center }
+.masthead,.footline,.next { justify-content:space-between; gap:1.25rem }
+.masthead { min-height:5.8rem; padding-block:1.5rem; border-bottom:1px solid var(--rule) }
+.wordmark {
+  color:var(--ink);
+  font-size:min(1.0625rem, (100vw - 2.5rem)/10.4);
+  font-weight:600;
+  text-decoration:none;
+  line-height:1;
+}
+.logo { display:inline-block; position:relative; padding-top:.365em; white-space:nowrap }
+.logo::before {
+  content:"";
+  position:absolute;
+  top:0;
+  inset-inline:.074em .039em;
+  border-block-start:calc(6em / 26) solid var(--accent);
+}
+nav { gap:.5rem clamp(1.4rem,2.7vw,2.75rem); font-size:1rem }
+nav a,.footline>a:not(.wordmark) { color:var(--body); text-decoration:none; padding-block:.4rem }
+nav a:hover,nav a[aria-current],.footline>a:hover { color:var(--accent) }
+.footline {
+  padding-block:2.4rem 3.4rem;
+  font-size:.95rem;
+  border-top:1px solid var(--rule);
+}
+.footline>a:not(.wordmark) { color:var(--muted) }
+.footline>a:last-child span { margin-left:.4rem; color:var(--accent) }
+
+/* One headline, one short statement of intent. */
+.opening,.intro,.split,.lab {
+  display:grid;
+  align-items:start;
+  grid-template-columns:minmax(0, 4fr) minmax(0, 5fr);
+  gap:var(--column-gap);
+}
+.opening,.intro { align-items:center; padding-block:clamp(4rem,7.3vw,8rem) }
+.opening { grid-template-columns:minmax(0,2fr) minmax(0,1fr); gap:clamp(2rem,5vw,5rem) }
+.opening h1 {
+  font-size:min(6.8vw,6.25rem);
+  line-height:1.02;
+  text-wrap:initial;
+  margin-left:-.045em;
+}
+.opening em { color:var(--accent); font-style:normal }
+.mission { max-width:37ch }
+.mission .more { margin-top:1rem; font-size:1rem }
+.caption { color:var(--accent); font-size:1rem; font-weight:400; letter-spacing:0; margin-bottom:1rem }
+.mission p { font-size:clamp(1.125rem,1.48vw,1.43rem); line-height:1.48; color:var(--ink); font-weight:300 }
+.intro .summary { max-width:47ch }
+.intro .summary>p:first-child,.lead {
+  color:var(--ink);
+  font-size:clamp(1.32rem,1.9vw,1.75rem);
+  font-weight:300;
+  letter-spacing:-.015em;
+  line-height:1.45;
+}
+.note { font-size:1rem; line-height:1.55; color:var(--muted); margin-top:1.5rem }
+.compact { padding-block:clamp(2.5rem,4.5vw,5rem) }
+
+/* The research tracks and reading pages share a baseline and thin rules. */
+.split,.next { padding-block:var(--space); border-top:1px solid var(--rule) }
+.preface h2,.explanation h2 { margin-bottom:1.5rem }
+.preface p { max-width:39ch }
+.tracks a {
+  display:grid;
+  align-items:baseline;
+  grid-template-columns:1fr auto;
+  column-gap:1rem;
+  text-decoration:none;
+  padding:1.7rem 0 1.8rem;
+}
+.tracks a:first-child { padding-top:0 }
+.tracks a+a { border-top:1px solid var(--rule) }
+.tracks h3 { font-size:clamp(1.85rem,2.6vw,2.7rem); letter-spacing:-.035em }
+.tracks p { color:var(--body); margin-top:.38rem; line-height:1.45 }
+.tracks span { grid-column:2; grid-row:1; font-size:1.8rem; font-weight:300; line-height:1 }
+.tracks a:hover h3 { color:var(--accent) }
+.more,.action { display:inline-flex; gap:1rem; align-items:center; line-height:1.4; text-decoration:none }
+.more { margin-top:1.75rem; text-decoration:underline; text-decoration-color:#749884 }
+.more:hover { text-decoration-color:currentColor }
+.more span,.action span,.tracks span { display:inline-block; transition:transform .2s }
+.more span { font-size:1.25em }
+.action {
+  background:var(--accent);
+  color:var(--paper);
+  padding:.85rem 1.35rem;
+  gap:1.55rem;
+  font-weight:600;
+  font-size:1rem;
+  border-radius:5px;
+  margin-top:2rem;
+}
+.action:hover { background:var(--focus); color:var(--paper) }
+.next { padding-block:clamp(3.5rem,6.25vw,6rem) }
+.next .more { margin:0; font-size:1.17rem }
+.text,.cases,.steps { max-width:38rem }
+.steps { padding:0; list-style:decimal-leading-zero; margin-left:2.8rem }
+.steps li { padding-left:.95rem }
+.steps li::marker { color:var(--accent); font-variant-numeric:tabular-nums; font-size:1rem }
+.steps p,.cases h3+p { margin-top:.68rem }
+.steps li+li,.cases p+h3 { margin-top:2.6rem }
+.cases h3 a { text-decoration:none }
+.cases h3 a:hover { text-decoration:underline }
+.cases h3 a span { font-size:.8em; margin-left:.4rem }
+.contact { font-size:clamp(1rem,2.1vw,1.6rem); overflow-wrap:anywhere }
+.text .lead+p { margin-top:1.75rem }
+
+/* The example is a local calculation. Each input has a plain-text result. */
+.switcher {
+  border-block:1px solid var(--rule);
+  font-size:clamp(1.2rem,2.1vw,1.75rem);
+  font-weight:300;
+  letter-spacing:-.025em;
+  gap:clamp(1.5rem,4vw,4rem);
+}
+.switcher a { padding:1rem 0; position:relative }
+.switcher a[aria-current]::after { content:""; position:absolute; inset:auto 0 -1px; border-bottom:2px solid currentColor }
+.experiment { padding-bottom:var(--space) }
+.lab { padding-top:clamp(2.25rem,3.8vw,3.5rem) }
+.lab:has(.bench[hidden]) { display:block; max-width:38rem }
+.explanation article { scroll-margin-top:9rem }
+.explanation article+article { margin-top:3.75rem }
+.explanation article[hidden]+article { margin-top:0 }
+.explanation h2 { font-size:clamp(2rem,3vw,3rem) }
+details { margin-top:1.55rem }
+summary { color:var(--accent); cursor:pointer; width:fit-content; padding-block:.4rem }
+summary:hover { color:var(--focus) }
+details p { margin-top:.75rem; font-size:1rem }
+.bench { font-size:1.02rem }
+.bench label { display:block; margin-bottom:.55rem; color:var(--muted) }
+select {
+  display:block;
+  font:inherit;
+  font-size:1rem;
+  width:100%;
+  min-height:3rem;
+  padding:.75rem;
+  color:var(--ink);
+  border:1px solid #67786e;
+  border-radius:5px;
+  background:#1a201c;
+  cursor:pointer;
+}
+.outcome dl { margin:1.35rem 0 }
+.outcome dl>div { display:flex; justify-content:space-between; flex-wrap:wrap; gap:.4rem 1rem; border-bottom:1px solid var(--rule); padding:1rem 0; align-items:baseline }
+.outcome dt { color:var(--muted) }
+.outcome dd { color:var(--ink); font-size:1.32rem; font-variant-numeric:tabular-nums; line-height:1.35 }
+.result dd { color:var(--accent); font-weight:300; font-size:2.1rem; letter-spacing:-.035em }
+.refused .result dd { color:var(--warning) }
+.outcome p { min-height:3.4em; line-height:1.5 }
+@media (prefers-reduced-motion:no-preference) {
+  :is(.action,.more,.tracks a):hover span { transform:translateX(.22em) }
+}
+@media (max-width:65rem) {
+  .opening { grid-template-columns:minmax(0,1.7fr) minmax(0,1fr); gap:2rem }
+  .opening h1 { font-size:6.4vw }
+  .opening .mission p { font-size:1.12rem }
+  .caption { margin-bottom:.7rem }
+}
+@media (max-width:50rem) {
+  .opening,.intro,.split,.lab { grid-template-columns:1fr; gap:2rem }
+  .masthead { min-height:0; padding:1.4rem 0 1.1rem; gap:1rem }
+  .masthead nav { gap:.25rem 1.3rem; font-size:.96rem }
+  .opening,.intro { padding-block:clamp(3rem,9vw,5rem) }
+  .opening h1 { font-size:10vw }
+  .opening .mission { max-width:34rem }
+  .opening .mission p { font-size:1.19rem }
+  .caption { margin-bottom:.6rem }
+  .intro h1 { font-size:clamp(2.85rem,9vw,4.6rem) }
+  .preface p { max-width:55ch }
+  .preface h2,.explanation h2 { margin-bottom:1rem }
+  .split h2 br,.intro h1 br { display:none }
+  .tracks a { padding:1.25rem 0 }
+  .tracks a:last-child { padding-bottom:0 }
+  .action { margin-top:1.5rem }
+  .lab:has(.bench:not([hidden])) .explanation article { scroll-margin-top:6rem }
+  .bench { max-width:36rem }
+  .footline { justify-content:flex-start; gap:1.4rem 2rem }
+}
+@media (max-width:37rem) {
+  body { font-size:1.02rem; line-height:1.55 }
+  .masthead .wordmark { flex-basis:100% }
+  .masthead nav { gap:.25rem clamp(.75rem,3.85vw,1.4rem); font-size:clamp(.82rem,3.72vw,1rem) }
+  .opening h1 { font-size:10.2vw; line-height:1.06 }
+  .opening .mission p { font-size:1.125rem; line-height:1.5 }
+  .footline { display:grid; gap:1rem }
+  .footline>a { width:fit-content; overflow-wrap:anywhere }
+  .switcher { justify-content:space-between; gap:.4rem; font-size:1.17rem }
+  .switcher a { padding:.8rem 0 }
+  .split,.next { padding-block:2.75rem }
+  .next { gap:1.1rem }
+  .next .more { font-size:1rem }
+  .cases p+h3,.steps li+li { margin-top:2rem }
+  .steps { margin-left:1.85rem }
+  .steps li { padding-left:.45rem }
+}
+@media (forced-colors:active) {
+  .action,select { border:1px solid ButtonText }
+  nav a[aria-current] { text-decoration:underline }
+}

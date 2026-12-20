@@ -1,0 +1,57 @@
+    <section class="intro">
+      <h1>How it would work</h1>
+      <div class="summary">
+        <p>Imagine asking a question on a laptop that can’t hold the model. Your computer would plan the work, ask other machines for help and decide whether to trust the answer.</p>
+        <p class="note">This is the proposed design. The network isn’t live.</p>
+      </div>
+    </section>
+
+    <section class="split" aria-labelledby="steps">
+      <h2 id="steps">One question,<br> several computers</h2>
+      <ol class="steps">
+        <li>
+          <h3>Plan on your own machine</h3>
+          <p>Choose the model and set your limits. Your computer would work out which calculations are needed, how much memory they take and how to check them.</p>
+        </li>
+        <li>
+          <h3>Check who would see what</h3>
+          <p>One operator must never run the entire calculation or recover your prompt. If your computer can’t establish both conditions, it must stop before contacting anyone about your request. This is where a real request would stop today.</p>
+        </li>
+        <li>
+          <h3>Divide the calculation</h3>
+          <p>Each participant would work on a protected part that fits their machine. For example, one computer could calculate a few scores for the next piece of text while another calculates the rest.</p>
+        </li>
+        <li>
+          <h3>Check every piece</h3>
+          <p>Other operators would independently repeat the required work under the same privacy rules. A missing piece or a disagreement would stop the next step. A replacement would need a fresh privacy check.</p>
+        </li>
+        <li>
+          <h3>Return the answer</h3>
+          <p>Your computer would combine the checked scores and choose the next piece of text. It would save that decision before showing you the result, so a retry couldn’t change a word you’ve already seen.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="split">
+      <h2>What could I offer?</h2>
+      <div class="text">
+        <p class="lead">Our first hardware target is a four-core computer with 8 GB of memory and no dedicated graphics card.</p>
+        <p>Imagine lending two cores and up to 2 GB of memory. Your machine would have to finish a useful, verified part of a job within those limits. You should be able to take it back offline at any time.</p>
+        <p>That’s a target we still need to demonstrate. There’s nothing to install or buy.</p>
+      </div>
+    </section>
+
+    <section class="split">
+      <h2>What we’re learning<br> from other projects</h2>
+      <div class="text">
+        <p><a href="https://github.com/exo-explore/exo">EXO</a> shows how to fit parts of a model to computers with different amounts of memory.</p>
+        <p><a href="https://github.com/bigscience-workshop/petals">Petals</a> gives us a way to think about passing work between machines and recovering when one leaves.</p>
+        <p><a href="https://github.com/ethan03805/dfin">dfin</a> is an earlier experiment in running consecutive parts of a model on different machines. It gives us a starting point for testing the handoff between them.</p>
+        <p>We’re studying each idea separately. Splitting a model across computers still leaves the question of what those computers can learn.</p>
+      </div>
+    </section>
+
+    <section class="next">
+      <h2>What has to stay private?</h2>
+      <a class="more" href="/privacy">Read the privacy requirements <span aria-hidden="true">→</span></a>
+    </section>

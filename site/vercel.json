@@ -1,0 +1,152 @@
+{
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "",
+  "outputDirectory": ".",
+  "cleanUrls": true,
+  "trailingSlash": false,
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'none'; script-src 'self'; connect-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
+        },
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "no-referrer"
+        },
+        {
+          "key": "Permissions-Policy",
+          "value": "accelerometer=(), autoplay=(), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), hid=(), idle-detection=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(self), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), web-share=(), xr-spatial-tracking=()"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "Cross-Origin-Opener-Policy",
+          "value": "same-origin"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/fonts/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    },
+    {
+      "source": "/style-:revision.css",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    },
+    {
+      "source": "/example-:revision.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    }
+  ],
+  "redirects": [
+    {
+      "source": "/vercel.json",
+      "destination": "/404",
+      "permanent": false
+    },
+    {
+      "source": "/node",
+      "destination": "/how-it-works",
+      "permanent": false
+    },
+    {
+      "source": "/costs",
+      "destination": "/research",
+      "permanent": false
+    },
+    {
+      "source": "/giving",
+      "destination": "/contribute",
+      "permanent": false
+    },
+    {
+      "source": "/status",
+      "destination": "/research",
+      "permanent": false
+    },
+    {
+      "source": "/limits",
+      "destination": "/privacy",
+      "permanent": false
+    },
+    {
+      "source": "/tour",
+      "destination": "/how-it-works",
+      "permanent": false
+    },
+    {
+      "source": "/watch",
+      "destination": "/how-it-works",
+      "permanent": false
+    },
+    {
+      "source": "/transcript",
+      "destination": "/how-it-works",
+      "permanent": false
+    },
+    {
+      "source": "/technical/anonymity",
+      "destination": "/privacy",
+      "permanent": false
+    },
+    {
+      "source": "/technical/threat-model",
+      "destination": "/privacy",
+      "permanent": false
+    },
+    {
+      "source": "/technical/goals-and-limits",
+      "destination": "/privacy",
+      "permanent": false
+    },
+    {
+      "source": "/technical/:path*",
+      "destination": "/how-it-works",
+      "permanent": false
+    },
+    {
+      "source": "/diagrams",
+      "destination": "/how-it-works",
+      "permanent": false
+    },
+    {
+      "source": "/claims",
+      "destination": "/privacy",
+      "permanent": false
+    },
+    {
+      "source": "/promises",
+      "destination": "/privacy",
+      "permanent": false
+    }
+  ]
+}

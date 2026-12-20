@@ -76,7 +76,7 @@ def check_docs(root=ROOT):
     failures = []
     count = 0
     files = list(root.glob("*.md"))
-    for directory in ("docs", "experiments", ".github"):
+    for directory in ("docs", "experiments", ".github", "site"):
         files.extend((root / directory).rglob("*.md"))
     for source in sorted(files):
         for n, line in prose(source):

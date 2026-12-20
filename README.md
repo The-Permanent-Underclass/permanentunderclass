@@ -6,7 +6,7 @@ A model can be open to download and still be too large for one person to run. We
 
 **Private research repository.** The issue links below require access from the owner. The examples run locally on public numbers. There is no live network. No design here has yet shown that a remote operator cannot reconstruct a prompt. Do not send private data.
 
-[How it works](docs/architecture.md) · [What must be true](CHARTER.md) · [Find a first issue](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22good+first+issue%22) · [Contribute](CONTRIBUTING.md)
+[Website](https://permanentunderclass.me/) · [How it works](docs/architecture.md) · [What must be true](CHARTER.md) · [Find a first issue](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22good+first+issue%22) · [Contribute](CONTRIBUTING.md)
 
 ## See the idea in a minute
 
@@ -35,6 +35,6 @@ Two simulated workers each return part of a result. The example checks both piec
 - **Designing a component?** Read the [contracts](docs/contracts.md), [decisions](docs/decisions.md) and [roadmap](docs/roadmap.md).
 - **Testing a claim?** Start with the [experiments](experiments/README.md) and [security requirements](SECURITY.md).
 
-[How decisions are made](GOVERNANCE.md) · [Conduct](CODE_OF_CONDUCT.md) · [Before widening access](docs/public-readiness.md)
+[How decisions are made](GOVERNANCE.md) · [Conduct](CODE_OF_CONDUCT.md) · [Before widening access](docs/public-readiness.md) · [Edit the website](site/README.md)
 
 The project draws on [EXO](docs/sources/exo.md), [Petals](docs/sources/petals.md), [dfin](docs/sources/dfin.md) and [earlier Permanent Underclass work](docs/sources/project.md). No upstream runtime or model ships here. [MIT license](LICENSE).
