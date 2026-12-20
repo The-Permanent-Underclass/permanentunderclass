@@ -5,7 +5,7 @@ Two gates: **repo goes public** (people can read, fork, open issues) and **outsi
 ## Gate 1: public
 
 - [ ] `grep -ri` the tree + `git log -p` for keys, wallet seeds, private hostnames, personal emails. Revoke anything found before flipping, not after. History keeps deleted files.
-- [ ] Every `github.com/ethan03805/...` source link resolves for a stranger. Today `dfin`, `permanentunderclass`, `permanentunderclass-node`, `-hardware`, `-legacy` are private. Publish them, or move the numbers into `docs/sources/` and drop the link.
+- [ ] No link points into a private repo. `docs/sources/` carries the revisions + line ranges as text (`dfin 7d22a3f`, archive `a4ac5c6`, `-node 447c161`, `-hardware f8520ad`, legacy `298d4b1`) so a stranger can work; add the URLs back once those repos are public.
 - [ ] LICENSE = Apache-2.0, upstream notices kept (exo Apache-2.0, petals/hivemind MIT, dfin Apache-2.0 manifest without a file).
 - [ ] `support@permanentunderclass.me` read by a human. Vulnerability reporting on (Settings, Security) and tested with a throwaway report.
 - [ ] Repo description and topics: network, not "research". Site build from `main` matches the repo.
