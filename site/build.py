@@ -14,16 +14,16 @@ SOURCE = Path(__file__).resolve().parent
 ORIGIN = "https://permanentunderclass.me"
 PAGES = {
     "index": ("permanent underclass",
-              "Research into sharing open-weight AI across ordinary computers, while keeping each person’s identity and prompts private."),
+              "Frontier open-weight AI on computers people already own: splits, onion cuts, independent replay, Monero. No accounts, no hub."),
     "how-it-works": ("How it works",
-                     "How a group of everyday computers could divide a model, check each piece and recover from a lost connection."),
+                     "Six steps per turn: plan, admit, cut, check, commit, recover. Byte sizes, crossing counts and what the 4-core box donates."),
     "privacy": ("Privacy",
-                "Why the people behind the machines matter, what one operator might learn and when a computer must refuse to send a request."),
-    "research": ("Research",
-                 "Try small examples of inference, training and compute. Check a complete answer, a missing piece and a wrong result in your browser."),
+                "Operator view table: token ids, activations, cache, receipts. 7 authorities, 5-of-7, 0.001 over the lineage at 10% weight per draw."),
+    "research": ("Fixtures",
+                 "Three integer fixtures, one refusal each: argmax over replayed scores, one weight update, one bounded sum. Flip what B does."),
     "contribute": ("Contribute",
-                   "Help Permanent Underclass test an assumption, reproduce a result or make the design easier to understand."),
-    "404": ("Page not found", "This page is unavailable. Find the current Permanent Underclass research and design."),
+                   "Claim a help-wanted issue, add a fixture and its fail case, run check.py, push a PR. Python 3.9 stdlib only."),
+    "404": ("Page not found", "Old address. Start from the six-step loop, the operator view or the three fixtures."),
 }
 NAV = ("how-it-works", "privacy", "research", "contribute")
 FILES = (

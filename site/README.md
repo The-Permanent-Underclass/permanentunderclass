@@ -1,28 +1,27 @@
-# Public website
+# Site
 
-The [public site](https://permanentunderclass.me/) explains the mission and lets people try the three public examples. It uses the original IBM Plex Sans files and [font license](assets/fonts/LICENSE.txt). The only graphic is the existing favicon.
-
-## Make a change
-
-- Edit one page in [pages](pages/index.html), the shared [template](template.html) or the [styles](assets/style.css).
-- Edit the [browser example](assets/example.js) alongside the [Python walkthrough](../experiments/walkthrough.py). Keep the two calculations and refusal cases aligned.
-- Use public, synthetic inputs. No tracking, hosted fonts, third-party scripts, prompt forms, internal links to private research or unverified claims about a running network.
-
-From the repository root, use Python 3.9 or newer with no extra packages.
+Static build, 6 pages, no framework. `site/pages/<name>.html` is the body; `template.html` is the shell; `build.py` stamps assets by hash and writes `dist/`.
 
 ```sh
-python check.py
-python site/build.py --serve
+python site/build.py            # -> site/dist
+python site/build.py --serve    # -> http://127.0.0.1:4173
+python check.py                 # includes tests/test_site.py
 ```
 
-Open `http://127.0.0.1:4173/`. Run `python site/build.py` again after an edit and refresh. The local preview serves only built files. Redirects for retired addresses are configured in [vercel.json](vercel.json) and tested on the staged deployment.
+Edit `pages/*.html`, `assets/style.css`, `assets/example.js`, or `PAGES` in `build.py` for titles + meta. Keep `example.js` in lockstep with [walkthrough.py](../experiments/walkthrough.py): same inputs, same three outcomes, same refusal.
 
-Check narrow and wide views, keyboard navigation, each track with all three outcomes and the explanations with JavaScript disabled. Links to individual examples use `/research#inference`, `/research#training` and `/research#compute`.
+## Rules the test enforces
 
-## Publish only the public output
+- one `<h1>` per page, ids unique, every internal `/route#frag` resolves
+- `script` only on `/research`; no `img`, `form`, `iframe`, `canvas`
+- assets are local, hash-versioned, and nothing but `dist/` ships
+- `index.html` contains the CHARTER mission line verbatim
+- retired routes stay in `vercel.json` redirects
 
-[The builder](build.py) generates a disposable `site/dist/` directory from named inputs. A build is local. A Git push alone does not release this site. Never upload the checkout or a parent directory containing other projects.
+Copy: technical first, no marketing adjectives, numbers in the prose. Same voice rules as the md ([AGENTS](../AGENTS.md#writing)).
 
-For an authorized release, verify the revision and inspect the generated files. Place only the contents of `site/dist/` inside a fresh staging directory named `site/` under an otherwise empty release root. The existing Vercel project for `permanentunderclass.me` expects this layout. Confirm the project and current production deployment before staging. Keep the old deployment available for rollback.
+## Deploy
 
-Stage for production without assigning the domain. Verify the staged pages, asset hashes, headers, examples and redirects. Promote the same tested build. Repeat the checks on the apex and www addresses. No changes to repository visibility, domain ownership or access settings are needed.
+`dist/` is disposable. Stage *only* its contents into a fresh `site/` dir under an empty release root (the existing Vercel project for permanentunderclass.me expects that layout). Check the staged hashes, headers, redirects, then promote the same build. Check apex + www. Rollback = previous deployment.
+
+[Front page](pages/index.html) · [Privacy page](pages/privacy.html) · [How it works](pages/how-it-works.html)
