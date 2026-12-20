@@ -1,61 +1,41 @@
-# What success means
+# Charter
 
 > To democratize frontier open-weight AI by building a secure, anonymous distributed network that turns ordinary computers people already own into shared infrastructure for inference, training, and compute.
 
-**The promise.** If a provider disappears, people should still be able to use powerful open models together. Donating spare capacity should never mean handing a stranger control of your computer. Asking for help should never mean handing a stranger your prompt.
+**The promise.** Someone with a 4-core laptop gets to use the big weights. Someone lending spare cores never hands a stranger their box. Someone asking a question never hands a stranger their prompt. If the project owner quits, none of that stops working.
 
-This charter governs three parallel research tracks. It fixes outcomes while [the architecture](docs/architecture.md) fixes who is responsible for each decision. The mechanisms and their feasibility remain open. **No track is cleared for release.**
+Nine guarantees, three acceptance tests. Each one names the check that can fail it. [Why these](./WHY.md), [how it's structured](docs/architecture.md), [what's still open](docs/decisions.md#open-blockers).
 
-## Guarantees shared across workloads
+## Guarantees
 
-### G1 · Existing hardware does useful work
+| ID | What must hold | Fails if |
+| --- | --- | --- |
+| G1 | A 4-core / 8 GB box with no GPU donates 2 cores + 2 GB and produces part of an accepted job. Peak counted with runtime, guest, weights, cache, buffers. Seeding alone doesn't count. | the small box only ever serves shards |
+| G3 | Every machine-to-machine connection is a Tor v3 onion circuit: setup, blob fetch, repair, payment. No account, no stable requester id, no public peer list. | a single clearnet hop appears (S1) |
+| G9 | One operator cannot rebuild the prompt from everything they saw: all their machines, roles, saved copies, linked conversations, retries. No consent switch. No prompt reuse for training. | a worker+checker+replacement on one person covers the route (S8, S11) |
+| G4 | Every accepted result is derived and replayed independently, byte-exact, full coverage. GPUs check groups of CPU rows; a qualified CPU can take over. Checker must satisfy G9. | a missing or disputed branch advances |
+| G5 | Probability a fixed coalition (<=10% of residual feasible weight, every draw) dictates any required result or state change over a whole conversation: <= 0.001. Count setup, failures, repairs, retries. Disclose the 10%. | the number is quoted for a selector it wasn't derived for |
+| G6 | Delete any one operator including the owner and their whole fleet, and a new user still verifies a release, finds work, pays, runs, repairs, settles. 7+ directory authorities, owner runs <=1. 3-of-5 release signatures. | one org is on the critical path twice |
+| G7 | Monero only. Two independent, usable 5-of-7 mints. Blind notes, bounded prepay, signed acceptance, private claims, refunds, reserves, liabilities. No real funds in dev. | one mint is required, or a refund path needs a human |
+| G2 | Exact target: native publisher revisions and precision of the current frontier open-weights, split across owned boxes, nobody holding a whole model. Text client stays weight-free (tokenize + sample locally). Remote math sees protected representations. | a smaller model or readable tokens sneak in to pass |
+| G8 | Per turn: correct tested patch within 600 s on a coding task whose baseline is ~300 s, with privacy, public Tor, verification, tools, retries, payment. Resume only when history, spares and budget allow. | the timing run drops the expensive parts |
 
-A contributor with four x86-64 CPU cores, 8 GB of RAM and no dedicated GPU can offer two cores and 2 GB total. No purchase, specialized interconnect or hardware enclave is required. Measure peak bytes including runtime, guest overhead, weights, caches and buffers. Show a necessary result from that machine in an accepted job, plus install, limits, restart, withdrawal and removal. Seeding and idle capacity alone do not count.
+G2 targets the class, not a fixed list: models whose 4-bit weights are >=200 GB, including ~1T MoE with sparse experts, shared layers and a 256k vocab. Check any two, keep the numbers from the publisher's own revision. [Inference targets](docs/tracks/inference.md)
 
-### G3 · Network addresses stay hidden from peers
+## Tracks
 
-Use full Tor v3 onion circuits for every inter-machine product connection, including setup, distribution, repair and payment. No account, stable requester identity, direct fallback or public peer lookup. Audit every permitted connection. Refuse on loss of isolation or authentication. Tor has [known limits](SECURITY.md), including correlation by an observer of both ends.
+| | Inference | Training | Compute |
+| --- | --- | --- | --- |
+| Accepted step | chosen token + prefix | one weight version, exactly once | one bounded result |
+| First control | [six scores](docs/tracks/inference.md) | [one weight](docs/tracks/training.md) | [two sums](docs/tracks/compute.md) |
+| Own acceptance test | G2, G8 | update replay, no double apply, provenance | operation contract, isolation, no surprise effects |
 
-### G9 · One operator cannot reconstruct the prompt
-
-One remote operator must be unable to reconstruct the original prompt from **everything they can observe together**. Count all machines, roles, saved copies, conversations in scope, retries and replacements under their control. Protect derived data too. There is no consent switch to weaken this rule, no prompt reuse for training and no reclassification through a compute job.
-
-A single remote operator may never run the whole route. Derive the minimum independent operator count for each approved protocol and verify that the actual assignment satisfies its rules. Extra identities and machines prove nothing about ownership. Unknown thresholds or unverified separation block dispatch. [The privacy specification](docs/privacy.md) explains the unmet proof and admission requirements.
-
-### G4 · Check every accepted result
-
-Derive the required operations and state changes independently of the worker. Require complete coverage and independent byte-exact replay of logical results and state under an approved arithmetic profile. Qualified independent GPUs normally check groups of CPU assignments. Qualified CPUs can take over to the same standard. A checker must meet G9. Missing, disputed or inconclusive work cannot advance.
-
-### G5 · State the limits of the integrity claim
-
-Across an entire conversation, training run or compute job, bound the probability that a fixed coalition can dictate **any required result or state transition** through complete capture to at most 0.001. Assume the coalition holds at most 10% of residual feasible selection weight at every draw. Count every dependency, failed setup, repair and retry together. Disclose this unobservable assumption. Require a reviewed argument for the actual selector, workload and checker arrangement.
-
-The [earlier bound](experiments/README.md) applies only to replicated whole stages. It proves neither grouped verification nor confidentiality. G9 allows no probability of prompt reconstruction to be traded for speed.
-
-### G6 · No indispensable operator
-
-Remove any one operator, including the project owner, and all of their infrastructure. A new user must still be able to verify a release, find work, pay, run, repair and settle. Require at least seven independent directory authorities with the owner running at most one. Require three of five independent release signatures.
-
-### G7 · Bound spending and custody
-
-Use Monero only for paid work, with at least two independent usable five-of-seven mints. Keep issuer-local blind notes, bounded prepayment, signed acceptance, private claims and refunds. Require independent review of custody, recovery, reserves, liabilities, legal readiness and pricing for each workload. No live funds in research.
-
-## Inference acceptance tests
-
-### G2 · Run the exact distributed model
-
-Evaluate the native publisher revisions and precision of Amazon Ergo-1.0 and Kimi K3.1 Pro, each split across ordinary machines. No serving node holds a whole model. GLM-5.3 is a regression case. Other open-weight architectures and modalities qualify separately on their actual inputs and outputs.
-
-The target keeps primary model arithmetic on volunteer CPUs, including both boundaries, and keeps the text requester weight-free. The requester tokenizes and samples locally. Remote arithmetic must operate on protected representations. The older readable token and score path is restricted to public controls. If private execution needs different placement, record the conflict and seek a separate decision. Never substitute a smaller model, weaker arithmetic or readable data to pass.
-
-### G8 · Finish useful work and survive departures
-
-For each target model, produce a correct tested patch within ten minutes on a frozen coding assignment normally taking about five minutes. Include prompt protection, public Tor, independent verification, tools, retries and payment overhead. Report every paired trial, cost and failure. Resume exactly when authorized history, qualifying replacements and budgets remain. Otherwise stop safely.
-
-## Training and compute acceptance tests
-
-[Training](docs/tracks/training.md) starts with one reproducible update. [Compute](docs/tracks/compute.md) starts with a bounded operation and no uploaded executables. Both must meet the shared guarantees and define their own correctness, isolation, recovery and performance tests before release. Inference benchmarks grant neither track credit. An example or successful pilot cannot authorize a live network.
+Training and compute get the same G1, G3-G9 on their own graphs. Inference benchmark numbers don't transfer. [Shared contracts](docs/contracts.md)
 
 ## Change control
 
-The [previous product decisions](docs/sources/project.md) established the original inference targets. This revision adds training, general compute, mandatory prompt privacy and operator separation. The [decision record](docs/decisions.md) preserves the change. A change to the mission, a guarantee or its acceptance bar needs a separate owner decision. If the goals prove incompatible, publish the constraint and hold release.
+G IDs, D IDs and S IDs are frozen: issues point at them. Changing a guarantee, a threshold or the mission means a decision issue, a file in `docs/decisions/`, and the owner's sign-off, in that order. New work that doesn't fit gets a new ID and inherits this table.
+
+If two guarantees turn out to contradict each other, publish which one loses and stop release. Don't quietly widen the roster, shrink the model, or add a consent checkbox.
+
+[Roadmap](docs/roadmap.md) · [Decisions](docs/decisions.md) · [Security tests](SECURITY.md) · [Contribute](CONTRIBUTING.md)

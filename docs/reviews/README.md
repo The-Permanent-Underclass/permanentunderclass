@@ -1,7 +1,17 @@
-# Independent reviews
+# Reviews
 
-This directory collects short analyses of a specific design or experiment. The files appear alongside this guide. Find the corresponding revision, review discussion and reproduction in [closed milestone issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aclosed+milestone%3A%22First+evidence+across+all+three+tracks%22).
+One file per analysis: what you checked, the revision, the number, the hole. New file goes where the issue says. Template in your head:
 
-For a new review, add one file at the path agreed in the issue. Include the issue number, revision reviewed, question, public example, counterexample, observed outcome and remaining uncertainty. Distinguish an expected result on paper from a measurement. Link any [experiment record](../../experiments/result-template.md) and give a second reader a way to repeat the check.
+```text
+# <thing>
+issue # · revision · question (1 line)
+public fixture / counterexample
+observed (table or 3 lines)
+what it doesn't cover · next check
+```
 
-Keep assignment and review status on GitHub. Never copy participant data, sensitive findings or private correspondence here. See [review policy](../../GOVERNANCE.md) and [private reporting](../../SECURITY.md).
+Split paper claims from measurements, name the emulated roles, link the [result record](../../experiments/result-template.md). Status lives on the issue, not here.
+
+No participant data, no private chats, no real prompts. [Process](../../CONTRIBUTING.md#review) · [Private report](../../SECURITY.md)
+
+[Archived reviews](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aclosed)

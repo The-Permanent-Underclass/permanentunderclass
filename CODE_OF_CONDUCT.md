@@ -1,9 +1,13 @@
 # Working together
 
-Make it easy for someone new to ask a question, report a failed experiment or disagree with a maintainer. Explain what you observed, cite evidence and give credit for prior work. Respect requests for a break or handoff.
+Sharp on claims, easy on people. Bring numbers, cite the revision, credit the prior PR. "This shape can't work because of X" is the best comment in the repo; "this is vague" needs the line number.
 
-Do not harass, threaten, discriminate, share personal information, pressure people to reveal identities or post private data. Never demand that someone run a contribution, share a wallet or expose a machine to demonstrate good faith. These expectations apply in issues, reviews, commits and project communication.
+What we don't do: harassment, threats, bigotry, doxxing, pressuring someone to reveal who they are, or asking them to run a PR on their own box or share a wallet to prove good faith. Machine specs are fine to ask for; identity isn't. Same rules in issues, reviews, commits, chat.
 
-Report concerns privately to the repository owner or another trusted maintainer using an established contact. If the concern involves a maintainer, ask a different uninvolved maintainer to handle it. Request a contact without posting incident details if needed. See the [reporting guidance](SECURITY.md). An independent alternate reporting contact is required before wider participation.
+A break is fine. Say "handoff" and leave the branch, nobody's annoyed. Someone else picks it up from your comment.
 
-Maintainers should protect the reporter's privacy, hear the people involved separately and explain the outcome privately. Depending on severity, they may request a correction, remove harmful material, restrict participation or revoke access. A person affected may ask an uninvolved maintainer for review.
+**Concerns.** Mail `support@permanentunderclass.me` or DM any maintainer. Involves a maintainer? Send it to a different one; one of us is uninvolved by construction the moment we're >1. We hear both sides separately, protect the reporter, and say what we did. Options run light to heavy: correction, edit, warning, cooldown, removal. You can ask for a second maintainer to review the call.
+
+One contact for everything, no forms: a person reads it.
+
+[Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)

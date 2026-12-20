@@ -1,61 +1,66 @@
-# How Permanent Underclass would work
+# How it works
 
-Imagine asking for help with code on a laptop that cannot hold the model. Other people have spare memory and CPU time. The hard part is letting them do useful work without giving any one of them your prompt or trusting their answer.
-
-**Today a real request stops on the laptop.** We can demonstrate how to split and check public examples. We cannot yet establish the privacy or independent ownership required to send someone’s work away.
-
-## One job, from start to finish
+You have a laptop and a 1T MoE. You can hold 8 of its 60 stages. The rest is out there on people with spare RAM. Six steps per turn:
 
 ```mermaid
 flowchart TD
-    A["Client plans locally"] --> B{"Privacy checks pass?"}
-    B -->|No or unknown| C["Stop before contact"]
-    B -->|Yes| D["Send protected pieces over Tor"]
-    D --> E["Workers compute"]
-    D --> F["Independent checkers replay"]
-    E --> G{"All work verified?"}
+    A["plan locally"] --> B{"admission ok?"}
+    B -->|no/unknown| C["stop, nothing sent"]
+    B -->|yes| D["send shards over onion"]
+    D --> E["workers compute slices"]
+    D --> F["checkers replay from their own weights"]
+    E --> G{"coverage + bytes match?"}
     F --> G
-    G -->|No| H["Discard the attempt"]
-    H -->|Safe retry| B
-    H -->|No safe retry| I["Keep last accepted state"]
-    G -->|Yes| J["Client records the decision"]
-    J --> K["Return result and settle"]
+    G -->|no| H["drop attempt, budgeted retry"]
+    H -->|retry| B
+    H -->|out of budget| I["keep last committed prefix"]
+    G -->|yes| J["commit: journal before reveal"]
+    J --> K["sample locally, settle"]
 
     classDef gate fill:#e6efff,stroke:#345f9d,color:#142e56
     classDef stop fill:#ffede4,stroke:#b85b2a,color:#732d11
-    classDef accept fill:#dcf5ea,stroke:#297657,color:#104734
+    classDef ok fill:#dcf5ea,stroke:#297657,color:#104734
     class B,G gate
     class C,I stop
-    class J,K accept
+    class J,K ok
 ```
 
-1. **Plan the work.** A public plan describes the model or operation, the pieces it needs and how to check them. It contains no request or chosen people. A directory certifies eligibility. The client chooses the participants.
-2. **Protect the input.** The client must establish that no single operator can run the whole job or recover the prompt, even across multiple roles and attempts. A node is a machine. An operator is whoever controls it. [The minimum safe number of operators is unknown](privacy.md).
-3. **Compute and check.** Each worker gets only its permitted piece. Independent checkers derive what should have been done and repeat it without seeing private data. All connections between machines use Tor. A missing piece stops dependent work.
-4. **Commit once.** The client checks the evidence and saves its decision before showing a result or signing for work. A failure can trigger a bounded retry from the last accepted state. The client must recheck privacy at each turn or retry, even with the same people.
+1. **Plan.** Public plan: model revision, layer sizes, legal cuts, cache budget, who checks what. No prompt, no roster. Directory says who's eligible this period; the client draws with its own seeded rule.
+2. **Admit.** Tensor sizes vs each box's declared RAM, KV at full context, R replicas per stage, spares, the operator view (G9), budget. Any unknown = local refuse. That's the "stop" branch most clients hit today.
+3. **Send.** Inputs as protected pieces over onion, one stream per assignment, fresh keys. First stage can be yours (embed + first layers) or a volunteer's.
+4. **Compute + check.** Worker returns its slice (rows, or a stage cut). Checker derives the same work from the plan with its own shards and compares bytes. No agreement = no forward.
+5. **Commit.** Client merges, samples, journals `(prefix, sampler state, cache anchors, tickets)` before showing a token. Sampler is local, always.
+6. **Recover or settle.** Drop = new attempt, replacement draw, replay from committed prefix. Accepted = sign cumulative acceptance per ticket, worker persists before ack.
 
-## What changes with the job?
+## Same loop, three workloads
 
 | | Inference | Training | Compute |
 | --- | --- | --- | --- |
-| User asks | What comes next? | How should the model change? | What is the result of this operation? |
-| A piece might be | A few rows of a model calculation | A contribution to one update | A range of numbers to sum |
-| Commit means | Keep the chosen token and model state | Advance one model version exactly once | Return one checked result |
-| First experiment | [Six scores](tracks/inference.md) | [One weight](tracks/training.md) | [Two partial sums](tracks/compute.md) |
+| Client asks | next token | what should change | what is this op |
+| A piece | rows of a matmul / a layer range | grad on a batch slice | number range |
+| Commit | token + cache prefix | child checkpoint | one result |
+| Replays | logits + selection + cache | grads, order, optimizer state | every partial + reduction |
+| First control | [6 scores](tracks/inference.md) | [1 weight](tracks/training.md) | [2 sums](tracks/compute.md) |
 
-Run `python -m experiments.walkthrough` from the root. All three examples use fixed public numbers. No data leaves the process. Checking a known answer illustrates one rule. It cannot demonstrate independent ownership or confidentiality.
+`python -m experiments.walkthrough` runs all three in one process, fixed numbers, plus the refusal.
 
-## What we take from existing projects
+## What crosses a cut
 
-| Project | Idea to keep | Boundary we draw |
+Float32 in, exact integers out. A stage hands the next: hidden vector `[tokens, hidden]`, positions/RoPE params, attention cache slice, sparse expert ids (int32), router weights, draft mask. Sizes for a 32k-hidden model: 32 KiB per F32 row, 8 KiB per int32 position row, 1 MiB per sampling position at 256k vocab. Budget at 10 Mbit/s: 26 ms and 839 ms. [Full table](contracts.md#costs-to-measure)
+
+## Borrowed, not depended on
+
+| From | Take | Leave |
 | --- | --- | --- |
-| [EXO](sources/exo.md) | Fit pieces to available memory and carry the exact state required between layers. | Its normal request distribution gives participating machines the prompt. Keep its discovery and request path out. |
-| [Petals](sources/petals.md) | Balance consecutive layers, reserve cache space and recover lost work. | Use capacity estimates offline. Public discovery and fastest-peer selection conflict with the anonymity policy. |
-| [dfin](sources/dfin.md) | Test small Rust adapters for layer execution, authenticated onion connections and cancellation. | Direct routes, readable relays and one trusted hub are excluded. Moving just the first and last layers to the client is insufficient. |
-| [Earlier Permanent Underclass](sources/project.md) | Verified model pieces, independent replay, limited spending and recovery. | Readable inputs are public-test controls. Historical security calculations do not prove the new design. |
+| [EXO](sources/exo.md) | pending-allocation accounting, exact layer sizes, contiguous ranges, per-slice missing-weight check | multicast discovery, whole-prompt fanout, fastest-peer rank |
+| [Petals](sources/petals.md) | block placement by scarcity, cache reserve + fail-span replace, spec draft rewind | public swarm bootstrap, shortest-path routing, unbounded retry |
+| [dfin](sources/dfin.md) | typed shard contract, onion dialer w/ stream isolation, cancel semantics | hub directory, direct TCP test path, client-owns-both-ends assumption |
+| [earlier build](sources/project.md) | FP32 cuts, integer indices, signed pledges, capture arithmetic | readable token path as product default |
 
-## What is settled?
+None of them ship here. We reimplement against [contracts](contracts.md).
 
-The [charter](../CHARTER.md) fixes the goals. The [contracts](contracts.md) separate planning, route admission, computation, verification, client decisions and payment. Each can be tested independently. No remote role can approve its own work or override admission.
+## Settled vs open
 
-The [open questions](decisions.md) include protected computation, anonymous evidence of independent control, exact verification at consumer scale and useful speed. The [roadmap](roadmap.md) lets people work on those questions in parallel.
+Settled: 6-step job, ID scheme, byte formats at cuts, directory epoch math, 5-of-7, draw rule, S1-S11, Apache-2.0.
+
+Open: the actual protected arithmetic (Q1/Q2), grouped checker economics (A1), public-Tor latency (T1/T2), where the 10% assumption holds, small-box placement (M1/M2). [Roadmap](roadmap.md) owns the order; [decisions](decisions.md#open-blockers) owns the list.

@@ -1,19 +1,22 @@
-## Change
+Refs #<!-- issue; stays open until someone reproduces it -->
 
-Refs #<!-- issue number, leave the issue open until independent reproduction -->
+**Claim**: one line.
 
-Which track and question? Describe one change and what it demonstrates.
+## Check
 
-## How to check
+```sh
+python check.py
+```
 
-Give the revision, exact commands, public inputs, expected and observed result, and a case that must fail. Link any measurement record. For docs, show the reader path you checked.
+revision · expected vs observed · the case you forced to fail · scope (calc/synthetic/1-host/net) · what it doesn't prove.
 
-## Limits and review
+**View**: what one operator sees across roles + retries.
 
-What remains unproven? What could one operator see across machines, roles and retries? Note any change to resource limits, integrity, recovery or payment. Link any required decision.
+## Done
 
-- [ ] I ran `python check.py` and checked the relevant example or documentation.
-- [ ] I reviewed the diff, source permissions and notices. No sensitive data is included.
-- [ ] I described how to reproduce the change independently and how to back it out.
+- [ ] `python check.py` green, new fail case in the diff
+- [ ] numbers match the [AGENTS.md](../AGENTS.md#numbers-you-dont-get-to-round) table
+- [ ] no new flag/dep/account; plan cut != target cut
+- [ ] repro steps + rollback written
 
-<!-- Reviewer instructions are in GOVERNANCE.md. Sensitive reports go through SECURITY.md. -->
+<!-- Reviewer: CONTRIBUTING.md#review. Sensitive -> SECURITY.md. -->

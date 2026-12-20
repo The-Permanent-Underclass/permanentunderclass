@@ -1,24 +1,29 @@
-# Training · Advance one model version
+# Training: advance one weight version
 
-**Question.** Can independent volunteers contribute to a training update that another party can check and resume without double-counting work or exposing the training examples?
+Can a few volunteers move a checkpoint forward, have it checked, and survive a restart without applying it twice or leaking the batch?
 
-## Try one step
+## One step
 
-Run `python -m experiments.walkthrough`. Start with a scalar weight of 1, prediction `w × x` and half squared error. The two public examples are `(1, 3)` and `(2, 4)`. Their gradients `x × (w × x − target)` are −2 and −4. The mean is −3. With a learning rate of one third, the new weight is 2.
+`python -m experiments.walkthrough`. `w=1`, pred `w*x`, half-squared error. Examples `(1,3)`, `(2,4)`. Grads: `1*(1-3)=-2`, `2*(2-4)=-4`. Mean -3, lr 1/3 -> `w=2`. Two pieces in, one weight out, and A's grad alone can't move it.
 
-This is a hand-checkable arithmetic control. It does not implement a training service, private data handling or checkpoint storage.
+## Contract
 
-## Build against this contract
+- **In.** Parent checkpoint, optimizer state, step, data manifest (digest per shard), op order, seed policy, precision profile, caps.
+- **Slice.** Disjoint batch range. Expected coverage derived from the manifest, not from what workers report. Reduction order + rounding pinned. Treat grads/opt-state/child as private when they touch private rows.
+- **Commit.** Parent -> one child. Credit once. Fastest subset can't quietly rewrite the manifest.
+- **Stop.** Missing example, dup update, wrong parent, poisoned grad, bad check, missing auth. Resume from last accepted parent, fresh attempt state.
 
-- **Input.** A fixed base checkpoint, optimizer state, step number, authorized public data manifest, operation order, seed policy, arithmetic profile and resource limits. A checkpoint records the model and state needed to resume.
-- **Assignment.** A disjoint batch or specified portion of an update. Derive expected coverage independently. Pin reduction order, precision and rounding. Treat gradients, optimizer state and checkpoints as sensitive where they depend on private data.
-- **Decision.** Check every required contribution and the reduction. Advance from exactly one parent checkpoint to one accepted child. Record credit at most once. Never let the fastest subset silently change the training data.
-- **Failure.** An omitted example, duplicate update, incompatible parent, poisoned contribution, invalid check or missing authorization prevents publication of a new checkpoint. Resume from the last accepted parent with fresh attempt state.
+## Checks that matter
 
-## Evidence needed
+- replay {batch slice, order, lr, seed} -> byte-equal grad, then byte-equal child
+- apply twice -> rejected (same step, same parent)
+- reordered reduction -> either same bytes (defined order) or explicit mismatch, never silent
+- kill at each edge: after apply-before-ack, after ack-before-settle
 
-Begin with public synthetic examples and a fixed update order. Compare against an independent single-process control. Exercise cancellation, reordering and recovery. Record update fidelity, useful examples per second, memory, traffic and checkpoint cost. Later training on a real model needs a frozen dataset, provenance and rights review, learning-quality target and safety evaluation. These criteria remain open.
+## Scale target
 
-**Private conversations never become training examples.** Gradients [can reveal original data](https://arxiv.org/abs/1906.08935). Secure aggregation alone cannot establish the privacy of checkpoints or the correctness of individual updates.
+Same class as inference: a frontier MoE, 1 update = LoRA/adapter or one layer group per contributor, not a full dense grad. Report useful examples/s, bytes moved, checkpoint write cost, peer RAM. Real runs need a frozen dataset + rights + eval gates before they count.
 
-[Find training work](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+training%22) · [Privacy requirements](../privacy.md) · [Shared contracts](../contracts.md)
+**Prompts never become rows.** Grads invert to text ([1906.08935](https://arxiv.org/abs/1906.08935)); secure aggregation alone doesn't save you if the child checkpoint memorized the batch.
+
+[Training issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+training%22) · [Privacy](../privacy.md) · [Contracts](../contracts.md)

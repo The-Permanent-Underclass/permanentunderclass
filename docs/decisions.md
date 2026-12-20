@@ -1,39 +1,41 @@
-# Decision record
+# Decisions
 
-The [charter](../CHARTER.md) is the authority on outcomes. The [architecture](architecture.md) is the baseline for dividing implementation work. No private protocol, deployment or performance claim is approved.
+One row per rule that others build on. Superseded rows stay, marked. New ones get the next ID and a file in `docs/decisions/<issue>-<name>.md`.
 
-## Fixed project decisions
+## Project
 
 | ID | Decision | Consequence |
 | --- | --- | --- |
-| D07 | The mission includes inference, training and general compute on machines people already own. | Work begins on all three tracks now. Share safety requirements, review each workload separately. |
-| D08 | Prompt confidentiality is mandatory. Supersedes D06. | Readable token IDs, activations, gradients and scores belong only in public controls. No private deployment by disclosure or consent. |
-| D09 | No one remote operator can run the entire route. The required minimum follows from a privacy proof. | Group observations by actual control, even across linked jobs and retries. No fixed node count is approved. An unknown or unenforceable threshold blocks admission. |
+| D07 | Scope = inference + training + compute on owned boxes. | Three tracks from day one, shared G1/G3-G9, own acceptance test each. |
+| D08 | Prompt privacy mandatory, no consent switch. Supersedes D06. | Readable tokens/acts/grads live only in controls. |
+| D09 | One operator can't run the route; N follows from the proof. | Group observations by control, across jobs + retries. Unknown N = no admit. |
+| D10 | Apache-2.0 outbound. | Matches exo + dfin; keep MIT notices for petals/hivemind/llama.cpp if copied. |
+| D11 | Repo owned by the PermanentUnderclass org, public, fork+PR. | Owner holds no unique key to the repo or the directory. |
 
-These decisions amend the [earlier inference scope](sources/project.md). The project owner supplied the mission and clarified the privacy and parallel research requirements. The formal proof standard in [the privacy specification](privacy.md) is a proposed way to test D08. Feasibility remains unknown.
+## Engineering
 
-## Engineering baseline
-
-| ID | Choice and reason | What would change it |
+| ID | Choice, reason | Flips if |
 | --- | --- | --- |
-| D01 | One network stack. Import concepts from EXO and Petals. Their discovery, request distribution and routing expose information or alter membership probabilities. | A reviewed implementation with equivalent transport, disclosure, replay and selection tests. A throughput gain alone is insufficient. |
-| D02 | Treat dfin as a benchmark and source of small adapters. Its boundary, routing, hub and cancellation behavior need qualification. Prefer the archived typed engine contract. | A pinned comparison meeting the same interfaces, tests, licensing and build requirements. |
-| D03 | Publish plans before choosing participants. Keep per-client speed, location and trust preferences out of draws. | A new reviewed anonymity argument and selection proof covering actual failures and retries. |
-| D04 | Measure whole-stage replicas and grouped CPU verification separately. Keep the small volunteer in the product computation. | A verified equivalence proof or a distinct validated grouped protocol. No transfer by analogy. |
-| D05 | Use the transport-only experiment to rule out infeasible schedules before model deployment. Keep isolated LAN baselines out of the shipping binary. | Direct evidence for the fully verified route can replace estimates. |
-| D06 · Superseded | The earlier policy only refused requests that explicitly needed confidentiality. | Replaced by D08. Unavailable for any user request. |
+| D01 | One stack. Import ideas from EXO/Petals, not their discovery/routing (they leak + bias draws). | a reviewed impl with equal transport+replay+draw tests; speed alone isn't it |
+| D02 | dfin = benchmark + small adapters (typed engine, framing, cancel). | a pinned compare at the same interfaces |
+| D03 | Publish plan before picking peers; speed/loc/trust out of draws. | new anonymity + selection proof covering failures |
+| D04 | Measure whole-stage and grouped separately; 4-core box stays in the product path. | an equivalence proof, or a validated grouped protocol |
+| D05 | Transport sim first to kill infeasible schedules; LAN baselines stay out of the binary. | measured route beats the estimate |
+| D06 | superseded by D08 (opt-in privacy). | - |
 
-## Changing a decision
+## Changing one
 
-Open a decision proposal. Explain the affected goals, alternatives and strongest counterexample. Use the [review process](../GOVERNANCE.md) before changing a shared contract. Once accepted, add a separate file named `docs/decisions/<issue-number>-<short-name>.md`, link it here and mark what it supersedes. Keep the original evidence. Include status, tested revision, outcome, reviewer, rollback and affected IDs. Routine fixes need no decision record.
+Issue (`decision` label): what breaks, alternatives, strongest counterexample, rollback. Then a file. Then this table. [Review path](../CONTRIBUTING.md#review).
 
-## Unresolved release blockers
+## Open blockers
 
-- Which protocol and operator separation evidence satisfy G9 for each complete workload while preserving anonymity. How to cover all retries, shared roles, traffic patterns and billing without weakening the existing no-decoy policy.
-- Which protected training and compute operations can be isolated, checked and recovered within consumer resource limits.
-- How to select grouped workers and independent checkers, bound collusion under correlated participation, authenticate group evidence, price shared verification and repair safely.
-- Which native revisions, exact numerical profiles, stage caps, route lifetimes and attempt budgets actually work across owned hardware.
-- Whether public Tor can carry the full critical path at the required latency and cost, including generation, evidence, payments and retries.
-- Whether issuance, private claims, reserves, operational independence and recovery meet the [security requirements](../SECURITY.md).
+1. **Q2 arithmetic.** Which protected scheme clears G9's same-distribution test, and what N it forces, incl. checker + retries + billing patterns.
+2. **Grouped bound.** Selection with correlated workers/checkers, shared reducers, dropouts; how group evidence is authenticated; how shared checking is priced.
+3. **Real numbers per target.** Native revisions, precision profile, stage caps, route lifetime, attempt budget on owned boxes (esp. 4c/8GB).
+4. **Public Tor.** Actual p50/p95 per step incl. evidence, pay, retry. Simulation says 2.05 s at 350 ms compute; wire will say more.
+5. **Money.** Blind issuance, private claims, reserves, guardian split, recovery, legal read, two mints that don't share an operator.
+6. **Training + compute isolation.** Which ops survive rlimits+sandbox and replay in consumer RAM.
 
-Failure to resolve any blocker leaves release closed.
+Each one closes with a review file and an issue number. Any still open = no release for that workload.
+
+[Charter](../CHARTER.md) · [Security](../SECURITY.md) · [Privacy](privacy.md) · [Roadmap](roadmap.md)

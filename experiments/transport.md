@@ -1,33 +1,35 @@
-# T1 · Measure communication without a model
+# T1: message cost without a model
 
-**Question.** How much of the 600-second budget is consumed by messages alone? This is a proposed experiment. The repository currently supplies its [offline comparison](README.md). All cases here use public synthetic inputs. The readable controls omit protection overhead and cannot qualify a private path. No transport harness has been built here.
+How much of 600 s is just bytes on the wire? Offline numbers exist ([budget](README.md#does-the-schedule-close)); this buys real ones. Question first, harness second, three steps.
 
-## Build in three changes
+## Build order
 
-1. **In-memory trace.** Implement a deterministic event queue with a virtual clock, fixed public payloads and role-local contexts. Record only aggregate critical-path times and bytes. Start at eight stages, five replicas, one spare draw, 100 ms per one-way transfer, no queue, no serialization and zero compute. Check 17 sequential crossings and 1,700 ms. A same-stage pledge fanout uses R × (R − 1) directed messages per stage. For R = 5 this is 20, even though it consumes only one ideal crossing.
-2. **Local onion harness.** Adapt the isolated [dfin transport tests](../docs/sources/dfin.md) into separate requester, worker and checker processes with public fixtures. Strip direct paths from the candidate transport. Use a dedicated test Tor network and disposable keys. Instrument permitted sockets and attempts at the application boundary. Test failures before moving to multiple machines. Configuration that cannot verify the required Tor protections is ineligible for anonymity evidence.
-3. **Several owned hosts.** Preserve the same frames and state transitions. Separate client timing from worker-local durations with monotonic clocks. Verify role placement without publishing host identifiers. Report physical hosts and emulated roles separately. No real prompts, accounts or funds. Independent approval is required before leaving an isolated lab. No public Tor load generation.
+1. **Virtual clock.** Event queue, fixed payload sizes, role-local ctx. Emit critical path + bytes. Check the anchor: 8 stages, R=5, 1 spare draw, 100 ms one-way, 0 compute -> 17 crossings, 1,700 ms. Pledge fanout = R(R-1) = 20 msgs/stage, still 1 crossing.
+2. **Local onion, separate procs.** Requester / worker / checker from [dfin's tor tests](../docs/sources/dfin.md), direct paths stripped, dedicated testnet, throwaway keys. Instrument attempt sites + sockets. Fail cases before multi-host.
+3. **3 owned hosts.** Same frames, same states. Monotonic clocks split client vs worker-local. Publish hosts + emulated roles separately.
 
-## Freeze the inputs
+## Fixtures
 
-Set a deterministic fixture ID, binary and configuration digests, signed plan version, complete admissible message trace, exact payload lengths, maximum allocation, concurrency, deadlines, lifetime draws, repetitions and stop conditions. Record whether control messages, authentication and journal writes are real or simulated.
-
-| Family | Required shape | Why |
+| Family | Shape | Why |
 | --- | --- | --- |
-| Historical whole-stage | S = 2, 4, 8 where feasible. Include all pledges, openings, feeder data, proof reports, receiver checks and installation. | Compare ideal crossing arithmetic to the slowest required arrival. Never reduce verification to hit a target. |
-| Grouped worker | One projection split into 2, 4 and 8 disjoint slices. Include dispatch, all returns, authenticated checker inputs, replay evidence, reduction and the next dependency. | Derive the critical path from the graph. No whole-stage formula or bound applies. |
-| Boundary stress | GLM cuts of 24,576 and 32,768 bytes. Ergo return payloads of 1,048,576 and 32,768 bytes per sampling position in separate runs. | Distinguish worker-to-worker activation bandwidth from client receive cost. A smaller return needs a different client. |
+| whole-stage | S in 2,4,8; pledges, openings, feeder, reports, install | ideal crossing vs slowest required arrival; never drop a check to hit a number |
+| grouped | 1 projection -> 2,4,8 slices; dispatch, returns, checker inputs, replay, reduce, next dep | graph-derived; no closed-form bound |
+| boundary | cut 24 KiB + 8 KiB/row; return 1 MiB vs 32 KiB/pos | worker-to-worker vs client downlink |
 
-Begin with one fixed input position. Then try prompt lengths 512 and 4,096, chunked by the same published policy. Compare draft widths 1 and 4 only after the single-position trace is exact. Charge every proposed row and response. There is no real draft acceptance rate in a transport fixture.
+Freeze: fixture id, digests, plan ver, allowed trace, exact lengths, max alloc, concurrency, deadlines, draws, repeats, stop rule. Say what's real vs simulated (auth, journal, control msgs).
 
-## Execute and inspect
+Run: 1 pos first, then 512 / 4,096 prompt chunked. Draft width 1 vs 4 only once the 1-pos trace is exact. Charge every proposed row.
 
-- **Control.** With no model, workers return precomputed public data of the correct size. In the virtual trace, switch serialization and queueing on separately. In the network trial keep real framing, identity checks, pledge and acceptance dependencies. A stubbed signature or receipt is a labeled incomplete trace.
-- **Sampling plan.** First prove one successful step. For the steady-state experiment use three fresh sessions per configuration, five warm-up steps and 100 timed steps per session on dedicated infrastructure. Retain setup time and warm-up counts separately. Hold all other settings fixed and rotate case order. These are proposed starting counts, subject to pre-registration.
-- **Metrics.** Report cold connection and first-result latency, warm per-step p50, p95 and maximum, failed and timed-out count, bytes by channel including retransmission, slowest required arrival, queue time, journal and verification time. Use nearest-rank quantiles on completed steps. Report all attempts, deadlines, setup and failures separately. No success-only throughput claim.
-- **Negative controls.** Block Tor mid-discovery and mid-step, supply a mismatched pinned key, delay a pledge past timeout, withhold a verifier response and deliver a stale result after replacement. Require zero direct attempts, zero leaked markers, no incorrect commit and bounded cleanup. See [S1–S6](../SECURITY.md).
-- **Decision.** A failed isolation or correctness check stops the run. If even the optimistic schedule exceeds the task budget, reject that configuration. If it fits, proceed to verified computation. Treat a zero-compute trace as an observed baseline. It cannot establish a universal physical minimum or a release pass.
+## Read it
 
-## Handoff to V2
+- **Control.** Precomputed bytes of the right size; toggle serialization and queue separately. Stub sig/receipt = labeled incomplete.
+- **Samples.** 1 good step first. Then 3 fresh sessions x (5 warmup + 100 timed). Setup kept separate. Rotate order. Pre-register.
+- **Metrics.** cold connect, first result, warm p50/p95/max, timeouts, bytes/channel incl. resend, slowest arrival, queue, journal, verify. Nearest-rank. Report failures next to throughput.
+- **Failure cases.** kill Tor in discover + in step, wrong pinned key, late pledge, mute verifier, stale post-swap reply -> 0 direct, 0 marker leak, no bad commit, cleanup (S1-S6).
+- **Call.** Isolation fail -> stop. Optimistic > budget -> kill config. Else hand to V2.
 
-Replace one response stub at a time with a checked CPU projection and independent replay. Compare the first divergent byte, peak memory, critical path and committed prefix against the in-memory control. Preserve the inputs and failure schedule. Publish only a redacted [result record](result-template.md).
+## Handoff
+
+Swap one stub at a time for a checked CPU projection + independent replay. Diff first bad byte, peak RSS, critical path, committed prefix vs the 0-compute run. Same inputs, same failure schedule. Publish redacted [result](result-template.md).
+
+[Planner](README.md#does-it-fit) · [Contracts](../docs/contracts.md) · [Roadmap](../docs/roadmap.md)
