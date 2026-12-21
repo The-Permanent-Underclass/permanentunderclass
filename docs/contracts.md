@@ -1,96 +1,92 @@
-# Component contracts
+# Contracts
 
-Read [one job](architecture.md) first. These are design constraints for contributors. They do not select a wire format, privacy construction or production implementation. The interface names below describe responsibilities.
+Interfaces, not implementations. Read [architecture](architecture.md) first. Everything here is testable in-process before any socket exists.
 
-## What stays fixed across tracks
+## Fixed across workloads
 
-- **Workload.** Each track defines its inputs, complete dependency graph, numerical rules, permitted effects, acceptance predicate and recovery state. Inference commits a token prefix, training commits a checkpoint, and compute commits an operation result.
-- **Authority.** The public planner can propose work partitions. The directory can certify eligibility. The client alone admits the job, chooses a compliant roster and commits results. A worker can propose a result but cannot authorize it.
-- **Privacy.** No real request can leave the requester without an approved [operator policy](privacy.md) covering the job and related history. A proof must cover setup, computation, verification, installation, retry and settlement. Unknowns stop the operation locally. There is no remote path for private work today.
-- **One transport.** Use a single reviewed onion transport for every inter-machine operation. Keep calculators and public controls independent of a production client. Do not chain EXO, Petals and dfin networks.
+- **Job** = inputs, dep graph, arithmetic rules, allowed effects, accept predicate, recovery state. Inference commits a prefix, training commits a checkpoint, compute commits a result.
+- **Authority**: planner proposes cuts. Directory certifies eligibility. Client admits, draws, commits. Worker proposes. Nobody but the client authorizes a result.
+- **Privacy**: no send without an admitted [operator policy](privacy.md) covering job + lineage. Unknown = local stop.
+- **One transport**: one onion stack for everything (enroll, shard, dir, check, backup, repair, pay, update). No chaining EXO+Petals+dfin networks.
 
-## Planning and admission
+## Plan + admit
 
-Before a job, define a versioned plan for the workload, dependencies and configuration. Identify each required input, deterministic operation, output schema and limit. Count runtime, guest overhead, outstanding allocations, memory for the entire reserved context and device-specific scratch space. Keep a worker’s peak resident use within its declared cap. For models include embeddings, tied weights, attention cache, sparse experts and the output head. Never count disk or swap as available RAM.
+Plan = versioned: workload, deps, per-input op, output schema, limits. Memory per slice = weights + KV at full reserved ctx + workspace + runtime/guest. Peak RSS <= declared cap, disk/swap never counted.
 
-Use [EXO's allocation ideas](sources/exo.md) and [Petals' capacity planning](sources/petals.md) offline. The planner consumes aggregates without addresses, peer IDs, real-time routes, prompts or wallets. It reports feasibility or the missing capacity. The client applies the same approved selection rule for everyone. Optimizing layouts never authorizes a faster or less private roster.
+Use EXO's pending-alloc accounting and Petals' scarcity placement offline on aggregates (no peer ids, no prompt, no wallet). Planner answers fit / shortfall; client draws; optimizers never get a vote on the roster.
 
-Check admission locally **before any request-triggered contact, reservation or charge**. Use previously verified inputs and directory, policy and pricing evidence refreshed independently of the request. Check the plan, authorization, expiry, actual roster, proof of separation, related history, attempts, resource limits and maximum cost. An unsupported minimum or a participant's assurance of independence is insufficient.
+Admit locally, before any request-shaped packet: plan, epoch, expiry, roster, separation evidence, lineage draws, spares, limits, max cost. Re-admit every turn + retry, even same peers. Roster change or expiry = pause. Unknown = no send. Reconciling old decisions never authorizes new work.
 
-Repeat admission for every turn and retry, even with the same participants. Pause when the roster changes or evidence expires. Unknowns, lost history or a failed check mean no dispatch. Reconciliation of prior decisions must never authorize new work.
+## Who does what
 
-## Responsibilities
-
-| Component | Takes and returns | Must reject |
+| Piece | in -> out | rejects |
 | --- | --- | --- |
-| Plan builder | Verified artifact manifest, operation definitions and bounds → complete expected graph | Unknown operation, changed precision, missing dependencies or unchecked outputs |
-| Capacity planner | Plan candidates and aggregate hardware classes → legal partitions and estimated costs | Identifying data, gaps, whole-model placement or insufficient capacity |
-| Directory | Signed records, authority history and test results → certified roster of eligible roles for a period | Expired or conflicting records and invalid handoffs |
-| Client admission | Approved protocol, certified roster, authorization and full attempt history → permitted assignments | Unknown operator control, privacy or resource limits, unsupported threshold, stale state or over-budget retry |
-| Onion transport | Authorized neighbor, pinned identity and isolated session → bounded authenticated messages | Wrong destination, peer DNS, fallback, oversized frame, unknown tag or replay |
-| Artifact store | Authenticated model, checkpoint or fixture manifest → verified read-only owned inputs | Wrong revision, shape, offset, alias, replacement after validation or excessive residency |
-| Worker | Exact checked base, permitted inputs and operation → provisional piece and state change | Missing prerequisite, stale attempt, unplanned branch or side effect |
-| Checker and receiver | Independent expected plan and protected execution → evidence for every dependency and reduction | Missing, duplicate, disputed or altered work, or exposure to the checker |
-| Local client | Complete evidence and checked result → durable decision and installation messages | Ambiguous base, evidence gap, unverified receipt or inconsistent state |
-| Wallet | Bounded authorization and accepted work → ticket acceptance, redemption or refund | Excess work, duplicate charge or revealing a protected request |
+| plan builder | manifest + ops + bounds -> full graph | unknown op, changed precision, missing dep, unchecked output |
+| capacity planner | candidates + hw classes -> cuts + est | peer ids, gap, whole model on one box, short capacity |
+| directory | signed records + history -> period roster | stale, conflicting, bad handoff |
+| client admit | policy + roster + lineage -> assignment | unknown control, over cap, weak threshold, stale state, over-budget retry |
+| onion transport | pinned peer + isolated session -> bounded frames | wrong dst, peer DNS, fallback, oversize, replay |
+| shard store | signed manifest -> read-only owned bytes | wrong rev, shape, alias, post-validate swap |
+| worker | checked base + inputs + op -> slice + state | missing prereq, stale attempt, side effect |
+| checker | expected graph + own shards -> verdict per dep | missing/dup/disputed, or leaks its view |
+| client | evidence + result -> journal + install msgs | ambiguity, gap, bad receipt, inconsistent state |
+| wallet | bounded auth + accepted work -> accept/redeem/refund | excess, dup, leak via billing |
 
-Begin with in-memory controls. The candidate runtime uses safe Rust for parsing and state machines. Native model execution belongs in a separate worker process with local IPC, restricted resources, read-only artifacts and no network privileges. A workload cannot choose peers, sign for itself or load user-supplied executables.
+Rust for parse + state machines, worker a separate proc (IPC, rlimits, RO shards, no net). A workload never picks peers, signs its own result, or loads user code.
 
 ## State and failure order
 
-| From | To | Required condition |
+| Edge | Needs |
+| --- | --- |
+| local -> admitted | all local checks; feasibility alone isn't admission |
+| admitted -> provisional | counters persisted; evidence bound to (plan, pos, rev, input, expiry, prev state) |
+| provisional -> checked | full coverage, bytes match, reduction verified |
+| checked -> decided | client validates chain, journals output + anchors + tickets before reveal |
+| decided -> installed | payer signs cumulative per ticket; worker persists first; install only accepted |
+| installed -> reconciled | settle prefixes w/o payer online; retry never revokes/dups |
+
+Drop a role/stream: freeze, close attempt, reconcile, replacement draw, replay from committed prefix, generation++, keep full exposure+draw+spend history. Stall on a live stream: wait to deadline. New conn to same worker = new attempt. Never splice provisionals across attempts.
+
+Cancel = kill outstanding work, can't un-decide. Idle route reuse: same client scope, model, policy, one unambiguous committed prefix (incl. images), inside lifetime. New HTTP request = new reservation, same lineage draw cap. Crash doesn't reset counters.
+
+## Inference controls
+
+A **stage** = consecutive layers. **cut** = state crossing. **replica** = repeat of a stage. **group** = assignments one checker replays.
+
+| | whole-stage | grouped CPU |
 | --- | --- | --- |
-| Local | Admitted | Pass every local admission check. A feasible roster alone is insufficient. |
-| Admitted | Provisional | Persist attempt and budget counters. Bind assignment-local evidence to plan, position, revision, input, expiry and previous accepted state. |
-| Provisional | Checked | Require exact coverage, matching evidence and verified reduction. Only then may dependent work proceed in the same attempt. |
-| Checked | Decided | Client validates the full chain and saves the exact output, accepted state, recovery anchors and ticket decisions before exposure. |
-| Decided | Installed | Payer signs cumulative acceptance per worker ticket. A worker persists financial evidence before acknowledging. Install only accepted state. |
-| Installed | Reconciled | Settle accepted work independently of future payer availability. Retries cannot revoke or duplicate an accepted result. |
+| job | reference for cost/verify/recover | useful work on the 4-core box |
+| boundary | client head+tail (label variants) | token ids out, checked scores in, all layers on volunteers |
+| check | signed commitments pre-opening, unanimity, feeder bytes | independent GPU replays group, qualified CPU fallback, full cover |
+| bound | capture math for this selector | open, per-group proof (A1) |
+| timing | 1 + 2S crossings | from graph: fanout, return, reduce, checker queue |
 
-If a required role or stream is lost, freeze dispatch and close the failed attempt. A stall on an intact stream can wait within its deadline. A new connection, even to the same worker, requires a new attempt to resume work. Reconcile durable decisions first. Update the generation on replacement. Retain the complete exposure, draw and spending history. Replay from the last committed state only if authorized sources, qualifying replacements and budgets remain. Otherwise stop. Never merge provisional results across attempts.
+**Bridge experiment**: toy model, one projection: (a) inside a stage, (b) split 2 rows/`[2:6]`. Checker owns its own copy of the weights, recomputes 6 rows from (plan, vector) not from A/B's op list, compares bytes, then forwards. Add one op at a time. Equality here only proves arithmetic agreement. (`python -m experiments.walkthrough`)
 
-Cancellation ends outstanding work. It cannot erase a prior decision. Reuse an idle inference route only for the same authorized client scope, model and policy with one unambiguous exact committed prefix including images, within its lifetime. A fresh HTTP request needs a new reservation but does not reset conversation draw limits. A crash cannot reset counters.
+### Candidate checker
 
-## Public inference controls
+Replay whole group from last accepted cut, own shards, commit to hash before seeing workers' hashes, then compare. Must report a branch nobody ran. Worker doesn't pick its checker. Protect: inputs, retained state, commits, compare msgs, receipts, openings. Byte-equal logical result; wire may differ. Widen group -> less sync, more checker RAM + blast radius; measure both.
 
-The following experiments involve readable, redistributable inputs. Their results must be re-established under any protected design before they support release. A **stage** owns consecutive layers. A **cut** carries the next stage's required state. A **replica** repeats a whole stage. A **group** is a collection of related assignments checked together.
+### One grouped step
 
-| Property | Whole-stage comparison | Grouped CPU experiment |
-| --- | --- | --- |
-| Purpose | Reference implementation for cost, verification and recovery experiments | Test useful work on existing machines |
-| Boundary | Earlier design has local head and tail. Explicitly label variants. | The harness sends public token IDs and receives checked scores. All language-model layers run on volunteers. |
-| Evidence | Independently chosen complete replicas exchange signed commitments before signed openings. Require unanimity and matching feeder bytes. | Workers produce exact pieces. Independently selected GPU checkers replay groups, with qualified CPU fallback. Require exhaustive coverage and independent state checks. |
-| Security status | Conditional capture calculation for this selector and its assumptions only | Open. Prove how each piece, checker, reduction and replacement remains covered before real use. |
-| Timing | One head crossing plus two sequential crossings per stage in the idealized schedule | Derive from the graph. Include fanout, worker return, aggregation, checker queue, evidence and dependencies. |
+1. **Prep**: verify release/dir/plan/eligibility -> reserve window (lab: fake wallet, 0 values). Per-assignment ids. Worker sees neighbors + metadata only.
+2. **Pin base**: bind (plan, op, range, pos, attempt, gen, prev state, schema, input, expiry). Wire uses assignment-local ids, never a shared conv id.
+3. **Eval**: A `[0,2)`, B `[2,6)`, same vector. Checker derives ranges itself, recomputes 6 rows with own bytes.
+4. **Check+combine**: exact roster, disjoint cover, row order, matching bytes, linked evidence. Combiner has no authority. Validate router idx, expert branch, norms, cache writes. No unchecked branch forwards.
+5. **Decide**: client checks chain + returned logits, samples local, journals prefix + sampler + anchors + tickets, reveals. Tool calls = untrusted input to a sandbox with its own grant.
+6. **Recover**: B dies pre-4 -> discard, reconcile, replacement draw, replay committed. Late B reply rejected. Crash post-5 -> idempotent recover, never resample/pay twice. Unsure -> last verified prefix.
 
-**The experiment that connects them.** On a public miniature model run the same projection once inside a complete stage, then divide it across two CPU workers. Reconstruct the same cut with a verifier that owns its own reference weights. Check every row and cache update before forwarding. Expand one operation at a time. A successful equality test establishes arithmetic compatibility only.
+## Costs to measure
 
-### Candidate independent checking
+| Thing | Bytes | @10 Mbit/s |
+| --- | ---: | ---: |
+| 256k FP32 scores / sampling pos | 1,048,576 | 839 ms |
+| 32k FP32 hidden / row | 32,768 | 26 ms |
+| 2048 int32 positions + 6,144 F32 shared keys | 24 KiB + 8 KiB/row | framing |
+| 8 stages, R=5, 100 ms one-way | 17 crossings | 1,700 ms |
 
-Start with a complete reference evaluator per group on public inputs in the laboratory. A checker independently replays the group's entire dependency graph from the last accepted cut and its own authenticated shards. It must be able to report a missing branch even when every primary worker omits it. Checkers commit to their computations before learning other parties' results. Only after that exchange may they compare worker evidence. A worker cannot select a checker.
+Prefill: chunk by published size, pipeline checks, count cold vs cached, no cross-user cache reuse. Spec: fixed-width draft, target checks every branch, only verified prefix persists, charge every evaluated pos. Churn: reserve spare cache pre-admission, rebuild only authorized state, diff next logits against uninterrupted run.
 
-Private verification must protect checker inputs, retained state, commitments, comparison messages, receipts, openings and recovery records. No operator may replay the entire route. Check byte equality of the canonical logical results and state under protection. Randomized wire representations may differ. How to achieve that check privately remains open.
+Buckets: boundary payloads (count the local down + compute for the fat return variant), prefill, spec accept/rewind, churn recovery.
 
-For a release candidate, vary group width and checker multiplicity under a reviewed common policy. Larger groups reduce coordination but require more checker memory, widen content exposure and can make one checker critical to many assignments. Smaller groups add synchronization. Count the cost of copying inputs, transmitting results, preserving replay state and waiting for the last checker. Compare with a control that assigns an independent check per operation.
-
-The A1 review must define, for each dependency, exactly which cooperating parties could cause an incorrect acceptance. Include a shared checker going bad, a reducer substituting bytes, and a selective dropout forcing a new roster. Require independent review of the joint risk across groups and the entire retry history. Until then this schedule is for public lab data only.
-
-### One public grouped step
-
-1. **Prepare.** The client verifies release, directory, model plan and eligibility. Only after full local admission can it reserve a bounded window. In the lab a local fake records zero-value events. The future client issues distinct per-assignment identities and private instructions. A worker sees its assigned neighbors and necessary metadata.
-2. **Pin the base.** Bind the plan, operator, range, position, attempt, generation, previous accepted state, tensor schema, input and expiry to local evidence. Use assignment-local identifiers on the wire. Never transmit a common conversation ID for every peer to log.
-3. **Evaluate.** For a toy six-row projection let CPU A own `[0,2)` and CPU B own `[2,6)`. They receive the same accepted vector. The independent checker derives those ranges from the plan and recomputes all six rows using independently authenticated weights. A worker's list of operations cannot define what the checker checks.
-4. **Check and combine.** Require the exact roster and disjoint cover, deterministic row order, matching bytes and linked evidence. A proposed combiner may assemble bytes but has no authority to approve them. Authenticate the combined result and verify reductions, routing indices, expert branches, normalization and cache writes. Continue only when every dependency passes. No unchecked branch may reach the next operator.
-5. **Decide.** After the final projection, the client checks the complete chain and returned logits. Sample locally. Journal the accepted prefix, sampler state, recovery anchors and ticket decisions durably before revealing output or signing acceptance. Install only the accepted cache prefix. Treat any model-generated tool call as untrusted input to a separately authorized sandbox.
-6. **Recover.** If B disappears before step 4, discard tentative work for the failed attempt. Freeze dispatch, reconcile outstanding decisions, consume a replacement draw and replay the committed prefix from authenticated sources. Reject B's late reply. Never splice a new half into the old attempt. If the client crashed after step 5, recover that decision idempotently. Never resample, display as new or pay twice. If uncertain, stop at the last verified prefix.
-
-In this control a replacement may see the public fixture. A protected implementation must re-evaluate the entire cumulative view. A cold restart is a budgeted event in the same conversation lineage.
-
-### Costs to measure
-
-- **Boundary payloads.** An Ergo sampling position with 262,144 FP32 scores is 1,048,576 bytes. Its 8,192-wide FP32 hidden vector is 32,768 bytes. At a hypothetical 10 Mbit/s the serialization floors for one copy are about 839 ms and 26 ms. [Source dimensions](sources/project.md). Compare the two return variants, counting the additional local download, RAM and computation. The second changes the weight-free client requirement and cannot replace the default silently.
-- **Prefill.** Chunk the prompt with a plan-wide size. Pipeline checked chunks across stages. Count cold and cached prefixes separately and prevent cache reuse across users. Measure total bytes including evidence and distribution.
-- **Speculation.** Try fixed-width public drafts. The target evaluates every candidate and verifies every branch. Only the verified prefix survives. Charge all evaluated positions according to policy. Measure actual accepted tokens, upload cost and rewind overhead. Use one chunk size and speculation policy per model and no decoy traffic under the existing policy. Review observable timing, shape and acceptance variation separately under G9.
-- **Churn.** Reserve cache and replacement capacity before admission. Rebuild only authorized state. Compare recovery time and next logits with an uninterrupted run. Maintain stop conditions for insufficient coverage, custody, latency and resources.
-
-See [the workload guides](architecture.md#what-changes-with-the-job) for independent training and compute tests. The [roadmap](roadmap.md) describes when to combine evidence.
+[Roadmap](roadmap.md) decides when to combine. [Tracks](architecture.md#same-loop-three-workloads) hold per-workload tests.

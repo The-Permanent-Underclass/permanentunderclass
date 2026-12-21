@@ -1,22 +1,26 @@
-# Compute · Return one bounded result
+# Compute: return one bounded result
 
-**Question.** Can volunteers evaluate a precisely described operation while keeping control of their machines and protecting the requester's data?
+Volunteers run an op they can price in advance, on a box they still control, without the payload leaking.
 
-## Try one step
+## One step
 
-Run `python -m experiments.walkthrough`. The public vector `[3, -1, 4, 2]` is divided into two ranges. Their sums are 2 and 6. Check both against the known answers before returning 8. Losing a range invalidates the result. Even if an omitted range happened to sum to zero, it would still be missing.
+`python -m experiments.walkthrough`. `[3,-1,4,2]` split in two: A sums `3 + -1 = 2`, B sums `4 + 2 = 6`, merged 8. Drop a range that happens to sum to 0: still refused, coverage is positional. No "it averaged out".
 
-## Build against this contract
+## Contract
 
-- **Input.** An approved operation and version, input provenance, schema, integer range, overflow policy, output recipient, resource budget and deadline. Start with fixed operations on public fixtures.
-- **Assignment.** A disjoint range and a deterministic reduction. The volunteer chooses limits for CPU time, memory, storage and bandwidth. Requests carry data only. Reject scripts, executables, arbitrary packages, file paths, URLs and unknown operations before scheduling.
-- **Decision.** Require complete independent verification of the input coverage, every partial result and the final reduction. Return the result once and record any authorized credit once.
-- **Failure.** Invalid input, an excess allocation, unexpected effect, changed result or expired attempt stops the job. The isolation layer must prevent unrestricted filesystem, device, credential and network access. A retry does not expand permissions or reset the budget.
+- **In.** Op id + version, provenance, schema, int range, overflow rule, output recipient, budget, deadline. Ops are a closed list at first.
+- **Slice.** Disjoint range + deterministic reduction. Volunteer sets caps: cpu-s, RSS, disk, up/down KB.
+- **Commit.** Verify coverage, each partial, final reduction. Credit once.
+- **Stop.** Bad input, cap breach, surprise effect (file open, connect, fork), changed result, expired attempt. Retry inherits caps, never widens.
 
-## Evidence needed
+## Ops worth having first
 
-Specify and test one operation before adding a second. Measure total verified work, peak memory, traffic, cancellation and cleanup against a local control. Qualify sandboxing and resource enforcement independently. General compute is an active research goal. Arbitrary remote code execution is outside the initial design.
+sum/prod over int or F32 range, dot/matmul tile, hash preimage batch, sort+dedup tiling, integer eig/FFT tile. Each: expected output computed locally on a fixture, plus a wrong-by-one variant.
 
-Never use a compute request to bypass inference privacy. Private or unclassified data and any prompt-derived payload remain ineligible.
+## Isolation is the deliverable
 
-[Find compute work](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+compute%22) · [Privacy requirements](../privacy.md) · [Shared contracts](../contracts.md)
+rlimit + no-net namespace + RO mount + seccomp, measured not assumed: `ulimit -v 2048`, wall clock kill, `/proc` delta, `strace -f -e trace=network` must be empty, then cancel mid-run and check nothing leaked (S6, S10). **No uploads / exec.** Arbitrary code = a different project.
+
+**Never a privacy side door**: unclassified data + prompt-derived payload ineligible (S9), budget can't be raised by relabeling a job.
+
+[Compute issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+compute%22) · [Privacy](../privacy.md) · [Contracts](../contracts.md)

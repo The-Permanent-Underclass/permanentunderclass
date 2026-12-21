@@ -1,21 +1,22 @@
 ---
-name: Research experiment
-about: Test one claim against a public control
+name: Experiment
+about: One claim, one control, one refusal
 title: ""
+labels: experiment
 ---
 
-<!-- Read CONTRIBUTING.md first. Use SECURITY.md for sensitive findings. -->
+<!-- Read CONTRIBUTING.md. Private finding -> SECURITY.md. -->
 
-## Question
+## Claim
 
-Which track and charter goal does this address? What would disprove the claim?
+Track + G/D id. The number you expect, and what would prove it wrong.
 
-## Smallest useful comparison
+## Smallest run
 
-Name the public fixture, the control, one change, the files to add and the exact offline command. Link any dependency. What can start now?
+Fixture, control, one variable, files you'd add, exact command. What can start now.
 
 ## Done when
 
-- [ ] Another contributor can reproduce the expected observation.
-- [ ] A specified failure is detected before any result is accepted.
-- [ ] The limits of the evidence and any new operator observations are recorded.
+- [ ] second person gets the same number at a named revision
+- [ ] the fail case is detected before anything is accepted
+- [ ] one-operator view + limits written down

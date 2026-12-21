@@ -2,39 +2,53 @@
 
 > To democratize frontier open-weight AI by building a secure, anonymous distributed network that turns ordinary computers people already own into shared infrastructure for inference, training, and compute.
 
-A model can be open to download and still be too large for one person to run. We want people to share the work, check each other’s results and keep using the model if a provider disappears.
+A frontier MoE at 8-bit is about 1 TB of weights. Your laptop has 16 GB, so today you rent a GPU from someone who logs every token. Third option: slice the model across boxes people already have, check every piece, route over Tor so no single operator rebuilds your prompt, settle in Monero.
 
-**Private research repository.** The issue links below require access from the owner. The examples run locally on public numbers. There is no live network. No design here has yet shown that a remote operator cannot reconstruct a prompt. Do not send private data.
+**Runs today:** the offline walkthrough, the memory planner, the latency budget. `python check.py` is green on Python 3.9 with no packages.
+**Building next:** two hosts, one real layer cut, onion circuits for every hop.
+**Not yet:** live network, real weights on volunteers, private dispatch, payouts. [Order of work](docs/roadmap.md)
 
-[Website](https://permanentunderclass.me/) · [How it works](docs/architecture.md) · [What must be true](CHARTER.md) · [Find a first issue](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22good+first+issue%22) · [Contribute](CONTRIBUTING.md)
+## Why now
 
-## See the idea in a minute
+Three things in one week of December 2026:
 
-From the repository root, use Python 3.9 or newer. Once you have a checkout, the examples need no packages, accounts, models or GPU.
+- **Anthropic, Dec 18.** Next Opus blocks pretraining: tokenizers, architectures, optimizers, scaling, every model size. Internal models exempt. The assistant you'd ask about the optimizer gets worse exactly where the work is.
+- **TRACE Act, Dec 9.** Uploaders show government ID. Downloaders hand over name, country, affiliation, verified email, phone. Platform keeps IP and timestamps. $50k a violation. "Just download it" becomes "log in".
+- **The box stopped fitting.** 1 TB of weights against 16 GB of RAM. You're not short 7.9 GPUs, you're short all 8. Pooling is the only way one person runs the thing.
+
+What that forces: no accounts anywhere, weights as content-addressed shards over onion, every claim checkable with stdlib Python, money in Monero. [Full version](WHY.md)
+
+## Try it
 
 ```sh
-python -m experiments.walkthrough
-python check.py
+python -m experiments.walkthrough   # three tracks, one refusal
+python check.py                     # suite + markdown link check
+python -m experiments.planner       # does it fit this fleet?
+python -m experiments.budget        # is the schedule inside 600 s?
 ```
 
-Two simulated workers each return part of a result. The example checks both pieces against known answers and shows why a missing piece must stop the job.
+Expect index 2 for inference, weight 2 for training, sum 8 for compute, and a refusal when one piece is missing.
 
-## Three tracks, one rule
+## Three workloads, one rule
 
-| Track | What one step produces | Start here |
+| Track | One accepted step | First control |
 | --- | --- | --- |
-| [Inference](docs/tracks/inference.md) | A checked answer from the model the user chose | [Inference issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+inference%22) |
-| [Training](docs/tracks/training.md) | A checked update to one model version | [Training issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+training%22) |
-| [Compute](docs/tracks/compute.md) | A checked result from a bounded operation | [Compute issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+compute%22) |
+| [Inference](docs/tracks/inference.md) | one token, checked | six scores |
+| [Training](docs/tracks/training.md) | one update, applied once | one weight |
+| [Compute](docs/tracks/compute.md) | one bounded result | two partial sums |
 
-**No one remote operator may run the entire route or reconstruct the user’s prompt.** A person may control many machines. The minimum number of independent operators must follow from a reviewed design. It is unknown today. [Why counting machines fails](docs/privacy.md) · [Shared work](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked+label%3A%22track%3A+shared%22)
+The rule: **no operator runs the whole route.** Count what one person controls: nodes, roles (worker, checker, replacement), and the history across retries. Machines are cheap, operators are the unit. [How the minimum gets derived](docs/privacy.md)
 
-## Where to work
+## Where the work is
 
-- **New here?** [Choose an unassigned task](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked), comment with a plan and follow the [short contribution guide](CONTRIBUTING.md).
-- **Designing a component?** Read the [contracts](docs/contracts.md), [decisions](docs/decisions.md) and [roadmap](docs/roadmap.md).
-- **Testing a claim?** Start with the [experiments](experiments/README.md) and [security requirements](SECURITY.md).
+| You want | Start |
+| --- | --- |
+| a task, right now | [help wanted](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked) |
+| the design | [architecture](docs/architecture.md), [contracts](docs/contracts.md), [decisions](docs/decisions.md) |
+| to be useful in ten minutes | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| the words | [glossary](docs/glossary.md) |
+| an agent working here | [AGENTS.md](AGENTS.md) |
 
-[How decisions are made](GOVERNANCE.md) · [Conduct](CODE_OF_CONDUCT.md) · [Before widening access](docs/public-readiness.md) · [Edit the website](site/README.md)
+[Charter](CHARTER.md) · [Roadmap](docs/roadmap.md) · [Security](SECURITY.md) · [Site](site/README.md) · [Conduct](CODE_OF_CONDUCT.md) · [Why](WHY.md)
 
-The project draws on [EXO](docs/sources/exo.md), [Petals](docs/sources/petals.md), [dfin](docs/sources/dfin.md) and [earlier Permanent Underclass work](docs/sources/project.md). No upstream runtime or model ships here. [MIT license](LICENSE).
+Apache-2.0. Prior art: [EXO](docs/sources/exo.md), [Petals](docs/sources/petals.md), [dfin](docs/sources/dfin.md), [our earlier inference build](docs/sources/project.md).

@@ -1,20 +1,20 @@
 ---
 name: Reproducible bug
-about: Report an unexpected result using a harmless public example
+about: Wrong number, wrong refusal, crash. Public fixture only.
 title: ""
 labels: bug
 ---
 
-**For security or privacy concerns, follow SECURITY.md privately.** Avoid logs, identifiers and private data.
+<!-- Security/privacy issue? SECURITY.md, private first. -->
 
-## What went wrong?
+## What broke
 
-Which track, revision and public example? What did you expect and what happened?
+Track, revision, command. Expected vs got.
 
-## Smallest reproduction
+## Smallest repro
 
-Give exact offline commands, a minimal public fixture and any relevant Python or operating system version.
+Fixture + exact command + python/os. Three lines is fine.
 
 ## Fix check
 
-Which regression test should fail now and pass after the fix?
+The test that fails now and passes after.

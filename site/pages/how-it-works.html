@@ -1,57 +1,60 @@
     <section class="intro">
-      <h1>How it would work</h1>
+      <h1>Six steps,<br> one turn</h1>
       <div class="summary">
-        <p>Imagine asking a question on a laptop that can’t hold the model. Your computer would plan the work, ask other machines for help and decide whether to trust the answer.</p>
-        <p class="note">This is the proposed design. The network isn’t live.</p>
+        <p>Client holds 8 of 60 stages. The rest is someone else's spare RAM. Every step has a number attached.</p>
+        <p class="note">One check per step, one point where it stops.</p>
       </div>
     </section>
 
     <section class="split" aria-labelledby="steps">
-      <h2 id="steps">One question,<br> several computers</h2>
+      <h2 id="steps">The loop</h2>
       <ol class="steps">
         <li>
-          <h3>Plan on your own machine</h3>
-          <p>Choose the model and set your limits. Your computer would work out which calculations are needed, how much memory they take and how to check them.</p>
+          <h3>Plan</h3>
+          <p>Revision, layer sizes, legal cuts, KV at reserved ctx, caps. Plan is public and has no prompt in it.</p>
         </li>
         <li>
-          <h3>Check who would see what</h3>
-          <p>One operator must never run the entire calculation or recover your prompt. If your computer can’t establish both conditions, it must stop before contacting anyone about your request. This is where a real request would stop today.</p>
+          <h3>Admit</h3>
+          <p>Bytes vs declared RAM, R replicas, spares, draw history, one-operator view, budget. Unknown = refuse before a packet.</p>
         </li>
         <li>
-          <h3>Divide the calculation</h3>
-          <p>Each participant would work on a protected part that fits their machine. For example, one computer could calculate a few scores for the next piece of text while another calculates the rest.</p>
+          <h3>Cut</h3>
+          <p>F32 hidden 32 KiB/row, int32 positions 8 KiB/row, 1 MiB per sampling pos. 26 ms and 839 ms at 10 Mbit/s.</p>
         </li>
         <li>
-          <h3>Check every piece</h3>
-          <p>Other operators would independently repeat the required work under the same privacy rules. A missing piece or a disagreement would stop the next step. A replacement would need a fresh privacy check.</p>
+          <h3>Check</h3>
+          <p>Checker rebuilds the rows from plan + own shards. Byte compare, not argmax compare: a flipped tail score still kills the step.</p>
         </li>
         <li>
-          <h3>Return the answer</h3>
-          <p>Your computer would combine the checked scores and choose the next piece of text. It would save that decision before showing you the result, so a retry couldn’t change a word you’ve already seen.</p>
+          <h3>Commit</h3>
+          <p>Sample locally, journal prefix + sampler state + anchors + ticket decisions, then reveal. Collapse mid-turn = one token, never two.</p>
+        </li>
+        <li>
+          <h3>Recover</h3>
+          <p>Drop = close attempt, replacement draw, replay committed prefix, generation++. Late reply from the dead attempt rejected.</p>
         </li>
       </ol>
     </section>
 
     <section class="split">
-      <h2>What could I offer?</h2>
+      <h2>What the box donates</h2>
       <div class="text">
-        <p class="lead">Our first hardware target is a four-core computer with 8 GB of memory and no dedicated graphics card.</p>
-        <p>Imagine lending two cores and up to 2 GB of memory. Your machine would have to finish a useful, verified part of a job within those limits. You should be able to take it back offline at any time.</p>
-        <p>That’s a target we still need to demonstrate. There’s nothing to install or buy.</p>
+        <p class="lead">Target: 4 cores, 8 GB, no GPU. Give 2 cores and 2 GB.</p>
+        <p>Peak counted with runtime, guest, weights, KV and workspace. Disk and swap don't count as RAM. The 12-box layout in <code>experiments/planner.py</code> already shows the small box missing every 4-layer span: that's why rows get split.</p>
+        <p>Schedule: 8 stages, R=5 → 17 crossings = 1.7 s idle at 100 ms. Budget 600 s per turn.</p>
       </div>
     </section>
 
     <section class="split">
-      <h2>What we’re learning<br> from other projects</h2>
+      <h2>What came before</h2>
       <div class="text">
-        <p><a href="https://github.com/exo-explore/exo">EXO</a> shows how to fit parts of a model to computers with different amounts of memory.</p>
-        <p><a href="https://github.com/bigscience-workshop/petals">Petals</a> gives us a way to think about passing work between machines and recovering when one leaves.</p>
-        <p><a href="https://github.com/ethan03805/dfin">dfin</a> is an earlier experiment in running consecutive parts of a model on different machines. It gives us a starting point for testing the handoff between them.</p>
-        <p>We’re studying each idea separately. Splitting a model across computers still leaves the question of what those computers can learn.</p>
+        <p><a href="https://github.com/exo-explore/exo">EXO</a>: pending-allocation accounting, real layer sizes, typed tensor list per slice. Its prompt fanout and multicast discovery stay out.</p>
+        <p><a href="https://github.com/bigscience-workshop/petals">Petals</a>: scarcity placement, cache reserve, failed-span replace, draft rewind. Public swarm bootstrap stays out.</p>
+        <p><strong>dfin</strong>: onion dialer with stream isolation, cancel, bounded frames. 16.2 tok/s over wifi vs 19.8 solo, TCP+FP16, and a token divergence worth reproducing. Client does head + tail, which changes the view.</p>
       </div>
     </section>
 
     <section class="next">
-      <h2>What has to stay private?</h2>
-      <a class="more" href="/privacy">Read the privacy requirements <span aria-hidden="true">→</span></a>
+      <h2>Who sees what</h2>
+      <a class="more" href="/privacy">The operator view <span aria-hidden="true">→</span></a>
     </section>

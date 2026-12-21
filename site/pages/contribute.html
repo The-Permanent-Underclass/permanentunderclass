@@ -1,34 +1,34 @@
     <section class="intro">
-      <h1>Work on<br> one question</h1>
+      <h1>One issue,<br> one number</h1>
       <div class="summary">
-        <p>We need people who can check a calculation, spot a privacy assumption or explain a result clearly. You can start with a laptop and a few public numbers.</p>
-        <p class="note">The research repository is private for now. You can explore the examples here without an account.</p>
+        <p>Pick an unassigned <code>help wanted</code> issue, comment a two-line plan, open a PR with a fail case. That's the loop.</p>
+        <p class="note">Python 3.9+, stdlib only. <code>python check.py</code> before you push. The repo is public; no invite needed.</p>
       </div>
     </section>
 
     <section class="split">
       <div class="preface">
-        <h2>Where to start</h2>
-        <p>Choose one question. Write down what you expect to happen, change one thing and check whether the result holds.</p>
-        <p>A result that rules out an idea is worth sharing.</p>
+        <h2>Starters</h2>
+        <p>Each one is a fixture plus a refusal. No GPU, no keys, no data.</p>
+        <p>Negative results merge too, with the numbers in them.</p>
       </div>
       <div class="cases">
         <h3><a href="/research#inference">Inference <span aria-hidden="true">→</span></a></h3>
-        <p>Can you change one score without changing the winning token? Explain what a checker would miss if it only compared the final answer.</p>
+        <p>Flip one score, keep the argmax, prove the checker still fails. Then do it across a real layer cut.</p>
         <h3><a href="/research#training">Training <span aria-hidden="true">→</span></a></h3>
-        <p>Suppose a machine sends its update twice after losing a connection. What would you need to record to make sure the model changes only once?</p>
+        <p>Same update arrives twice after a reconnect. What has to be journaled so the child is written once?</p>
         <h3><a href="/research#compute">Compute <span aria-hidden="true">→</span></a></h3>
-        <p>Try a pair of numbers that adds to zero. How could you distinguish a correct total from one that skipped the pair?</p>
+        <p>Rlimit + no-net, measure RSS and syscalls, cancel mid-run, check the log for markers.</p>
         <h3><a href="/privacy">Privacy <span aria-hidden="true">→</span></a></h3>
-        <p>Trace what one person could see if they did part of a job, checked another part and later took over for someone else.</p>
+        <p>One operator: worker + checker + replacement. Fill the view row, name the first reject.</p>
       </div>
     </section>
 
     <section class="split" id="contact">
-      <h2>Get in touch</h2>
+      <h2>Say hello</h2>
       <div class="text">
-        <p>If you’d like to contribute, tell us which question interests you and how you’d test it. For an existing result, include enough detail for another person to repeat the check.</p>
-        <p><a class="contact" href="mailto:support@permanentunderclass.me?subject=Contributing%20to%20Permanent%20Underclass">support@permanentunderclass.me</a></p>
-        <p class="note">Email can identify you. Please leave out personal data, real prompts, machine logs and credentials. For a sensitive finding, ask for a private reporting channel first.</p>
+        <p>Tell us the question and the number you expect. For an existing result, paste the revision and the command.</p>
+        <p><a class="contact" href="mailto:support@permanentunderclass.me?subject=Claiming%20an%20issue">support@permanentunderclass.me</a></p>
+        <p class="note">Email identifies you. No prompts, logs or keys. Sensitive finding? Subject <code>report</code>, no details, we open a channel.</p>
       </div>
     </section>

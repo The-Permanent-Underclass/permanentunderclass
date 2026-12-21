@@ -1,24 +1,24 @@
 ---
-name: Architecture decision
-about: Propose a change to a shared rule or interface
+name: Decision
+about: Change a shared rule, interface or threshold
 title: ""
 labels: decision
 ---
 
-<!-- Use SECURITY.md privately for sensitive findings. -->
+<!-- Which G / D id, or which contract table row? -->
 
-## Decision requested
+## Change
 
-Link the existing charter goal, decision or contract. What needs to change and which tracks would be affected?
+Rule now -> rule proposed. Tracks hit.
 
-## Options and evidence
+## Options
 
-Include keeping the current design. Compare each option on the same public control and state what remains unknown.
+Include "keep it". Same public control for each. Numbers, not adjectives.
 
-## Safety and compatibility
+## View + failure
 
-Describe what one operator could learn across roles and retries. What must trigger refusal? Cover integrity, anonymity, resource limits, recovery and cost where relevant.
+What one operator sees across roles/retries. What must trigger refuse. Cost, caps, recovery.
 
-## Review and rollback
+## Revert
 
-Identify the expertise and owner decisions needed, the test that could reject this proposal and how to reverse it. Record an accepted decision in docs/decisions.md.
+Reviewer expertise, the test that could kill it, how to roll back. Accepted -> `docs/decisions.md` row + `docs/decisions/<issue>-<name>.md`.

@@ -1,50 +1,52 @@
     <section class="intro">
-      <h1>Who can see<br> your prompt?</h1>
+      <h1>One operator,<br> whole view</h1>
       <div class="summary">
-        <p>Only you should be able to read your question and the answer. No single person helping with the work should be able to reconstruct your prompt.</p>
-        <p class="note">We haven’t proved this is possible on the proposed network. Private requests remain off limits.</p>
+        <p>Union every message, cache and receipt one party can hold across roles and retries. That union has to look identical for two different prompts.</p>
+        <p class="note">N = 2 is the floor. The rest comes out of the view table, not a guess.</p>
       </div>
     </section>
 
     <section class="split">
       <div class="preface">
-        <h2>Three computers.<br> How many people?</h2>
-        <p>An operator is whoever controls a machine or can read its records. Several computers can belong to the same operator.</p>
-        <p>Suppose two computers start a calculation and a third takes over the second part. The operator of the first machine keeps everything it saw.</p>
+        <h2>Three boxes,<br> four assignments</h2>
+        <p>Entry gets token ids. Detokenize and you have the prompt. Cut it so the client holds embed + head and the next box still sees activations, and <a href="https://arxiv.org/abs/2503.09022">activations still leak</a>.</p>
+        <p>Same three boxes, one operator changes which it holds.</p>
       </div>
       <div class="cases">
-        <h3>One operator owns all three</h3>
-        <p>They can collect the entire calculation. Three devices still give us just one operator.</p>
-        <h3>One operator owns the first and the spare</h3>
-        <p>They get the first part at the start and the second part after the failure. A retry can expose more than the original plan allowed.</p>
-        <h3>Three different operators</h3>
-        <p>Even here, any one part might reveal the prompt. The design must show what each person can learn from their part, including anything they check for someone else.</p>
+        <h3>A → A → B</h3>
+        <p>A already ran the whole chain. Adding B changes nothing.</p>
+        <h3>A → B → A</h3>
+        <p>First slice + replacement: A's union covers every cut.</p>
+        <h3>A → B → C</h3>
+        <p>Three owners. Still needs a per-role view proof: hashed tensors that move with the prompt fail.</p>
+        <h3>A → ? → C</h3>
+        <p>No evidence of who holds the middle. Refuse before send, not after.</p>
       </div>
     </section>
 
     <section class="split">
-      <h2>How many would<br> be enough?</h2>
+      <h2>Numbers on the route</h2>
       <div class="text">
-        <p class="lead">We don’t know. A machine count alone can’t guarantee privacy.</p>
-        <p>If the first computer gets the numbers that represent your words, its owner can turn them back into text. Adding more computers later won’t help. Even <a href="https://arxiv.org/abs/2503.09022">intermediate calculations can reveal words</a>.</p>
-        <p>The method for protecting a request must establish how many independent operators it needs and which parts each one may handle. Your computer must also be able to verify those conditions without collecting people’s identities.</p>
-        <p>Until it can do both, the request must stay on your machine.</p>
+        <p class="lead">2 is the floor. 7 authorities, 5-of-7, 3-of-5 releases.</p>
+        <p>Draw rule: exclude seen ids per lineage, class by feasible weight, id by certified weight, families declared and excluded as a unit, feasibility re-tested after each pick.</p>
+        <p>Capture ≤ 0.001 over the lineage at ≤10% residual feasible weight per draw: 3 replicas x 3 draws = 0.008, 5 x 6 = 0.00048, 5 x 10 = 0.02016. Retries eat that budget; the table is in <code>experiments/budget.py</code>.</p>
+        <p>Row split and group replay need their own bound: a worker and a checker owned by one person can agree on a lie, and a rekeyed replacement doesn't reset the history.</p>
       </div>
     </section>
 
     <section class="split">
-      <h2>Three separate tests</h2>
+      <h2>Three separate claims</h2>
       <div class="cases">
-        <h3>Can someone identify you?</h3>
-        <p>The design calls for <a href="https://community.torproject.org/onion-services/overview/">Tor onion services</a> to hide network addresses from other participants. We also need to understand what timing and traffic patterns could give away.</p>
-        <h3>Can someone recover your words?</h3>
-        <p>We have to account for every role one operator can play, along with saved information, linked conversations, results and retries. Your prompt must never become someone else’s training example.</p>
-        <h3>Can someone change the answer?</h3>
-        <p>Every required result needs an independent check. Those checks must protect the prompt too. A correct answer on its own tells you nothing about who could read it.</p>
+        <h3>Who are you</h3>
+        <p><a href="https://community.torproject.org/onion-services/overview/">Onion v3</a> every hop, pinned Ed25519, stream isolation, no fallback. Timing and volume still leak: say so (S1).</p>
+        <h3>What did you send</h3>
+        <p>Same-distribution check per role, including saved copies, linked turns and the retry that swaps B for A. Prompts never become training rows.</p>
+        <h3>Did you compute it</h3>
+        <p>Independent replay of the exact bytes. Byte equality, not argmax equality: 262,140 of 262,144 F32 logits differed in bits once while the comma matched.</p>
       </div>
     </section>
 
     <section class="next">
-      <h2>See what we can check today</h2>
-      <a class="more" href="/research">Try a public example <span aria-hidden="true">→</span></a>
+      <h2>Break one step</h2>
+      <a class="more" href="/research">Run the fixture <span aria-hidden="true">→</span></a>
     </section>

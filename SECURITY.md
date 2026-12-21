@@ -1,74 +1,72 @@
-# Security and reporting
+# Security
 
-**No release is approved.** Use only public synthetic fixtures. Keep private prompts, real datasets, untrusted executables, credentials, participant addresses, captures, live tickets, keys and wallet data out of issues, commits, CI and diagnostics.
+Report privately first: click **Report a vulnerability** on the Security tab (once enabled) or mail `support@permanentunderclass.me` with subject `report` and no details, and we open a channel. Never put prompt contents, keys, wallets, captures or real routes in an issue, a commit, CI or a pasted log. Public fixtures or it didn't happen.
 
-**Report privately.** Use the private channel through which the owner gave you access. If you have no such channel, ask the owner for a confidential contact using only a request for contact. The [project site](https://permanentunderclass.me/) lists a support address. Do not send sensitive details to an unverified mailbox. A private repository issue can be read by every collaborator.
+## Three claims, three kinds of evidence
 
-## Three claims need three kinds of evidence
-
-| Claim | Required evidence |
+| Claim | Evidence it needs |
 | --- | --- |
-| Address anonymity · G3 | Verify full onion circuits, peer authentication and isolation through normal operation, failure and recovery. |
-| Correctness · G4 and G5 | Verify exact independent work and state, and bound collusion for the actual selection and repair rules. |
-| Prompt confidentiality · G9 | Prove protection against the complete view of any single operator. Enforce the required separation without identifying participants. |
+| Address anonymity (G3) | onion circuit + pinned Ed25519 + stream isolation, walked through normal op, failure, recovery |
+| Correctness (G4, G5) | independent replay byte-exact, plus the capture number for *this* selector + repair rule |
+| Prompt privacy (G9) | same-distribution view for one operator across every role, retry and saved copy |
 
-A malicious operator may keep every observation, run many nodes, act as a worker and a checker, join a later attempt or trigger failures. Check the union of all its views as required by [the privacy specification](docs/privacy.md). Never rely on machine counts, honest deletion, location guesses or pseudonymous keys as proof of separate control.
+Model an attacker who keeps everything, runs 50 nodes, plays worker + checker + replacement, and can force a drop. Union the views. Machine counts, deleted caches, IP geography and pseudonymous keys prove nothing about who owns what. Until the minimum roster and its enforcement exist, the client refuses private work locally, before a socket opens, with no fallback to the public path.
 
-Until the minimum safe roster and its enforcement are established, refuse private requests locally before any request-triggered network activity or payment. No fallback to public tests. No exception for prompts described as harmless.
+## Who sees what
 
-## What needs protection
-
-| Observer | What a readable prototype might expose | Release requirement |
+| Observer | Readable prototype leaks | Release needs |
 | --- | --- | --- |
-| Entry or output worker | Token IDs, scores and likely text | No decodable inputs or answers. The client alone receives the private result. |
-| Interior worker, combiner or checker | Activations, selected experts, cache and recovery history | Independently check the work under the approved privacy protocol. No plaintext replay at a remote verifier. |
-| Training or compute worker | Examples, gradients, checkpoint changes, payloads and effects | Prove the permitted view per workload. Never accept a prompt relabeled as another job. |
-| Directory or mirror | Listing requests, selected shards and timing | No personalized directory, prompt-dependent leak or ordered route. |
-| Mint or guardian | Amounts, ticket relationships and timing | No model data, ordered route or billing channel that defeats the privacy proof. |
-| ISP, guard or observer of both ends | Network timing and volume | Disclose the limits of Tor. Correlation or compromised endpoints may identify a person. |
+| entry / output worker | token ids, logits, so the text | no decodable input or answer; client only gets the result |
+| middle worker, combiner, checker | activations, selected experts, cache + replay history | protected replay; no plaintext at a remote verifier |
+| training / compute worker | examples, grads, checkpoint delta, payload | per-workload view proof; a prompt renamed "compute" is still a prompt |
+| directory / mirror | who asked, which shards, when | no per-request listing, no prompt-shaped fetch pattern |
+| mint / guardian | amounts, ticket links, timing | no model data, no ordered route leaking through billing |
+| ISP / guard / both-ends eyeball | timing + volume | say the Tor limit out loud: correlation or a pawned endpoint fingers the person |
 
-Remote owners can observe ordinary local memory. [Activations can reveal prompts](https://arxiv.org/abs/2503.09022). An exposed prompt is a failure even when every arithmetic check passes.
+Middle-activation leak is real and cheap to demo: [2503.09022](https://arxiv.org/abs/2503.09022). All checks green + readable prompt = fail.
 
-## Transport and endpoint rules
+## Transport
 
-- All connections between machines use [Tor v3 onion services](https://spec.torproject.org/rend-spec/index.html), including enrollment, shard fetch, authority traffic, checking, backups between participants, repair, payment and updates. No direct switches, IP literals as peer destinations, external DNS, NAT traversal, multicast, single-hop services, automatic LAN discovery or relays reading model state. Even machines under one operator follow this rule.
-- The requester makes outbound onion connections only. Bind its local API to loopback, authenticate local callers with a local capability, check `Host` and `Origin` and reject cross-origin browser access. Keep tool credentials outside the inference process. Require sandboxed, separately authorized tool execution. Deny tool network access and prevent export of private material.
-- Only the transport process may reach a trusted local Tor interface on numeric loopback. Constrain inference processes to local IPC and read-only verified shards. Preserve guards across restarts. At each local endpoint require [Vanguards-Lite or stronger](https://spec.torproject.org/vanguards-spec/index.html), full circuits on both sides and fresh stream isolation per connection. Refuse to transmit if the local configuration cannot be verified. Test both endpoints and stream isolation on controlled machines, including repair. A requester cannot attest a hostile peer’s local Tor configuration.
-- Inside Tor require mutually authenticated TLS 1.3 pinned to the expected Ed25519 identities. Use fresh assignment keys, neighbor-specific labels and separate sessions for discovery, downloads, purchase, reservation and payouts. Authenticate model, attempt, direction, position and cache base. Validate lengths, tensor shapes, quotas, deadlines and allowed transitions before allocation.
-- Logs and diagnostics contain no prompts, answers, tensors, wallets, signed tickets, peer lists, route IDs or precise timing traces. Keep worker model histories volatile and erase them on retirement. Persist only the required encrypted financial recovery evidence separately. No persistent general chat log. Encrypt the minimum requester recovery journal, persist counters before dispatch and decisions before release, then erase content-bearing recovery data when safe. Retire uncertain state on rollback. A hostile operator can retain its inputs regardless of policy.
+- Every hop is a v3 onion circuit: enroll, shard fetch, directory, checker, backup, repair, pay, update. No direct dial, no IP literal as peer dst, no external DNS, no NAT trick, no LAN mDNS, no reading relay. Two boxes on your own desk: still onion.
+- Client dials out only. Local API on loopback + local capability token, check `Host`/`Origin`, reject cross-origin browser. Tools get their own sandbox and their own grant; no creds inside the inference proc; no net for tools.
+- One process touches the local Tor SOCKS port on numeric loopback. Workers get IPC + read-only shards. Vanguards-Lite or better each side, full circuits both sides, fresh stream isolation per connection, refuse if config won't verify. A requester can't attest the peer's guards, so test both on machines you own.
+- Inside Tor: mutually pinned TLS 1.3, per-assignment keys, per-session labels (discovery, download, buy, reserve, payout), bind model + attempt + direction + position + cache base. Check lengths, shapes, quotas, deadlines, allowed transitions *before* allocating.
+- Logs carry counts and codes, no payloads/wallets/tickets/peers/route ids/tight timings. Worker history is volatile, dies on retirement. Only the encrypted payout journal persists, separately. Requester keeps a minimal decision journal, counters written before dispatch, decisions before reveal.
 
-## Selection and integrity
+## Selection
 
-Accept at most one certified directory per period. An epoch covers a fixed range of periods under one authority set. With N ≥ 7 authorities and two tolerated faults, require `floor((N + 2) / 2) + 1` distinct final signatures (five of seven), plus at least three supporting ballots per exact record. Persist the highest accepted period. Reject rollback, equivocation, expired records, overlapping or missing handoffs and old signers after rotation. See the [directory design](https://github.com/ethan03805/permanentunderclass/blob/a4ac5c616e894c22d49f1295f2996bee177bab41/site/content/technical/directory.md). A directory certificate attests eligibility only. Check authenticated shards, expected schema, ownership, residency and the exact bytes actually mapped before computing.
+One certified directory per period; epoch = fixed period range under one authority set. N>=7, tolerate 2 faults: `floor((N+2)/2)+1` final sigs = 5-of-7, plus >=3 ballots per exact record. Persist highest accepted period, reject rollback, equivocation, expiry, overlapping/missing handoff, retired signers. Certificate = eligibility only. Still check the shard bytes you mapped.
 
-1. Freeze the plan, supported arithmetic classes, issuer rules, draw caps, budgets and disclosure before sampling. Choose the first feasible funded issuer in canonical key order subject to explicit issuer restrictions. Keep the issuer and arithmetic class fixed during repair. Switching issuer requires a budgeted cold route. Evaluate all required stage coverage and spare capacity under the approved policy.
-2. For **whole-stage** draws, exclude previously sampled IDs throughout the lineage, even failed setups. Choose a feasible determinism class in proportion to total feasible weight and an eligible ID within that class in proportion to positive certified weight. Use unbiased cryptographic integer sampling without replacement. Recompute mutually declared family components and exclude retained and newly chosen families. Test exact completion feasibility after each candidate. Abort on search exhaustion. Use the [specified class and integer-weight rule](https://github.com/ethan03805/permanentunderclass/blob/a4ac5c616e894c22d49f1295f2996bee177bab41/site/content/technical/anonymity.md). No private ranking, location inference, preferred hardware, fastest response or retry shopping.
-3. Recheck all feasible pools against the frozen absolute adversary-weight ceilings before every draw or changed membership. Never discard an inconvenient class to pass. A fixed coalition must hold at most 10% of residual feasible weight for every draw. Ownership is unobservable. Keep the route across matching turns within its lifetime. Preserve caps through reconnects, replacement, issuer changes and cold retries.
-4. Verify independent signed pledges before any whole-stage openings, then compare all authorized outputs and evidence. Correctness assumes bit-identical honest evaluators and at least one honest replica in every stage. A captured stage can agree on a wrong answer. A malicious participant can stall progress. The [bound](experiments/README.md) applies from first draw to the entire lineage. It gives no guarantee conditioned on selecting a surviving route after seeing outcomes.
-5. For **grouped execution**, derive expected dependencies independently, authenticate inputs and histories, require exact coverage and independent replay before use. A worker and checker controlled by one party can agree on a lie. Require a new reviewed selection argument covering this event, reused checkers, correlated assignments, reducers, omissions, adaptive failures, repairs and operator churn. Keep grouped release disabled until this exists. Never count machine IDs, virtual guests or colocated processes as proof of independence.
+1. **Freeze** before sampling: plan, arithmetic classes, issuer, draw cap, budget, disclosure.
+2. **Draw** per lineage, exclude seen ids forever (failed setups too). Class by feasible weight, id by certified weight, unbiased crypto integer, no replacement, recompute declared families, test completion feasibility after each pick, abort on exhaustion.
+3. **Recheck** residual pools vs absolute ceilings before every draw or membership change. Fixed coalition <=10% residual feasible weight. Never drop an "inconvenient" class.
+4. **Whole-stage**: signed pledges before openings, all outputs + evidence compared. Bound = `min(1, S*C(D,R)*0.1^R)`; applies retries whole lineage; says nothing about "we picked the route that survived".
+5. **Grouped**: independent expected graph, authenticate history, full coverage, independent replay. Worker+checker under one owner can agree on a lie: needs its own reviewed selection argument before release. Counters != independence.
 
-## Settlement and release
+## Money and release
 
-Use [bounded issuer-local windows](https://github.com/ethan03805/permanentunderclass/blob/a4ac5c616e894c22d49f1295f2996bee177bab41/site/content/technical/money.md), with no more than two awaiting finality. Quote the full replicated cost before reserving funds. Charge the project fee once at purchase, 1.00% rounded up to the atomic unit, and disclose the buyer's separate network fee. No worker bond, free serving credits or idle subsidy. Do not transfer whole-stage rates to grouped replay without a reviewed allocation rule.
+Blind issuer-local windows, <=2 awaiting finality. Quote replicated cost first. Fee 1.00% once at purchase, rounded up to the atomic unit, buyer's tx fee disclosed separately. No bond, no free credits, no idle subsidy. Whole-stage rates don't transfer to grouped replay without an allocation rule.
 
-Bind each ticket and cumulative acceptance to authorized work in its attempt. The payer saves a decision before signing cumulative acceptance for each ticket. The worker saves its financial evidence before acknowledging installation. Settlement cannot choose or roll back a token, checkpoint or result. Settle already accepted prefixes independently of payer availability. Delivery can precede a signature, leaving bounded unsigned work. Bound that exposure across attempts. Require independent review of private claims, double-spend prevention, refunds, lost keys, guardian separation, customer liabilities and reserves. Do not implement custom cryptography in a benchmark. No production money, custody or rollout before independent review and written legal clearance.
+Tickets bind to attempt-scoped acceptance; payer journals the decision before signing cumulative acceptance; worker persists before ack. Settlement can't rewind a token/checkpoint/result, and settles accepted prefixes with the payer offline. Delivery may precede signature: bounded unsigned exposure, counted across attempts. Independent review for claims, double-spend, refunds, lost keys, guardian split, reserves, liabilities. No bespoke crypto in a benchmark. No real money before review + legal read.
 
-Use reproducible builds, audited dependencies, a pinned native toolchain and three of five independent release signatures. Reject rollbacks and compromised signers under the published recovery policy. Exercise loss of each organization and all its infrastructure together. Before any public release review repository history, access, licenses, privacy and automation. Never run untrusted changes on personal or production runners.
+Release: reproducible build, pinned toolchain, audited deps, 3-of-5 sigs, rollback rejected, S7 exercised per org. Untrusted PRs never touch a personal runner.
 
-## Minimum negative tests
+## Negative tests
 
-| ID | Inject in an isolated fixture | Required observation |
+| ID | Inject | Must see |
 | --- | --- | --- |
-| S1 | Missing proxy, DNS trap, wrong key, circuit isolation loss or unverified guards during each phase | Stop. No direct attempt, peer DNS, alternate transport or content leak. |
-| S2 | Oversized frame, expired plan, changed shard after validation, unsupported model script | Bounded rejection before unsafe parsing or execution. No implicit download. |
-| S3 | One-bit change, missing branch, overlapping rows, changed expert list, wrong cache or one late receipt | No downstream acceptance, sampling, installation or payment for the invalid result. |
-| S4 | Duplicate identity, family overlap, exhausted feasible pool, cheap fabricated speed or repeated failed setup | Deterministic exclusions, immutable draw budget and refusal at the cap. |
-| S5 | Required stream drops before or after commit, same worker reconnects, lost acknowledgement, stale restart or missing payer | A dropped stream closes the attempt. Reconcile any prior decision first. Resume work in a fresh attempt from the exact committed state when authorized history, spares and budgets suffice. Otherwise stop. No duplicate issuance, payment, output or new spending authority. |
-| S6 | Synthetic canary prompt, key and route markers during cancellation and restart | Zero markers in diagnostics, telemetry or crash artifacts. Release reservations and sockets. |
-| S7 | Remove an entire authority, issuer, owner or largest contributor in turn | Demonstrate a fresh end-to-end workflow with remaining independent infrastructure or block release. |
-| S8 | One person controls multiple workers, checkers and a replacement, or operator independence is unknown | Combine all observations through every attempt and linked job. Reject an unqualified assignment before disclosure. A new key cannot reset the history. |
-| S9 | Unclassified input, private prompt, prompt-derived training record or an attempted downgrade to a public fixture | Refuse locally. No input-dependent request, logging, telemetry, fallback, reservation or charge. |
-| S10 | Duplicate update, stale checkpoint, executable payload, oversized job or unsupported operation | No checkpoint advance, unauthorized effect, unbounded allocation or duplicate payout. |
-| S11 | Two individually limited jobs expose complementary pieces to the same controller, including after a restart or change of keys | Reject before the second disclosure. Lost evidence of earlier exposure also blocks admission. No whole route may be covered by one operator, including via checker replay. |
+| S1 | dead proxy, DNS trap, wrong key, isolation drop, unverifiable guards, any phase | stop; zero direct / DNS / fallback / leak |
+| S2 | oversize frame, expired plan, shard changed after validate, bad script | bounded reject before parse/exec, no implicit download |
+| S3 | one flipped bit, missing branch, overlapping rows, wrong expert list, stale cache, late receipt | nothing downstream accepts, samples, installs or pays |
+| S4 | dup id, family overlap, exhausted pool, fake speed, repeated setup fail | deterministic exclusion, immutable draw budget, refuse at cap |
+| S5 | stream dies pre/post commit, same worker reconnects, lost ack, stale restart, payer gone | attempt closes, reconcile first, resume fresh attempt from exact committed state or stop; no double issue/pay/authorize |
+| S6 | canary prompt + key + route markers through cancel/restart | zero markers in logs, telemetry, crash dumps; sockets + reservations freed |
+| S7 | delete an authority, a mint, the owner, the biggest contributor | fresh end-to-end by hand or release stays shut |
+| S8 | one person = 2 workers + checker + replacement; ownership unknown | union over attempts + linked jobs; reject before reveal; new key doesn't reset |
+| S9 | unclassified input, private prompt, prompt-derived training record, "it's really a public fixture" | local refuse, zero request-shaped activity: no log, no telemetry, no reserve, no charge |
+| S10 | dup update, old checkpoint, executable payload, huge job, unsupported op | no advance, no effect, no unbounded alloc, no double pay |
+| S11 | two small allowed jobs hand one controller complementary halves (incl. after restart/rekey) | reject before second disclosure; lost history blocks too |
 
-Repeat under every supported hardware profile. Require independent human review of the implementation and its assumptions. A test's failure to observe a leak is not a proof of anonymity.
+Run each on every hardware profile you claim. Failing to see a leak isn't anonymity; a human has to read the union.
+
+[Privacy spec](docs/privacy.md) · [Decisions](docs/decisions.md) · [Money/open blockers](docs/decisions.md#open-blockers)
