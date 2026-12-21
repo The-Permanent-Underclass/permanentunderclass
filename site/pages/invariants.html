@@ -1,0 +1,46 @@
+    <section class="intro">
+      <h1>Eight invariants,<br> set in stone</h1>
+      <div class="summary">
+        <p>Implementation details evolve; these eight rules hold across every milestone. Changing any invariant requires an ADR and maintainer sign-off.</p>
+        <p class="note">Full specification in <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/INVARIANTS.md">INVARIANTS.md</a> and <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+      </div>
+    </section>
+
+    <section class="split">
+      <div class="preface">
+        <h2>Core guarantees</h2>
+        <p>Designed to ship real distributed inference and training immediately without sacrificing network anonymity or host safety.</p>
+      </div>
+      <div class="cases">
+        <h3>INV-1 · Dual-workload core</h3>
+        <p>One shared network for frontier open-weight inference (≥200 GB at 4-bit up to ~1T+ MoE) and distributed training (pretraining + fine-tuning) across consumer hardware.</p>
+        <h3>INV-2 · Permissionless &amp; censorship-resistant</h3>
+        <p>Zero accounts, zero KYC, zero centralized model-hub runtime dependency. Weights, checkpoints, and public datasets move as BLAKE3 content-addressed Merkle shards.</p>
+        <h3>INV-3 · Network anonymity by default</h3>
+        <p>All production traffic runs over Tor v3 onion circuits with per-session stream isolation and pinned Ed25519 keys. Zero clearnet fallback, zero external DNS, client dials out only.</p>
+        <h3>INV-4 · Tiered confidentiality (fail-closed)</h3>
+        <p><strong>Tier 0</strong> provides unlinkable Tor sessions and local tokenize/sample for public training and non-confidential inference with honest disclosure of activation visibility. <strong>Tier 1</strong> requires verified TEE attestation or approved cryptographic execution and fails closed—never silently downgrading to Tier 0.</p>
+        <h3>INV-5 · Verified inference &amp; failover</h3>
+        <p>Same-arithmetic-class deterministic replay or optimistic probabilistic spot-checking with bounded FP tolerance plus exact discrete indices. Commit locally before reveal; failover replays from committed prefix.</p>
+        <h3>INV-6 · Verifiable, Byzantine-resilient training</h3>
+        <p>Idempotent <code>parent → child</code> checkpoint lineage, norm clipping, coordinate trimmed mean / geometric median, held-out validation gating, and probabilistic replay audits.</p>
+        <h3>INV-7 · Donor host safety</h3>
+        <p>Closed, versioned tensor op set in an isolated worker subprocess with read-only weight mounts, hard RAM/VRAM/CPU/time caps, and zero direct network access.</p>
+        <h3>INV-8 · Reciprocity first, incentives later</h3>
+        <p>Core network (v0.1–v1.0) ships on volunteer and reciprocal compute sharing. Any future paid settlement is a decoupled, non-custodial anonymous plugin (e.g., Monero / blind e-cash).</p>
+      </div>
+    </section>
+
+    <section class="split">
+      <h2>Explicit non-goals</h2>
+      <div class="text">
+        <p class="lead">Honest threat models beat vaporware claims.</p>
+        <p>Permanent Underclass does not claim to defeat a global passive adversary correlating both ends of Tor circuits, a compromised client OS, voluntary PII pasted into Tier 0 prompts, or arbitrary untrusted remote code execution.</p>
+        <a class="more" href="https://github.com/ethan03805/permanentunderclass-network/blob/main/SECURITY.md">View S1–S10 security tests <span aria-hidden="true">→</span></a>
+      </div>
+    </section>
+
+    <section class="next">
+      <h2>See what we are building next</h2>
+      <a class="more" href="/roadmap">Milestone build order <span aria-hidden="true">→</span></a>
+    </section>

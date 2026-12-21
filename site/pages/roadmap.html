@@ -1,0 +1,38 @@
+    <section class="intro">
+      <h1>M0 to M4,<br> code first</h1>
+      <div class="summary">
+        <p>Five engineering milestones. Every milestone closes with runnable software and automated negative tests on real tensors, shards, and onion circuits.</p>
+        <p class="note">Full pass criteria in <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/ROADMAP.md">ROADMAP.md</a>.</p>
+      </div>
+    </section>
+
+    <section class="split" aria-labelledby="milestones">
+      <h2 id="milestones">Build order</h2>
+      <ol class="steps">
+        <li>
+          <h3>M0 · Two-Node Tensor Split (Active)</h3>
+          <p>Rust bounded wire framer (<code>pu-proto</code>), BLAKE3 <code>safetensors</code> shard splitter/verifier (<code>pu-shards</code>), Rust↔PyTorch IPC running a real two-process transformer layer cut, real model sizing CLI, and a Byzantine-resilient DiLoCo outer-step prototype.</p>
+        </li>
+        <li>
+          <h3>M1 · Tor v3 Transport &amp; Isolation (Active)</h3>
+          <p>Rust Tor v3 onion dialer/listener with stream isolation and pinned Ed25519 keys (<code>S1</code> zero-leak tests), no-network worker sandboxing (<code>S10</code>), and client commit journal + mid-generation failover over live Tor (<code>S5</code>).</p>
+        </li>
+        <li>
+          <h3>M2 · Frontier MoE Inference Network</h3>
+          <p>Onion DHT / multi-authority discovery, sparse MoE expert-sharded cuts, speculative decoding with KV rewind, optimistic spot-check verification (<code>S3</code>), and a loopback OpenAI-compatible local API.</p>
+        </li>
+        <li>
+          <h3>M3 · Distributed WAN Training Network</h3>
+          <p>Multi-host WAN DiLoCo and pipeline-parallel training groups over Tor, commit-reveal compressed pseudo-gradients, 20% Byzantine worker survival (<code>S9</code>), and peer-to-peer BLAKE3 checkpoint sync.</p>
+        </li>
+        <li>
+          <h3>M4 · Tier 1 Confidential Routes &amp; Incentives</h3>
+          <p>Remote-attested GPU/CPU TEE admission with fail-closed enforcement (<code>S8</code>), reproducible cryptographic privacy benchmarks, and a decoupled non-custodial anonymous settlement plugin.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="next">
+      <h2>Claim an M0 or M1 module</h2>
+      <a class="more" href="/contribute">Start contributing <span aria-hidden="true">→</span></a>
+    </section>

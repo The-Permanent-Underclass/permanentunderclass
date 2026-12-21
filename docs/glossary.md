@@ -1,38 +1,24 @@
 # Glossary
 
-One screen. If a word here is doing work in a doc, this is what it means.
+Core terms used across Permanent Underclass specs and code.
 
 | Term | Meaning |
 | --- | --- |
-| **operator** | One person or org with effective control: owns the box, runs the admin, keeps the records. Not the same as a node or a key. |
-| **node** | One process on one machine. One operator can run fifty. |
-| **route** | Everything a job touches: plan, workers, checkers, replacement, storage, settle. Privacy counts the route, not a hop. |
-| **lineage** | One conversation or job plus every retry, repair and cold restart hanging off it. Draw limits and keep-sets are per lineage. |
-| **attempt** | One admission of work: roster, budgets, counters. New socket = new attempt, even to the same worker. |
-| **generation** | Which accepted state we're on. Advances when a replacement installs a new prefix; counters carry over. |
-| **stage** | Contiguous layers owned by one worker (or one group). |
-| **cut** | The tensor set crossing from one stage to the next, typed and sized in the plan. |
-| **replica** | A full repeat of a stage. Two replicas that agree are your whole-stage check. |
-| **group** | Related assignments one checker replays together (e.g. 6 rows across 2 CPUs). Sizes memory vs coordination. |
-| **checked step** | One unit of work plus the evidence that makes it acceptable. Everything ends in a checked step. |
-| **control** | The offline version with known answers. `experiments/walkthrough.py` runs three. |
-| **fixture** | A small public JSON or synthetic input a test reads. Never real prompts. |
-| **admission** | Local, pre-contact decision to send. Checks plan, epoch, roster, separation proof, budget, history. |
-| **directory** | Signed record of who is eligible for which role in a period. 7+ authorities; epoch = a period range under one set. |
-| **period / epoch** | Directory validity window / a fixed range of periods under one authority set. |
-| **draw** | Weighted-random pick of a participant, without replacement, per lineage. Mutually declared families excluded. |
-| **residual feasible weight** | Share of eligible weight still available when a draw happens. A fixed coalition must hold <=10% of it at every draw. |
-| **family** | Group of nodes declared to share an operator or a host. Drawn or excluded as a unit. |
-| **whole-stage** | Replicate the stage, compare openings. Numbers in `experiments/budget.py`. |
-| **grouped** | Rows spread across CPUs, checked by fewer GPU/CPU replay slots. Cheaper, needs its own bound. |
-| **issuer / mint** | What signs blind notes. Two independent 5-of-7 mints. Issuer-local windows, 2 awaiting finality. |
-| **guardian** | Holds a share of a mint's recovery key. Independent of the issuer. |
-| **protected execution** | Whatever keeps the operator's view from carrying the prompt. Not chosen yet. [Candidates](sources/privacy.md) |
-| **G1-G9** | Guarantees, [charter](../CHARTER.md). Frozen. |
-| **D01-D11** | Decisions, [record](decisions.md). Superseded ones stay. |
-| **S1-S11** | Negative security tests, [SECURITY.md](../SECURITY.md). |
-| **I / TR / C / Q / T / M / A / V / R / P / D / F** | Workstream tags in issues and [roadmap](roadmap.md). Prefix stays once assigned. |
-| **600 s / 300 s** | G8: test patch in under 10 min on a task that takes a baseline model about 5. |
-| **0.001 / 10% / 7 / 5-of-7 / 3-of-5** | Capture bound / weight share / authorities / epoch sigs / release sigs. Live in the charter, quoted here. |
+| **arithmetic class** | A pinned hardware + kernel profile (e.g., identical GPU arch + deterministic CUDA/cuBLAS config, or pinned CPU AVX2 kernel) within which floating-point replay is bit-exact. |
+| **attempt** | One active execution instance of a step or stage assignment with a unique `attempt_id`. A reconnect or failover always opens a new attempt. |
+| **BLAKE3 shard** | An immutable `safetensors`/GGUF layer slice or dataset chunk addressed by its BLAKE3 Merkle root digest. |
+| **committed prefix** | The sequence of verified tokens, sampler state, and KV anchors durably journaled by the client before revealing output. All failover replays start here. |
+| **cut** | The typed tensor boundary crossing between two consecutive pipeline stages (`hidden_states`, `position_ids`, MoE `expert_ids` + `router_weights`, `kv_anchor`). |
+| **DiLoCo** | Distributed Low-Communication training: workers run `H` local inner optimizer steps independently before synchronizing one compressed outer pseudo-gradient. |
+| **donor** | A node contributing consumer GPU, CPU, RAM, or shard-seeding capacity to the network. |
+| **generation** | Monotonically increasing counter incremented whenever a session performs failover replacement and replays from the committed prefix. |
+| **INV-1 – INV-8** | Frozen architectural invariants defined in [INVARIANTS.md](../INVARIANTS.md). |
+| **outer pseudo-gradient** | In DiLoCo, `theta_parent - theta_local` computed after `H` local inner steps and submitted for Byzantine-robust outer aggregation. |
+| **replay audit** | Independent re-execution of a contributor's claimed training inner steps or inference stage from pinned inputs/seeds to catch cheating. |
+| **S1 – S10** | Negative security tests defined in [SECURITY.md](../SECURITY.md). |
+| **spot-check** | Optimistic probabilistic verification that replays a random subset of inference steps/cuts on an independent donor and validates exact discrete indices + bounded FP tolerance. |
+| **stage** | A contiguous range of transformer layers `[start, end)` hosted by a donor node. |
+| **Tier 0** | Network-anonymous / public-data execution mode: Tor v3 onion transport + local tokenize/sample, explicitly disclosing that route operators observe intermediate activations. |
+| **Tier 1** | Confidential execution mode: requires locally verified hardware TEE attestation or approved cryptographic execution; fails closed locally if unavailable. |
 
-[Back to README](../README.md)
+[README](../README.md) · [Invariants](../INVARIANTS.md) · [Architecture](../ARCHITECTURE.md)

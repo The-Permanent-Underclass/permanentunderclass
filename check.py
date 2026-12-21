@@ -1,4 +1,4 @@
-"""Run the offline tests and check the repository's Markdown conventions."""
+"""Run the repository test suite and verify Markdown links, anchors, and invariants parity."""
 
 import argparse
 import re
@@ -14,7 +14,7 @@ HEADING = re.compile(r"^#{1,6}\s+(.+)$")
 
 
 def prose(source):
-    """The project uses inline links, ATX headings and fenced code blocks."""
+    """Yield (line_number, line) outside fenced code blocks."""
     fence = None
     for n, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
         marker = line.lstrip()[:3]
@@ -25,7 +25,7 @@ def prose(source):
 
 
 def anchors(source):
-    """Support simple GitHub heading slugs, including repeated headings."""
+    """Compute GitHub-style heading anchor slugs, including repeated headings."""
     found = set()
     for _, line in prose(source):
         heading = HEADING.match(line)
@@ -41,7 +41,7 @@ def anchors(source):
 
 
 def valid_link(source, link, root=ROOT):
-    """Check paths and fragments offline. Require pinned GitHub source links."""
+    """Validate local paths/anchors offline and require pinned SHAs on GitHub blob/tree URLs."""
     try:
         url = urlsplit(link)
     except ValueError:
@@ -59,7 +59,7 @@ def valid_link(source, link, root=ROOT):
                 return False
             target = target.parent
         else:
-            # GitHub paths are case-sensitive, even on a Windows checkout.
+            # GitHub paths are case-sensitive even on Windows checkouts.
             if not target.is_dir() or part not in {p.name for p in target.iterdir()}:
                 return False
             target = target / part
@@ -73,30 +73,35 @@ def valid_link(source, link, root=ROOT):
 
 
 def check_docs(root=ROOT):
+    """Verify all engineering Markdown links/anchors and README/INVARIANTS mission parity."""
     failures = []
     count = 0
     files = list(root.glob("*.md"))
-    for directory in ("docs", "experiments", ".github", "site"):
-        files.extend((root / directory).rglob("*.md"))
+    for directory in ("docs", ".github"):
+        target_dir = root / directory
+        if target_dir.is_dir():
+            files.extend(target_dir.rglob("*.md"))
     for source in sorted(files):
         for n, line in prose(source):
             for link in LINK.findall(line):
                 count += 1
                 if not valid_link(source, link, root):
                     failures.append(f"{source.relative_to(root)}:{n} invalid or unpinned link {link}")
-    missions = [next((line for _, line in prose(root / name) if line.startswith("> ")), "")
-                for name in ("README.md", "CHARTER.md")]
+    missions = [
+        next((line for _, line in prose(root / name) if line.startswith("> ")), "")
+        for name in ("README.md", "INVARIANTS.md")
+    ]
     if not missions[0] or missions[0] != missions[1]:
-        failures.append("The opening mission quotes in README.md and CHARTER.md must match.")
+        failures.append("The opening mission quotes in README.md and INVARIANTS.md must match.")
     for failure in failures:
         print(failure, file=sys.stderr)
-    print(f"Checked the mission and {count} Markdown links offline. External pages were not fetched.")
+    print(f"Checked mission parity and {count} Markdown links offline.")
     return not failures
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", nargs="?", type=Path, help="one test file, e.g. tests/test_walkthrough.py")
+    parser.add_argument("test", nargs="?", type=Path, help="one test file, e.g. tests/test_docs.py")
     requested = parser.parse_args().test
     pattern = "test_*.py"
     if requested:

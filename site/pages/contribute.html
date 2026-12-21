@@ -1,34 +1,32 @@
     <section class="intro">
-      <h1>One issue,<br> one number</h1>
+      <h1>Jump straight into<br> M0 and M1</h1>
       <div class="summary">
-        <p>Pick an unassigned <code>help wanted</code> issue, comment a two-line plan, open a PR with a fail case. That's the loop.</p>
-        <p class="note">Python 3.9+, stdlib only. <code>python check.py</code> before you push. The repo is public; no invite needed.</p>
+        <p>If you write Rust systems code or Python/PyTorch ML infrastructure, you can claim a concrete module today. No invite, no boilerplate essays.</p>
+        <p class="note">Read <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/INVARIANTS.md">INVARIANTS.md</a> and <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/ARCHITECTURE.md">ARCHITECTURE.md</a>, pick an issue, and open a PR.</p>
       </div>
     </section>
 
     <section class="split">
       <div class="preface">
-        <h2>Starters</h2>
-        <p>Each one is a fixture plus a refusal. No GPU, no keys, no data.</p>
-        <p>Negative results merge too, with the numbers in them.</p>
+        <h2>Open tracks right now</h2>
+        <p>Every issue specifies exact interfaces, real artifacts, and at least one negative security test from <code>S1</code>–<code>S10</code>.</p>
+        <a class="action" href="https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">Browse open issues <span aria-hidden="true">→</span></a>
       </div>
       <div class="cases">
-        <h3><a href="/research#inference">Inference <span aria-hidden="true">→</span></a></h3>
-        <p>Flip one score, keep the argmax, prove the checker still fails. Then do it across a real layer cut.</p>
-        <h3><a href="/research#training">Training <span aria-hidden="true">→</span></a></h3>
-        <p>Same update arrives twice after a reconnect. What has to be journaled so the child is written once?</p>
-        <h3><a href="/research#compute">Compute <span aria-hidden="true">→</span></a></h3>
-        <p>Rlimit + no-net, measure RSS and syscalls, cancel mid-run, check the log for markers.</p>
-        <h3><a href="/privacy">Privacy <span aria-hidden="true">→</span></a></h3>
-        <p>One operator: worker + checker + replacement. Fill the view row, name the first reject.</p>
+        <h3>Rust · Framing, Shards &amp; Tor Transport</h3>
+        <p>Build <code>pu-proto</code> bounded framing, <code>pu-shards</code> BLAKE3 <code>safetensors</code> manifests, <code>pu-net</code> Tor v3 stream-isolated transport, and <code>pu-sandbox</code> worker isolation.</p>
+        <h3>Python / PyTorch · Split Inference &amp; DiLoCo</h3>
+        <p>Build the real two-process transformer layer-cut worker, real model manifest sizing CLI, KV-cache failover replay, and Byzantine-robust DiLoCo training prototype.</p>
+        <h3>Core docs on GitHub</h3>
+        <p><a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/INVARIANTS.md">INVARIANTS.md</a> · <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/ARCHITECTURE.md">ARCHITECTURE.md</a> · <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/ROADMAP.md">ROADMAP.md</a> · <a href="https://github.com/ethan03805/permanentunderclass-network/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a></p>
       </div>
     </section>
 
     <section class="split" id="contact">
-      <h2>Say hello</h2>
+      <h2>Contact &amp; security</h2>
       <div class="text">
-        <p>Tell us the question and the number you expect. For an existing result, paste the revision and the command.</p>
-        <p><a class="contact" href="mailto:support@permanentunderclass.me?subject=Claiming%20an%20issue">support@permanentunderclass.me</a></p>
-        <p class="note">Email identifies you. No prompts, logs or keys. Sensitive finding? Subject <code>report</code>, no details, we open a channel.</p>
+        <p>Questions about claiming a module belong directly on the GitHub issue thread. For private vulnerability reports, email with subject <code>report</code> and no sensitive details first.</p>
+        <p><a class="contact" href="mailto:support@permanentunderclass.me?subject=report">support@permanentunderclass.me</a></p>
+        <p class="note">Apache-2.0 licensed. Never post private keys, prompts, or live peer routes in public issues or logs.</p>
       </div>
     </section>

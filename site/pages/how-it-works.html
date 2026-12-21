@@ -1,60 +1,78 @@
     <section class="intro">
-      <h1>Six steps,<br> one turn</h1>
+      <h1>Two planes,<br> zero trust leaks</h1>
       <div class="summary">
-        <p>Client holds 8 of 60 stages. The rest is someone else's spare RAM. Every step has a number attached.</p>
-        <p class="note">One check per step, one point where it stops.</p>
+        <p>Every node separates a memory-safe Rust control and Tor transport daemon from an isolated ML worker process running real PyTorch or native inference weights.</p>
+        <p class="note">Only the Rust daemon touches sockets, Tor, and peer keys. The ML worker sees read-only BLAKE3 shards and zero network.</p>
       </div>
     </section>
 
-    <section class="split" aria-labelledby="steps">
-      <h2 id="steps">The loop</h2>
+    <section class="split" aria-labelledby="planes">
+      <div class="preface">
+        <h2 id="planes">Node architecture</h2>
+        <p>Clear interfaces keep networking security bugs out of ML code and ML framework churn out of the protocol.</p>
+      </div>
+      <div class="cases">
+        <h3>Control &amp; Transport Plane (Rust)</h3>
+        <p>Tor v3 onion circuits with fresh stream isolation, mutually pinned TLS 1.3 + Ed25519 peer identities, header-first bounded frame decoding, BLAKE3 shard verification, routing, and subprocess supervision.</p>
+        <h3>ML Execution Plane (PyTorch / native)</h3>
+        <p>Executes real <code>safetensors</code> / GGUF layer cuts, sparse MoE routing, KV caches, speculative decoding, and DiLoCo inner training loops over typed local IPC with strict memory, CPU, and no-network limits.</p>
+      </div>
+    </section>
+
+    <section class="split" id="inference" aria-labelledby="inf-heading">
+      <h2 id="inf-heading">Distributed<br> inference</h2>
       <ol class="steps">
         <li>
-          <h3>Plan</h3>
-          <p>Revision, layer sizes, legal cuts, KV at reserved ctx, caps. Plan is public and has no prompt in it.</p>
+          <h3>Plan &amp; Route</h3>
+          <p>Read exact per-layer byte sizes and KV footprints from the signed manifest. Select donors covering layers <code>[0, L)</code> via unbiased randomized draws.</p>
         </li>
         <li>
-          <h3>Admit</h3>
-          <p>Bytes vs declared RAM, R replicas, spares, draw history, one-operator view, budget. Unknown = refuse before a packet.</p>
+          <h3>Stream Typed Cuts</h3>
+          <p>Client tokenizes locally and streams <code>BF16</code>/<code>FP32</code> hidden states, <code>int32</code> positions, and MoE expert indices over isolated Tor v3 streams.</p>
         </li>
         <li>
-          <h3>Cut</h3>
-          <p>F32 hidden 32 KiB/row, int32 positions 8 KiB/row, 1 MiB per sampling pos. 26 ms and 839 ms at 10 Mbit/s.</p>
+          <h3>Verify &amp; Spot-Check</h3>
+          <p>Enforce exact discrete indices plus same-arithmetic-class replay or optimistic probabilistic spot-checks with bounded FP tolerance.</p>
         </li>
         <li>
-          <h3>Check</h3>
-          <p>Checker rebuilds the rows from plan + own shards. Byte compare, not argmax compare: a flipped tail score still kills the step.</p>
+          <h3>Commit &amp; Recover</h3>
+          <p>Client samples locally and journals <code>(prefix, sampler_state, kv_anchors)</code> before revealing tokens. On peer failure, swap the failed span and replay from the committed prefix.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="split" id="training" aria-labelledby="train-heading">
+      <h2 id="train-heading">Distributed<br> training</h2>
+      <ol class="steps">
+        <li>
+          <h3>Pin Round Lineage</h3>
+          <p>Every round binds <code>(parent_checkpoint_digest, dataset_manifest_digest, round_id, inner_steps H)</code> so updates apply once and resume cleanly.</p>
         </li>
         <li>
-          <h3>Commit</h3>
-          <p>Sample locally, journal prefix + sampler state + anchors + ticket decisions, then reveal. Collapse mid-turn = one token, never two.</p>
+          <h3>DiLoCo + Pipeline Groups</h3>
+          <p>Donors (or small pipeline groups for models larger than one node) run <code>H = 50–500</code> local AdamW steps on disjoint public shards, slashing WAN communication by 100×+.</p>
         </li>
         <li>
-          <h3>Recover</h3>
-          <p>Drop = close attempt, replacement draw, replay committed prefix, generation++. Late reply from the dead attempt rejected.</p>
+          <h3>Commit-Reveal Pseudo-Gradients</h3>
+          <p>Workers compress <code>theta_parent - theta_local</code> (8-bit / Top-K / DeMo) and commit a signed BLAKE3 hash before opening.</p>
+        </li>
+        <li>
+          <h3>Byzantine Aggregation &amp; Audits</h3>
+          <p>Norm clipping, coordinate-wise trimmed mean / geometric median, held-out validation gating, and random deterministic replay audits filter poisoned updates.</p>
         </li>
       </ol>
     </section>
 
     <section class="split">
-      <h2>What the box donates</h2>
+      <h2>Hardware tiers &amp;<br> prior art</h2>
       <div class="text">
-        <p class="lead">Target: 4 cores, 8 GB, no GPU. Give 2 cores and 2 GB.</p>
-        <p>Peak counted with runtime, guest, weights, KV and workspace. Disk and swap don't count as RAM. The 12-box layout in <code>experiments/planner.py</code> already shows the small box missing every 4-layer span: that's why rows get split.</p>
-        <p>Schedule: 8 stages, R=5 → 17 crossings = 1.7 s idle at 100 ms. Budget 600 s per turn.</p>
-      </div>
-    </section>
-
-    <section class="split">
-      <h2>What came before</h2>
-      <div class="text">
-        <p><a href="https://github.com/exo-explore/exo">EXO</a>: pending-allocation accounting, real layer sizes, typed tensor list per slice. Its prompt fanout and multicast discovery stay out.</p>
-        <p><a href="https://github.com/bigscience-workshop/petals">Petals</a>: scarcity placement, cache reserve, failed-span replace, draft rewind. Public swarm bootstrap stays out.</p>
-        <p><strong>dfin</strong>: onion dialer with stream isolation, cancel, bounded frames. 16.2 tok/s over wifi vs 19.8 solo, TCP+FP16, and a token divergence worth reproducing. Client does head + tail, which changes the view.</p>
+        <p class="lead">Consumer GPUs (≥8 GB VRAM) and high-RAM desktops (≥16 GB) run active stages and training; 8 GB laptops run clients, shard seeding, and lightweight adapters.</p>
+        <p>We adopt EXO's pending-allocation accounting and real layer sizing plus Petals' scarce-block placement, KV reservation, and speculative rewind—while rejecting clearnet discovery, prompt fanout, and speed-biased routing.</p>
+        <a class="more" href="https://github.com/ethan03805/permanentunderclass-network/blob/main/ARCHITECTURE.md">Read ARCHITECTURE.md on GitHub <span aria-hidden="true">→</span></a>
       </div>
     </section>
 
     <section class="next">
-      <h2>Who sees what</h2>
-      <a class="more" href="/privacy">The operator view <span aria-hidden="true">→</span></a>
+      <h2>What never bends</h2>
+      <a class="more" href="/invariants">The 8 invariants <span aria-hidden="true">→</span></a>
     </section>

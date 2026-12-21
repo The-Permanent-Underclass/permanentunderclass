@@ -1,20 +1,20 @@
 ---
-name: Reproducible bug
-about: Wrong number, wrong refusal, crash. Public fixture only.
+name: Bug report
+about: Crash, wrong tensor output, protocol error, or broken link
 title: ""
 labels: bug
 ---
 
-<!-- Security/privacy issue? SECURITY.md, private first. -->
+<!-- Security or privacy issue? Report privately first via SECURITY.md. -->
 
 ## What broke
 
-Track, revision, command. Expected vs got.
+Subsystem, commit SHA, command run, expected vs. actual output.
 
-## Smallest repro
+## Minimal repro
 
-Fixture + exact command + python/os. Three lines is fine.
+Exact steps/command and OS/hardware environment.
 
-## Fix check
+## Regression test
 
-The test that fails now and passes after.
+The failing test case that should pass once fixed.

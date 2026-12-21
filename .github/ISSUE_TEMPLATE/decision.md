@@ -1,24 +1,18 @@
 ---
-name: Decision
-about: Change a shared rule, interface or threshold
-title: ""
+name: Architecture decision (ADR)
+about: Propose a change to INV-1–INV-8, wire protocol, or core architecture
+title: "[ADR] "
 labels: decision
 ---
 
-<!-- Which G / D id, or which contract table row? -->
+## Proposed change
 
-## Change
+What changes in `INVARIANTS.md`, `ARCHITECTURE.md`, or `docs/PROTOCOL.md` / `docs/TRAINING.md`.
 
-Rule now -> rule proposed. Tracks hit.
+## Alternatives considered
 
-## Options
+Include keeping the current design. Compare concrete engineering tradeoffs (latency, memory, security boundary, complexity).
 
-Include "keep it". Same public control for each. Numbers, not adjectives.
+## Security & invariant impact
 
-## View + failure
-
-What one operator sees across roles/retries. What must trigger refuse. Cost, caps, recovery.
-
-## Revert
-
-Reviewer expertise, the test that could kill it, how to roll back. Accepted -> `docs/decisions.md` row + `docs/decisions/<issue>-<name>.md`.
+Impact on `INV-1`–`INV-8` and `S1`–`S10`. Migration and rollback path.

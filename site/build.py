@@ -1,4 +1,4 @@
-"""Build only the public, static site. Optional preview listens on loopback."""
+"""Build the public static site for permanentunderclass.me. Decoupled from core CI."""
 
 import argparse
 import hashlib
@@ -13,19 +13,32 @@ from urllib.parse import urlsplit
 SOURCE = Path(__file__).resolve().parent
 ORIGIN = "https://permanentunderclass.me"
 PAGES = {
-    "index": ("permanent underclass",
-              "Frontier open-weight AI on computers people already own: splits, onion cuts, independent replay, Monero. No accounts, no hub."),
-    "how-it-works": ("How it works",
-                     "Six steps per turn: plan, admit, cut, check, commit, recover. Byte sizes, crossing counts and what the 4-core box donates."),
-    "privacy": ("Privacy",
-                "Operator view table: token ids, activations, cache, receipts. 7 authorities, 5-of-7, 0.001 over the lineage at 10% weight per draw."),
-    "research": ("Fixtures",
-                 "Three integer fixtures, one refusal each: argmax over replayed scores, one weight update, one bounded sum. Flip what B does."),
-    "contribute": ("Contribute",
-                   "Claim a help-wanted issue, add a fixture and its fail case, run check.py, push a PR. Python 3.9 stdlib only."),
-    "404": ("Page not found", "Old address. Start from the six-step loop, the operator view or the three fixtures."),
+    "index": (
+        "permanent underclass",
+        "Permissionless, Tor-native distributed inference and distributed training for frontier open-weight AI on consumer hardware.",
+    ),
+    "how-it-works": (
+        "How it works",
+        "Two-plane architecture: Rust Tor v3 transport and BLAKE3 shard verification paired with isolated PyTorch inference and DiLoCo training workers.",
+    ),
+    "invariants": (
+        "Invariants",
+        "Eight frozen architectural invariants: dual inference + training, Tor v3 anonymity, fail-closed Tier 0/Tier 1 confidentiality, verified execution, and donor safety.",
+    ),
+    "roadmap": (
+        "Roadmap",
+        "Concrete engineering milestones from M0 two-node tensor splits and M1 Tor v3 isolation through frontier MoE inference and distributed WAN training.",
+    ),
+    "contribute": (
+        "Contribute",
+        "Claim an M0 or M1 engineering issue in Rust or Python/PyTorch, include a negative security test, and open a PR.",
+    ),
+    "404": (
+        "Page not found",
+        "Page not found. Explore the architecture, frozen invariants, roadmap, or contributor guide.",
+    ),
 }
-NAV = ("how-it-works", "privacy", "research", "contribute")
+NAV = ("how-it-works", "invariants", "roadmap", "contribute")
 FILES = (
     "favicon.svg",
     "fonts/IBMPlexSans-Light.woff2",
@@ -34,8 +47,11 @@ FILES = (
     "fonts/LICENSE.txt",
 )
 TYPES = {
-    ".css": "text/css", ".js": "text/javascript", ".html": "text/html",
-    ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain",
+    ".css": "text/css",
+    ".html": "text/html",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain",
     ".xml": "application/xml",
 }
 
@@ -50,7 +66,7 @@ def versioned(source, out):
 
 
 def build(out):
-    """Create a new directory, never deploy the repository or walk a source tree."""
+    """Build static output directory with hash-versioned assets."""
     out.mkdir(parents=True)
     for name in FILES:
         target = out / name
@@ -58,7 +74,6 @@ def build(out):
         shutil.copyfile(SOURCE / "assets" / name, target)
     shutil.copyfile(SOURCE / "vercel.json", out / "vercel.json")
     css = versioned("style.css", out)
-    example = versioned("example.js", out)
     layout = Template((SOURCE / "template.html").read_text(encoding="utf-8"))
     urls = []
     for key, (label, description) in PAGES.items():
@@ -72,11 +87,16 @@ def build(out):
             urls.append(url)
         title = label if is_home else f"{label} · permanent underclass"
         page = layout.substitute(
-            title=html.escape(title), description=html.escape(description, quote=True),
-            metadata=(f'<link rel="canonical" href="{url}">\n  <meta property="og:url" content="{url}">'
-                      if key != "404" else '<meta name="robots" content="noindex">'),
-            css=css, script=(f'<script defer src="{example}"></script>' if key == "research" else ""),
-            nav="\n        ".join(map(nav_item, NAV)), page=key,
+            title=html.escape(title),
+            description=html.escape(description, quote=True),
+            metadata=(
+                f'<link rel="canonical" href="{url}">\n  <meta property="og:url" content="{url}">'
+                if key != "404"
+                else '<meta name="robots" content="noindex">'
+            ),
+            css=css,
+            nav="\n        ".join(map(nav_item, NAV)),
+            page=key,
             content=(SOURCE / "pages" / f"{key}.html").read_text(encoding="utf-8").strip(),
         )
         (out / f"{key}.html").write_text(page, encoding="utf-8")
@@ -84,7 +104,10 @@ def build(out):
     entries = "".join(f"  <url><loc>{url}</loc></url>\n" for url in urls)
     (out / "sitemap.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-        + entries + "</urlset>\n", encoding="utf-8")
+        + entries
+        + "</urlset>\n",
+        encoding="utf-8",
+    )
 
 
 def serve(out, port):
@@ -94,7 +117,6 @@ def serve(out, port):
 
     class Preview(BaseHTTPRequestHandler):
         def do_GET(self):
-            # Look up asset hashes again after a rebuild. Never serve source files.
             assets = {"/" + p.relative_to(out).as_posix(): p for p in out.rglob("*") if p.suffix in TYPES}
             url = urlsplit(self.path).path
             path = routes.get(url) or assets.get(url)
@@ -120,7 +142,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     public = SOURCE / "dist"
     if public.exists():
-        # Only the dedicated, ignored output directory is disposable.
         if public.resolve() != public or not (public / "vercel.json").is_file():
             parser.error("unexpected output directory, inspect site/dist before rebuilding")
         shutil.rmtree(public)

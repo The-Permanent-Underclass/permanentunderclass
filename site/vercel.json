@@ -11,7 +11,7 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'none'; script-src 'self'; connect-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
+          "value": "default-src 'none'; script-src 'none'; connect-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
         },
         {
           "key": "X-Content-Type-Options",
@@ -56,15 +56,6 @@
           "value": "public, max-age=31536000, immutable"
         }
       ]
-    },
-    {
-      "source": "/example-:revision.js",
-      "headers": [
-        {
-          "key": "Cache-Control",
-          "value": "public, max-age=31536000, immutable"
-        }
-      ]
     }
   ],
   "redirects": [
@@ -74,78 +65,13 @@
       "permanent": false
     },
     {
-      "source": "/node",
-      "destination": "/how-it-works",
+      "source": "/privacy",
+      "destination": "/invariants",
       "permanent": false
     },
     {
-      "source": "/costs",
-      "destination": "/research",
-      "permanent": false
-    },
-    {
-      "source": "/giving",
-      "destination": "/contribute",
-      "permanent": false
-    },
-    {
-      "source": "/status",
-      "destination": "/research",
-      "permanent": false
-    },
-    {
-      "source": "/limits",
-      "destination": "/privacy",
-      "permanent": false
-    },
-    {
-      "source": "/tour",
-      "destination": "/how-it-works",
-      "permanent": false
-    },
-    {
-      "source": "/watch",
-      "destination": "/how-it-works",
-      "permanent": false
-    },
-    {
-      "source": "/transcript",
-      "destination": "/how-it-works",
-      "permanent": false
-    },
-    {
-      "source": "/technical/anonymity",
-      "destination": "/privacy",
-      "permanent": false
-    },
-    {
-      "source": "/technical/threat-model",
-      "destination": "/privacy",
-      "permanent": false
-    },
-    {
-      "source": "/technical/goals-and-limits",
-      "destination": "/privacy",
-      "permanent": false
-    },
-    {
-      "source": "/technical/:path*",
-      "destination": "/how-it-works",
-      "permanent": false
-    },
-    {
-      "source": "/diagrams",
-      "destination": "/how-it-works",
-      "permanent": false
-    },
-    {
-      "source": "/claims",
-      "destination": "/privacy",
-      "permanent": false
-    },
-    {
-      "source": "/promises",
-      "destination": "/privacy",
+      "source": "/research",
+      "destination": "/roadmap",
       "permanent": false
     }
   ]

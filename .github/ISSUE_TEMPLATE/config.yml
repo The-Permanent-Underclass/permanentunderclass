@@ -2,7 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Security or privacy report
     url: https://github.com/ethan03805/permanentunderclass-network/blob/main/SECURITY.md
-    about: Read this first. Mail support@ with subject "report", no details, and we open a channel.
-  - name: Help wanted queue
-    url: https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22help+wanted%22+-label%3Ablocked
-    about: Unassigned, unblocked tasks. Comment a plan to claim one.
+    about: Report vulnerabilities privately first via SECURITY.md.
+  - name: Help wanted issues (M0 / M1)
+    url: https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22
+    about: Unassigned engineering tasks ready to claim.

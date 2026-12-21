@@ -1,22 +1,21 @@
-Refs #<!-- issue; stays open until someone reproduces it -->
+Closes #<!-- issue number -->
 
-**Claim**: one line.
+## Summary
 
-## Check
+One-sentence description of what this PR builds or fixes.
+
+## Verification
 
 ```sh
 python check.py
 ```
 
-revision · expected vs observed · the case you forced to fail · scope (calc/synthetic/1-host/net) · what it doesn't prove.
+- **Happy path tested:**
+- **Negative / failure case tested (`S1`–`S10` if applicable):**
 
-**View**: what one operator sees across roles + retries.
+## Checklist
 
-## Done
-
-- [ ] `python check.py` green, new fail case in the diff
-- [ ] numbers match the [AGENTS.md](../AGENTS.md#numbers-you-dont-get-to-round) table
-- [ ] no new flag/dep/account; plan cut != target cut
-- [ ] repro steps + rollback written
-
-<!-- Reviewer: CONTRIBUTING.md#review. Sensitive -> SECURITY.md. -->
+- [ ] `python check.py` passes locally
+- [ ] Matches [INVARIANTS.md](../INVARIANTS.md) (no clearnet fallback, no Tier 1 silent downgrade, no untrusted worker exec)
+- [ ] Includes automated negative/rejection test coverage
+- [ ] Docs updated if interfaces or commands changed

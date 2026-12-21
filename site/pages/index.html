@@ -2,55 +2,50 @@
       <h1 id="headline">Frontier AI on<br> <em>ordinary computers.</em></h1>
       <div class="mission">
         <h2 class="caption">Mission</h2>
-        <p>To democratize frontier open-weight AI by building a secure, anonymous distributed network that turns ordinary computers people already own into shared infrastructure for inference, training, and compute.</p>
-        <a href="/research" class="more">Run a checked step <span aria-hidden="true">→</span></a>
+        <p>To democratize frontier open-weight AI by building a secure, anonymous distributed network that turns ordinary computers people already own into shared infrastructure for inference and training.</p>
+        <a href="/roadmap" class="more">See the M0–M4 build order <span aria-hidden="true">→</span></a>
       </div>
     </section>
 
     <section class="split" aria-labelledby="why">
       <div class="preface">
-        <h2 id="why">Three things moved<br> in one week</h2>
-        <p><strong>Dec 18.</strong> Anthropic blocks LLM pretraining on the next Opus: tokenizers, architectures, optimizers, scaling, every size. Internal models exempt.</p>
-        <p><strong>Dec 9.</strong> TRACE Act: download a big model, hand over name, country, affiliation, verified email, phone. IP and timestamps kept. $50k a violation.</p>
+        <h2 id="why">Why build this now</h2>
+        <p>Frontier open-weight MoE models hit 500 GB–1 TB of weights plus KV cache. No single laptop or desktop GPU holds them.</p>
+        <p>At the same time, centralized hubs face identity-logged download gates and frontier labs are restricting pretraining assistance. Open weights need permissionless infrastructure.</p>
       </div>
       <div class="text">
-        <p class="lead">1 TB of weights. 16 GB of RAM. You are short all 8 boxes, not 1.</p>
-        <p>So: no account in the path, shards by digest over onion, one operator never runs the route, money in Monero.</p>
-        <a class="action" href="/how-it-works">Six steps per turn <span aria-hidden="true">→</span></a>
+        <p class="lead">Split the weights across machines people already own. Route over Tor v3. Verify outputs. Train together over WAN.</p>
+        <p>Zero accounts, zero centralized model-hub runtime dependency, BLAKE3 content-addressed shards, and a clean Rust + PyTorch two-plane architecture.</p>
+        <a class="action" href="https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">Claim an M0 / M1 issue <span aria-hidden="true">→</span></a>
       </div>
     </section>
 
-    <section class="split" aria-labelledby="tracks">
-      <h2 id="tracks">Three workloads,<br> one decision rule</h2>
+    <section class="split" aria-labelledby="workloads">
+      <h2 id="workloads">Two workloads,<br> one donor pool</h2>
       <div class="tracks">
-        <a href="/research#inference">
-          <h3>Inference</h3>
-          <p>Argmax over replayed logits. 1 MiB / pos at 256k vocab.</p>
+        <a href="/how-it-works#inference">
+          <h3>Distributed Inference</h3>
+          <p>Petals successor for 200 GB–1 TB+ dense and MoE models: typed layer cuts, local tokenize/sample, verified replay/spot-checks, committed-prefix failover.</p>
           <span aria-hidden="true">→</span>
         </a>
-        <a href="/research#training">
-          <h3>Training</h3>
-          <p>One update, applied once. Grads in, child or nothing.</p>
-          <span aria-hidden="true">→</span>
-        </a>
-        <a href="/research#compute">
-          <h3>Compute</h3>
-          <p>Bounded op, rlimit + no-net, partial in.</p>
+        <a href="/how-it-works#training">
+          <h3>Distributed Training</h3>
+          <p>Collective pretraining and fine-tuning over consumer WAN: DiLoCo outer steps, pipeline groups, Byzantine-robust aggregation, BLAKE3 checkpoint lineage.</p>
           <span aria-hidden="true">→</span>
         </a>
       </div>
     </section>
 
-    <section class="split" aria-labelledby="privacy">
-      <h2 id="privacy">One operator,<br> whole view</h2>
+    <section class="split" aria-labelledby="invariants-preview">
+      <h2 id="invariants-preview">Frozen invariants,<br> no vaporware</h2>
       <div class="text">
-        <p class="lead">Machines are cheap. Operators are the unit. Count boxes, roles, saved copies, retries.</p>
-        <p>7 directory authorities, 5-of-7 signatures, capture ≤ 0.001 at ≤10% weight per draw. The minimum roster is still open: 2 is the floor, the proof picks the rest.</p>
-        <a class="more" href="/privacy">The view table <span aria-hidden="true">→</span></a>
+        <p class="lead">Tor v3 anonymity by default, honest Tier 0 / Tier 1 confidentiality, verified execution, and sandboxed donor workers.</p>
+        <p>Eight architectural invariants keep the network secure without deadlocking execution on unsolved cryptography or premature payment ceremonies.</p>
+        <a class="more" href="/invariants">Read the 8 invariants <span aria-hidden="true">→</span></a>
       </div>
     </section>
 
     <section class="next">
-      <h2>Pick a step that fails first</h2>
-      <a class="more" href="/contribute">Contribute <span aria-hidden="true">→</span></a>
+      <h2>Ready to ship M0 and M1?</h2>
+      <a class="more" href="/contribute">Jump into the codebase <span aria-hidden="true">→</span></a>
     </section>
