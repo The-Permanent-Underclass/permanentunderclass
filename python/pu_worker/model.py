@@ -313,6 +313,18 @@ class DecoderLayer:
         return x + cast(self.mlp(rms(x, self.post, self.eps)), torch.float32)
 
 
+@dataclass
+class _SpanBudget:
+    """Reservations shared by all layer views of one single-flight worker."""
+    kv_bytes: int = 0
+    anchor_bytes: int = 0
+    pages: int = 0
+
+    @property
+    def state_bytes(self):
+        return self.kv_bytes + self.anchor_bytes
+
+
 class DecoderStage:
     def __init__(self, root, plan, execution=Execution()):
         self.execution = execution
@@ -382,7 +394,20 @@ class DecoderStage:
         self.inner = max(cfg['intermediate_size'], cfg.get('moe_intermediate_size', 0))
         self.experts = plan['experts']
         self.top_k = plan['top_k']
-        self.free()
+        self._budget = _SpanBudget()
+        self._reset_session()
+        if self.cuda:
+            torch.cuda.empty_cache()
+
+    def __copy__(self):
+        # A span adapter splits a loaded stage into independently addressed
+        # layers. Share weights and budget, never a live session or its refund.
+        if self.states:
+            raise ValueError('ERR_ACTIVE_SESSION')
+        view = object.__new__(type(self))
+        view.__dict__.update(self.__dict__)
+        view._reset_session()
+        return view
 
     @property
     def anchor(self):
@@ -410,22 +435,39 @@ class DecoderStage:
         self._pos += 1
         self.anchors[self.pos * 32:(self.pos + 1) * 32] = digest
 
-    def free(self):
-        self._pos = self.capacity = self.batch = self.reserved_kv_bytes = 0
+    def _reset_session(self):
+        self._pos = self.capacity = self.batch = 0
+        self.reserved_kv_bytes = self._reserved_pages = 0
         self.states = []
         self.anchors = bytearray()
+
+    def free(self):
+        self._budget.kv_bytes -= self.reserved_kv_bytes
+        self._budget.anchor_bytes -= len(self.anchors)
+        self._budget.pages -= self._reserved_pages
+        self._reset_session()
         if self.cuda:
             torch.cuda.empty_cache()
 
     def reserve(self, batch, tokens):
-        size = sum(layer.layout.size(batch, tokens, self.dtype) for layer in self.layers)
-        if (self.states or batch <= 0 or not 0 < tokens <= self.context
-                or size + 32 * (tokens + 1) > self.max_bytes
-                or self.cuda and self.resident_bytes + size > self.max_vram_bytes):
+        if self.states or batch <= 0 or not 0 < tokens <= self.context:
             return False
-        self.states = [PagedCache(layer.layout, batch, tokens, self.execution) for layer in self.layers]
-        self.anchors = bytearray(32 * (tokens + 1))
-        self.batch, self.capacity, self.reserved_kv_bytes = batch, tokens, size
+        size = sum(layer.layout.size(batch, tokens, self.dtype) for layer in self.layers)
+        history = 32 * (tokens + 1)
+        pages = ((tokens + PagedCache.PAGE - 1) // PagedCache.PAGE) * len(self.layers)
+        if (self._budget.state_bytes + size + history > self.max_bytes
+                or self.cuda and self.resident_bytes + self._budget.kv_bytes + size > self.max_vram_bytes):
+            return False
+        # Construct both before publishing a reservation. A failed allocation
+        # must not leave a partial charge or refund another layer on release.
+        states = [PagedCache(layer.layout, batch, tokens, self.execution) for layer in self.layers]
+        anchors = bytearray(history)
+        self.states, self.anchors = states, anchors
+        self.batch, self.capacity = batch, tokens
+        self.reserved_kv_bytes, self._reserved_pages = size, pages
+        self._budget.kv_bytes += size
+        self._budget.anchor_bytes += history
+        self._budget.pages += pages
         return True
 
     def fits_forward(self, batch, length, width):
@@ -462,12 +504,10 @@ class DecoderStage:
         end = self.pos + length
         if not self.cuda:
             return (self.runtime_bytes + self.resident_bytes + self.mapping_overhead
-                    + self.reserved_kv_bytes + len(self.anchors)
-                    + self._cpu_workspace(batch, length, end))
+                    + self._budget.state_bytes + self._cpu_workspace(batch, length, end))
         # One default stream: :4096:8 cuBLAS plus 4096 KiB cuBLASLt.
         # Allow 512-byte allocator rounding for each KV page and temporary.
-        pages = (self.capacity + PagedCache.PAGE - 1) // PagedCache.PAGE
-        workspace = (36 << 20) + 512 * (pages * len(self.layers) + 256)
+        workspace = (36 << 20) + 512 * (self._budget.pages + 256)
         # Residuals, norms, RoPE, QKV and output projections, SwiGLU, routing.
         workspace += rows * (4 * (12 * self.width + 16 * self.projected + 4 * self.inner
                                    + 2 * self.experts) + 64 * self.top_k)
@@ -476,7 +516,7 @@ class DecoderStage:
         workspace += 5 * 4 * batch * end * self.kv_projected
         # Scores, FP32 softmax, cast probabilities and both boolean masks.
         workspace += 16 * rows * self.heads * end + 8 * end
-        return self.resident_bytes + self.reserved_kv_bytes + workspace
+        return self.resident_bytes + self._budget.kv_bytes + workspace
 
     def forward(self, x, positions):
         if not self.fits_forward(*x.shape):

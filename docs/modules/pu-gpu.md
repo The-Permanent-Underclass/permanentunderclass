@@ -87,6 +87,8 @@ An adapter that stages the supervisor launcher must include `execution.rs` along
 
 If a span reserves a separate `Worker` per layer, use `meta.stage_id` to select the same layer for `admit_cut` and `dispatch`. Check its session, generation, anchor and budget **before** reading tensor bytes. The outer span does not own those cursors. A local readiness string does not replace a donor's pinned verifier class.
 
+Create layer views with `copy.copy(stage)` after load and before reservation. Copying a live session fails. Views share one state budget. Each reservation charges its own KV and anchor history. Each forward includes the other views' reservations before reading the payload. Resident weights and the single-flight workspace count once. CUDA sums the page counts across views, but anchors stay on the host. Rewind preserves the reservation. Free or terminal failure refunds only that view.
+
 ### What changes precision and what does not
 
 The [closed decoder rules](pu-ipc.md#what-the-workers-compute) still apply: causal Llama/Qwen2-style full attention, default rotary position encoding (RoPE) and dense or routed SwiGLU feed-forward layers. An unsupported layout such as recurrent state or sliding-window attention fails load. No Hugging Face model code runs in the worker.
@@ -318,6 +320,7 @@ Paths are relative to the repository root. **New** marks files added by Issue #2
 | [python/pu_worker/tests/precision_pins.json](../../python/pu_worker/tests/precision_pins.json) **New** | Three frozen CPU class-pair limits and entry hashes. |
 | [python/pu_worker/tests/test_gpu_and_dtype.py](../../python/pu_worker/tests/test_gpu_and_dtype.py) **New** | Split parity, exact replay, probe, routing, memory and hardware-gated CUDA tests. |
 | [python/pu_worker/tests/test_cpu_workspace.py](../../python/pu_worker/tests/test_cpu_workspace.py) **New** | Check soft host limits, shard mappings, SwiGLU dtype and width, routed picks, and cached attention before payload reads. |
+| [python/pu_worker/tests/test_span_budget.py](../../python/pu_worker/tests/test_span_budget.py) **New** | Compare two independently addressed layers with a whole stage. Check aggregate state, host and simulated VRAM limits, rewind and failure refunds. |
 | [python/pu_worker/tests/test_attention_overflow.py](../../python/pu_worker/tests/test_attention_overflow.py) **New** | Reject overflow from finite inputs and weights. Check cache cleanup and both process exits. |
 | [python/pu_worker/tests/test_precision_replay.py](../../python/pu_worker/tests/test_precision_replay.py) **New** | Compare CPU hidden states, logits and anchors byte-for-byte after both partial and full rewind. |
 | [python/pu_worker/tests/test_gpu_evidence.py](../../python/pu_worker/tests/test_gpu_evidence.py) **New** | Trace staged FP32 picks against independent scores. Require `ExpertRoutingMismatch` for one wrong ID and `NonFinite` for NaN/Inf in real hidden or logit data. Check the direct worker's duplex fd 0 for zero reply bytes on invalid headers. |
