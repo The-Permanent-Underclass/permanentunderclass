@@ -24,3 +24,13 @@ jobs:
           persist-credentials: false
       - name: Run unit tests and Markdown link checks
         run: python3 check.py
+
+  supervisor-macos:
+    name: Build supervisor and verify sandbox refusal on macOS
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test -p pu-supervisor --test unsupported

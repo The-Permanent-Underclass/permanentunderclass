@@ -49,7 +49,9 @@ The worker speaks a minimal typed local IPC protocol (Unix domain socket / named
 
 ### Local split inference (`pu-supervisor` + `python/pu_worker`)
 
-On Linux, [pu-supervisor](crates/pu-supervisor/src/main.rs) launches two CPU workers through `pu-sandbox`. Each has a private Unix socketpair, read-only access to its own verified stage, a 4 GiB address-space cap, 60 CPU seconds and 120 seconds of wall time. The [local client](python/pu_worker/client.py) handles tokenization, embeddings, final RMSNorm, logits and sampling. This is a local Tier 0 execution boundary, not a network listener or a Tier 1 route.
+On 64-bit little-endian Linux (x86_64, aarch64, riscv64), [pu-supervisor](crates/pu-supervisor/src/main.rs) launches two CPU workers through `pu-sandbox`. On other targets, the binary reports `ERR_UNSUPPORTED_PLATFORM` and exits with status 1 before reading arguments, opening weights or starting Python.
+
+Each worker has a private Unix socketpair, read-only access to its own verified stage, a 4 GiB address-space cap, 60 CPU seconds and 120 seconds of wall time. The [local client](python/pu_worker/client.py) handles tokenization, embeddings, final RMSNorm, logits and sampling. This is a local Tier 0 execution boundary, not a network listener or a Tier 1 route.
 
 Use a CPython virtual environment with CPU PyTorch, NumPy, safetensors and blake3. Install Transformers and pytest for the independent HF reference. Run `cargo build -p pu-supervisor -p pu-shards` and `pytest python/pu_worker/tests`. The tests build local models without a hub download. For an existing [split store](docs/modules/pu-shards.md), choose a published shard boundary `k` and supply the original digest-bound HF config:
 
