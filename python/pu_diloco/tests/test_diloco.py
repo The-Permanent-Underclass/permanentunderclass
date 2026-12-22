@@ -431,6 +431,23 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
                 list(store.checkpoints_dir.iterdir()), [store.checkpoint_path(first.child_checkpoint_digest)]
             )
 
+    def test_existing_publication_target_respects_caller_parameter_limit(self) -> None:
+        cfg = _fast_model_cfg()
+        weights = create_model(cfg, seed=42).parameter_state_dict()
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            saved = store.save_genesis(weights=weights, model_config=cfg, val_loss=5.0)
+            before = _store_files(store)
+            manifest, staged = store.stage_checkpoint(
+                weights=weights, outer_state={}, model_config=cfg, val_loss=5.0, round_id=0,
+                parent_checkpoint_digest=saved.parent_checkpoint_digest, lineage_hash=saved.lineage_hash,
+            )
+            self.assertEqual(manifest, saved)
+            limits = ExecutionLimits(max_parameter_bytes=cfg.expected_parameter_bytes(4) - 1)
+            with self.assertRaisesRegex(ResourceLimitError, "max_parameter_bytes"):
+                store.publish_staged_checkpoint(manifest, staged, execution_limits=limits)
+            self.assertEqual(_store_files(store), before)
+
     def test_genesis_rename_collision_rejects_invalid_winner(self) -> None:
         cfg = _fast_model_cfg()
         weights = create_model(cfg, seed=42).parameter_state_dict()
@@ -1562,6 +1579,26 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # The store can load the orphan, but a smaller restarting coordinator cannot.
+            small_cfg = ModelConfig(d_model=16, d_ff=32)
+            limits = ExecutionLimits(max_parameter_bytes=65_536)
+            small_cfg.validate_limits(limits=limits)
+            before = _store_files(store)
+            for _ in range(2):
+                with (
+                    mock.patch.object(
+                        checkpoint_mod, "read_store_file_bounded", wraps=checkpoint_mod.read_store_file_bounded
+                    ) as read,
+                    mock.patch.object(checkpoint_mod, "deserialize_tensors", wraps=deserialize_tensors) as decode,
+                    self.assertRaisesRegex(ResourceLimitError, "max_parameter_bytes"),
+                ):
+                    ByzantineResilientAggregator(CheckpointStore(td), small_cfg, execution_limits=limits)
+                reads = [(call.args[1], call.args[2]) for call in read.call_args_list]
+                self.assertIn((("checkpoints", orphan_manifest.child_checkpoint_digest), "manifest.json"), reads)
+                self.assertFalse(any(name.endswith((".safetensors", ".bin")) for _, name in reads))
+                decode.assert_not_called()
+                self.assertEqual(_store_files(store), before)
+
             # Fresh aggregator startup runs recovery and cleans up orphaned staging, child & edge
             agg_recover = ByzantineResilientAggregator(store, cfg, corpus=corpus)
             self.assertFalse(pending_path.exists())
@@ -1609,6 +1646,42 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertTrue(store.exists(res.child_checkpoint_digest))
             with self.assertRaises(DuplicateRoundError):
                 agg_post.open_round(spec)
+
+    def test_s2_rollback_preserves_journal_and_edge_when_child_exceeds_local_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, parent = self._setup_genesis(td)
+            limits = ExecutionLimits(max_parameter_bytes=cfg.expected_parameter_bytes(4))
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, execution_limits=limits)
+            workers = ("a", "b", "c", "d")
+            spec = self._make_spec(parent, corpus, workers)
+            agg.open_round(spec)
+            updates = [DiLoCoWorker(w, store, corpus).compute_round_update(spec) for w in workers]
+            for update in updates:
+                agg.submit_commitment(1, update.commitment)
+            agg.close_commit_window(1)
+            for update in updates:
+                agg.submit_reveal(1, update.commitment.worker_id, update.compressed_delta)
+
+            # Change the declared geometry after precommit verification, then fail the ledger write.
+            before = {}
+
+            def fail_write(ledger):
+                path = store.checkpoint_path(ledger[(parent, 1)]) / "manifest.json"
+                manifest = json.loads(path.read_bytes())
+                manifest["model_config"]["d_ff"] *= 2
+                path.write_bytes(canonical_json_bytes(manifest))
+                before.update(_store_files(store))
+                raise OSError("disk full")
+
+            with (
+                mock.patch.object(agg, "_write_ledger_locked", side_effect=fail_write),
+                self.assertRaisesRegex(ResourceLimitError, "max_parameter_bytes"),
+            ):
+                agg.finalize_round(corpus.eval_bytes)
+            self.assertIn(store.root_dir / ".pending_commit.json", before)
+            self.assertIn(store.edge_path(parent, 1), before)
+            self.assertEqual(_store_files(store), before)
+            self.assertEqual(store.read_committed_ledger(), {})
 
     def test_s9_zero_updates_fail_closed_and_cannot_advance(self) -> None:
         """Fix 2: Degenerate zero updates fail closed and cosine(0, 0) is 0.0."""

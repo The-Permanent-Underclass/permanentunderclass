@@ -982,7 +982,9 @@ class ByzantineResilientAggregator:
                 os.close(ckpts_fd)
 
             if ckpt_present:
-                existing_ckpt = self.checkpoint_store.load_checkpoint(child_digest)
+                existing_ckpt = self.checkpoint_store.load_checkpoint(
+                    child_digest, execution_limits=self.execution_limits
+                )
                 if (
                     existing_ckpt.manifest.round_id == 0
                     or existing_ckpt.manifest.parent_checkpoint_digest == GENESIS_DIGEST
@@ -1715,7 +1717,9 @@ class ByzantineResilientAggregator:
                 raise
 
             try:
-                self.checkpoint_store.publish_staged_checkpoint(manifest, tmp_dir)
+                self.checkpoint_store.publish_staged_checkpoint(
+                    manifest, tmp_dir, execution_limits=self.execution_limits
+                )
                 self.checkpoint_store.save_lineage_edge(edge)
 
                 # Reload and validate persisted parent, child, lineage edge, and gate loss BEFORE ledger commit
@@ -1739,6 +1743,9 @@ class ByzantineResilientAggregator:
                 safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
                 _fsync_dir(self.checkpoint_store.root_dir)
                 return child_digest
+            except ResourceLimitError:
+                # Leave the journal and unverified target for recovery with sufficient limits.
+                raise
             except Exception:
                 # Roll back only if the ledger was not durably updated. If rollback or
                 # directory sync fails, retain .pending_commit.json for restart recovery.
@@ -1752,15 +1759,14 @@ class ByzantineResilientAggregator:
                     }
                     if key not in current_ledger or current_ledger[key] != child_digest:
                         rollback_clean = True
-                        if not edge_existed_before:
-                            try:
-                                safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_path.name)
-                            except (CheckpointIntegrityError, OSError):
-                                rollback_clean = False
+                        # Check the child before any deletion. A limit refusal must leave
+                        # the edge, staging directory and journal intact for a later restart.
                         if not ckpt_existed_before and child_digest not in referenced:
                             try:
                                 if self.checkpoint_store.exists(child_digest):
-                                    existing = self.checkpoint_store.load_checkpoint(child_digest)
+                                    existing = self.checkpoint_store.load_checkpoint(
+                                        child_digest, execution_limits=self.execution_limits
+                                    )
                                     if (
                                         existing.manifest.round_id == spec.round_id
                                         and existing.manifest.parent_checkpoint_digest
@@ -1770,6 +1776,11 @@ class ByzantineResilientAggregator:
                                         safe_rmtree_direct_child(
                                             self.checkpoint_store.checkpoints_dir, child_digest
                                         )
+                            except (CheckpointIntegrityError, OSError):
+                                rollback_clean = False
+                        if not edge_existed_before:
+                            try:
+                                safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_path.name)
                             except (CheckpointIntegrityError, OSError):
                                 rollback_clean = False
                         try:

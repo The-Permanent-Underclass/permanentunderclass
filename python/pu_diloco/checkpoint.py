@@ -1249,6 +1249,8 @@ class CheckpointStore:
         self,
         manifest: CheckpointManifest,
         tmp_dir: Path,
+        *,
+        execution_limits: ExecutionLimits | None = None,
     ) -> bool:
         """Atomically move a staged checkpoint into place, rejecting any conflicting existing manifest.
 
@@ -1291,7 +1293,9 @@ class CheckpointStore:
                     _fsync_dir(self.checkpoints_dir)
                     return True
 
-            existing = self.load_checkpoint(manifest.child_checkpoint_digest)
+            existing = self.load_checkpoint(
+                manifest.child_checkpoint_digest, execution_limits=execution_limits
+            )
             if existing.manifest != manifest:
                 raise CheckpointIntegrityError(
                     f"Conflicting checkpoint metadata for existing digest "
