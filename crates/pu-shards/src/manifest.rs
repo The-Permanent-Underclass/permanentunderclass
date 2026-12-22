@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::str::FromStr;
@@ -14,7 +14,7 @@ use crate::classify::{
     classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
     TensorPlacement,
 };
-use crate::config::{validate_layer_types, BoundedLayerTypesVec, LayerState, MlaLayout};
+use crate::config::{validate_layer_types, BoundedLayerTypesVec, KvLayout, LayerState};
 use crate::error::{Result, ShardError};
 use crate::json_bounds::JsonObject;
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
@@ -1335,28 +1335,55 @@ pub struct LayerByteBreakdown {
     pub num_routed_experts_present: u32,
 }
 
+#[derive(Default)]
+struct LayerPresence {
+    populated: bool,
+    requires_routing: bool,
+    fused_weights: bool,
+}
+
+// HF experts can store linear modules or bare projection parameters. Scales,
+// biases and empty tensors contribute to storage, not routing capacity.
+fn is_expert_weight(name: &str, bytes: u64) -> bool {
+    let parameter = name.rsplit('.').next().unwrap_or_default();
+    bytes != 0
+        && (matches!(
+            parameter,
+            "weight" | "qweight" | "weight_packed" | "w1" | "w2" | "w3" | "w13" | "g" | "u" | "d"
+        ) || parameter.ends_with("_proj")
+            || parameter.ends_with("_proj_blocks"))
+}
+
 /// The splitter and verifier derive the same inventory independently from
 /// source headers and manifest descriptors. Never allocate by expert ID or by
 /// the declared pool size: only distinct observed (layer, expert) pairs count.
 pub(crate) struct LayerInventory {
     stats: Vec<LayerByteBreakdown>,
-    populated: Vec<bool>,
-    experts: HashSet<(u32, u32)>,
+    presence: Vec<LayerPresence>,
+    // Retain all indexed IDs for pool bounds, even auxiliary-only entries.
+    experts: HashMap<(u32, u32), bool>,
 }
 
 impl LayerInventory {
     pub(crate) fn new(layers: usize) -> Result<Self> {
         Ok(Self {
             stats: crate::try_default_vec(layers, "layer byte breakdown")?,
-            populated: crate::try_default_vec(layers, "layer coverage")?,
-            experts: HashSet::new(),
+            presence: crate::try_default_vec(layers, "layer coverage")?,
+            experts: HashMap::new(),
         })
     }
 
-    pub(crate) fn record(&mut self, layer: u32, role: LayerTensorRole, bytes: u64) -> Result<()> {
+    pub(crate) fn record(
+        &mut self,
+        layer: u32,
+        role: LayerTensorRole,
+        name: &str,
+        bytes: u64,
+    ) -> Result<()> {
         // classify_tensor has already checked the layer bound. Even an empty
-        // tensor contributes to coverage, routing and dense-prefix checks.
-        self.populated[layer as usize] = true;
+        // tensor contributes to coverage and dense-prefix checks.
+        let presence = &mut self.presence[layer as usize];
+        presence.populated = true;
         let stat = &mut self.stats[layer as usize];
         stat.layer_index = layer;
         stat.is_moe |= role.is_moe();
@@ -1364,23 +1391,31 @@ impl LayerInventory {
             .total_bytes
             .checked_add(bytes)
             .ok_or(ShardError::ArithmeticOverflow("per_layer_bytes"))?;
-        if let LayerTensorRole::RoutedExpert(id) = role {
-            self.experts
-                .try_reserve(1)
-                .map_err(|_| ShardError::MemoryLimitExceeded {
-                    requested_bytes: (self.experts.len() as u64 + 1) * 16,
-                    context: "distinct routed experts".into(),
-                })?;
-            if self.experts.insert((layer, id)) {
-                stat.num_routed_experts_present += 1;
-            }
-        }
         let category = match role {
             LayerTensorRole::Attention => &mut stat.attention_bytes,
             LayerTensorRole::Dense => &mut stat.dense_bytes,
-            LayerTensorRole::MoeRouter => &mut stat.moe_router_bytes,
+            LayerTensorRole::MoeRouter => {
+                // A shared expert's private gate contributes router bytes but
+                // never selects an indexed expert.
+                presence.requires_routing |=
+                    !name.split('.').any(|part| part == "shared_expert_gate");
+                &mut stat.moe_router_bytes
+            }
             LayerTensorRole::SharedExpert => &mut stat.moe_shared_bytes,
-            LayerTensorRole::RoutedExpert(_) | LayerTensorRole::FusedRoutedExperts => {
+            LayerTensorRole::RoutedExpert(id) => {
+                presence.requires_routing = true;
+                self.experts
+                    .try_reserve(1)
+                    .map_err(|_| ShardError::MemoryLimitExceeded {
+                        requested_bytes: (self.experts.len() as u64 + 1) * 16,
+                        context: "distinct routed experts".into(),
+                    })?;
+                *self.experts.entry((layer, id)).or_default() |= is_expert_weight(name, bytes);
+                &mut stat.moe_routed_bytes
+            }
+            LayerTensorRole::FusedRoutedExperts => {
+                presence.requires_routing = true;
+                presence.fused_weights |= is_expert_weight(name, bytes);
                 &mut stat.moe_routed_bytes
             }
             LayerTensorRole::EngramTable => &mut stat.engram_bytes,
@@ -1398,14 +1433,18 @@ impl LayerInventory {
         invalid: fn(String) -> ShardError,
     ) -> Result<Vec<LayerByteBreakdown>> {
         if pool != 0 {
-            if let Some(&(layer, id)) = self.experts.iter().filter(|(_, id)| *id >= pool).min() {
+            if let Some(&(layer, id)) = self.experts.keys().filter(|(_, id)| *id >= pool).min() {
                 return Err(invalid(format!(
                     "layer {layer} contains routed expert id {id}, which is out of range for num_routed_experts ({pool})"
                 )));
             }
         }
+        for ((layer, _), has_weight) in self.experts {
+            self.stats[layer as usize].num_routed_experts_present += u32::from(has_weight);
+        }
         for (idx, stat) in self.stats.iter_mut().enumerate() {
-            if !self.populated[idx] {
+            let presence = &self.presence[idx];
+            if !presence.populated {
                 return Err(invalid(format!("layer {idx} contains zero tensors")));
             }
             if stat.is_moe && stat.layer_index < dense_prefix {
@@ -1413,10 +1452,11 @@ impl LayerInventory {
                     "layer {idx} lies within first_k_dense_replace ({dense_prefix}) dense prefix but contains MoE tensors"
                 )));
             }
-            // The declared pool bounds IDs, not availability. Only distinct
-            // IDs in this layer count; fused-only projections expose no IDs.
+            // A declared pool does not supply missing weights. A router with
+            // no indexed experts needs positive evidence of fused weights.
             let present = stat.num_routed_experts_present;
-            if present != 0 && top_k > present {
+            let fused_only = present == 0 && presence.fused_weights;
+            if presence.requires_routing && !fused_only && top_k > present {
                 return Err(invalid(format!(
                     "num_experts_per_tok ({top_k}) exceeds observed routed expert count ({present}) at layer {idx}"
                 )));
@@ -2160,7 +2200,7 @@ impl ModelManifest {
             })?;
 
         let mut inventory = LayerInventory::new(n_layers)?;
-        let mut mla = MlaLayout::new(self.hidden_size, self.kv_lora_rank, self.qk_rope_head_dim);
+        let mut kv = KvLayout::new(self.hidden_size, self.kv_lora_rank, self.qk_rope_head_dim);
 
         let mut computed_embed: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_norm: Vec<&ExpectedTensor> = Vec::new();
@@ -2213,10 +2253,10 @@ impl ModelManifest {
                     }
                     TensorPlacement::Layer { layer_idx, role } => {
                         if role == LayerTensorRole::Attention {
-                            mla.observe(&t.name, t.dtype, &t.shape)
+                            kv.observe(&t.name, t.dtype, &t.shape)
                                 .map_err(|msg| ShardError::ManifestValidation(msg.into()))?;
                         }
-                        inventory.record(layer_idx, role, t.byte_len)?;
+                        inventory.record(layer_idx, role, &t.name, t.byte_len)?;
                     }
                 }
             }
@@ -2242,6 +2282,8 @@ impl ModelManifest {
 
         layer_ranges.sort();
         validate_layer_ranges(&layer_ranges, self.num_layers)?;
+        kv.check_gqa_width(self.num_kv_heads, self.head_dim)
+            .map_err(|msg| ShardError::ManifestValidation(msg.into()))?;
 
         // Reconcile per-layer byte totals, detailed per-layer stats, and MoE routing invariants.
         let stats = inventory.finish(
@@ -2453,7 +2495,7 @@ mod tests {
     fn inventory_counts_empty_tensors_and_checks_total_across_roles() {
         let mut inventory = LayerInventory::new(1).unwrap();
         inventory
-            .record(0, LayerTensorRole::SharedExpert, 0)
+            .record(0, LayerTensorRole::SharedExpert, "shared_expert.weight", 0)
             .unwrap();
         let stats = inventory
             .finish(0, 0, 0, ShardError::InvalidConfig)
@@ -2463,12 +2505,70 @@ mod tests {
 
         let mut inventory = LayerInventory::new(1).unwrap();
         inventory
-            .record(0, LayerTensorRole::Attention, u64::MAX)
+            .record(0, LayerTensorRole::Attention, "attn.weight", u64::MAX)
             .unwrap();
         assert!(matches!(
-            inventory.record(0, LayerTensorRole::Dense, 1),
+            inventory.record(0, LayerTensorRole::Dense, "mlp.weight", 1),
             Err(ShardError::ArithmeticOverflow("per_layer_bytes"))
         ));
+    }
+
+    #[test]
+    fn only_nonempty_routed_projections_supply_local_fanout() {
+        let check = |tensors: &[(&str, u64)]| {
+            let mut inventory = LayerInventory::new(2)?;
+            // A fused projection on a different layer must never satisfy layer 0.
+            inventory.record(
+                1,
+                LayerTensorRole::FusedRoutedExperts,
+                "mlp.experts.down_proj",
+                32,
+            )?;
+            for &(suffix, bytes) in tensors {
+                let name = format!("model.layers.0.mlp.{suffix}");
+                let TensorPlacement::Layer { layer_idx, role } = classify_tensor(&name, 2)? else {
+                    panic!("expected layer tensor");
+                };
+                inventory.record(layer_idx, role, &name, bytes)?;
+            }
+            inventory.finish(2, 2, 0, ShardError::InvalidConfig)
+        };
+        let shared = [
+            ("shared_expert_gate.weight", 8),
+            ("shared_expert.up_proj.weight", 16),
+        ];
+        assert_eq!(check(&shared).unwrap()[0].moe_routed_bytes, 0);
+        assert_eq!(
+            check(&[("shared_expert_gate", 8)]).unwrap()[0].moe_router_bytes,
+            8
+        );
+        let router = ("gate.weight", 16);
+        for auxiliary in [
+            ("experts.gate_up_proj.weight", 0),
+            ("experts.gate_up_proj.scales", 32),
+            ("experts.down_proj.bias", 8),
+            ("shared_expert.experts.down_proj.weight", 32),
+            ("shared_expert_gate.experts.gate_up_proj.weight", 32),
+        ] {
+            assert!(
+                matches!(check(&[router, auxiliary]), Err(ShardError::InvalidConfig(msg))
+                if msg.contains("count (0) at layer 0"))
+            );
+        }
+        let first = ("experts.0.down_proj.weight", 16);
+        let scale = ("experts.1.down_proj.weight_scale_inv", 8);
+        assert!(
+            matches!(check(&[router, first, scale]), Err(ShardError::InvalidConfig(msg))
+            if msg.contains("count (1) at layer 0"))
+        );
+        for projection in ["experts.gate_up_proj", "experts.down_proj.weight"] {
+            assert!(check(&[(projection, 32), router]).is_ok());
+        }
+        let second = ("experts.1.down_proj.weight", 16);
+        assert_eq!(
+            check(&[router, first, scale, second]).unwrap()[0].num_routed_experts_present,
+            2
+        );
     }
 
     #[test]

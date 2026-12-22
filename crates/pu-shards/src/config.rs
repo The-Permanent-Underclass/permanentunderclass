@@ -328,22 +328,89 @@ impl TryFrom<ConfigDocument> for HfModelConfig {
     }
 }
 
-/// V1 has a single MLA cache width. Every standard projection in every
-/// layer must agree with it, including when the source omits the RoPE width.
-pub(crate) struct MlaLayout {
+/// V1 has one cache width. Reconcile it against every standard projection,
+/// including projections in different layers or supplemental shards.
+pub(crate) struct KvLayout {
     hidden_size: u32,
     rank: Option<u32>,
-    pub(crate) rope_dim: Option<u32>,
+    rope_dim: Option<u32>,
+    gqa_width: Option<u64>,
 }
 
-impl MlaLayout {
+impl KvLayout {
     pub(crate) fn new(hidden_size: u32, rank: Option<u32>, rope_dim: Option<u32>) -> Self {
         let rank = rank.filter(|&r| r > 0);
         Self {
             hidden_size,
             rank,
             rope_dim: rank.and(rope_dim),
+            gqa_width: None,
         }
+    }
+
+    pub(crate) fn check_gqa_width(
+        &self,
+        heads: u32,
+        dim: u32,
+    ) -> std::result::Result<(), &'static str> {
+        if self
+            .gqa_width
+            .is_some_and(|width| width != u64::from(heads) * u64::from(dim))
+        {
+            return Err("K/V projection output width contradicts num_kv_heads * head_dim");
+        }
+        Ok(())
+    }
+
+    /// A width alone cannot distinguish one wide head from several narrow
+    /// ones. Infer only an exact, positive quotient with a known divisor.
+    pub(crate) fn resolve_config(self, cfg: &mut HfModelConfig) -> Result<()> {
+        cfg.qk_rope_head_dim = self.rope_dim;
+        let Some(width) = self.gqa_width else {
+            return Ok(());
+        };
+        let infer = |divisor: u32| {
+            width
+                .checked_div(u64::from(divisor))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0 && u64::from(n) * u64::from(divisor) == width)
+                .ok_or_else(|| {
+                    ShardError::InvalidConfig("invalid K/V projection width for head layout".into())
+                })
+        };
+        let dim = match (
+            cfg.head_dim,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+        ) {
+            (Some(dim), _, _) => dim,
+            (None, Some(heads), _) if self.hidden_size.is_multiple_of(heads) => {
+                self.hidden_size / heads
+            }
+            (None, None, Some(heads)) => infer(heads)?,
+            _ => {
+                return Err(ShardError::InvalidConfig(
+                    "ambiguous head_dim for K/V projection".into(),
+                ))
+            }
+        };
+        let heads = match cfg.num_key_value_heads {
+            Some(heads) => heads,
+            None => infer(dim)?,
+        };
+        self.check_gqa_width(heads, dim)
+            .map_err(|msg| ShardError::InvalidConfig(msg.into()))?;
+        if cfg
+            .num_attention_heads
+            .is_some_and(|queries| !queries.is_multiple_of(heads))
+        {
+            return Err(ShardError::InvalidConfig(
+                "GQA query heads must divide into equal KV groups".into(),
+            ));
+        }
+        cfg.num_key_value_heads = Some(heads);
+        cfg.head_dim = Some(dim);
+        Ok(())
     }
 
     pub(crate) fn observe(
@@ -358,6 +425,30 @@ impl MlaLayout {
             dtype,
             TensorDtype::F16 | TensorDtype::BF16 | TensorDtype::F32 | TensorDtype::F64
         ) {
+            return Ok(());
+        }
+        // Match only separate decoder K/V linear maps. Fused QKV, recurrent
+        // projections and MLA do not encode the GQA width on this axis.
+        if self.rank.is_none()
+            && name
+                .strip_suffix(".k_proj.weight")
+                .or_else(|| name.strip_suffix(".v_proj.weight"))
+                .is_some_and(|module| {
+                    module.ends_with(".self_attn")
+                        || module.ends_with(".attn")
+                        || module.ends_with(".attention")
+                })
+        {
+            let [rows, cols] = shape else {
+                return Err("K/V projection must be a matrix");
+            };
+            if *cols != u64::from(self.hidden_size) || *rows == 0 {
+                return Err("invalid K/V projection shape for hidden_size");
+            }
+            if self.gqa_width.is_some_and(|width| width != *rows) {
+                return Err("inconsistent K/V projection output widths");
+            }
+            self.gqa_width = Some(*rows);
             return Ok(());
         }
         let norm = name.ends_with(".kv_a_layernorm.weight");
@@ -729,13 +820,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gqa_evidence_excludes_packed_fused_recurrent_and_latent_layouts() {
+        let key = "model.language_model.layers.0.self_attn.k_proj.weight";
+        let value = "model.language_model.layers.1.self_attn.v_proj.weight";
+        let mut layout = KvLayout::new(16, None, None);
+        for (name, dtype) in [
+            (key, TensorDtype::U8),
+            (value, TensorDtype::F4),
+            (
+                "model.layers.0.self_attn.qkv_proj.weight",
+                TensorDtype::BF16,
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight_scale_inv",
+                TensorDtype::F32,
+            ),
+            ("model.layers.0.kda.v_proj.weight", TensorDtype::F16),
+            (
+                "model.layers.0.linear_attn.k_proj.weight",
+                TensorDtype::BF16,
+            ),
+        ] {
+            layout.observe(name, dtype, &[24, 8]).unwrap();
+        }
+        assert_eq!(layout.gqa_width, None);
+        let mut mla = KvLayout::new(16, Some(8), Some(2));
+        mla.observe(key, TensorDtype::F16, &[24, 16]).unwrap();
+        assert_eq!(mla.gqa_width, None);
+        for shape in [&[8][..], &[0, 16], &[8, 12], &[8, 16, 2]] {
+            assert!(layout.observe(key, TensorDtype::F16, shape).is_err());
+        }
+        layout.observe(key, TensorDtype::BF16, &[8, 16]).unwrap();
+        assert!(layout.observe(value, TensorDtype::F32, &[4, 16]).is_err());
+        layout.observe(value, TensorDtype::F32, &[8, 16]).unwrap();
+        layout.check_gqa_width(2, 4).unwrap();
+        assert!(layout.check_gqa_width(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn gqa_inference_rejects_inexact_or_overflowing_head_counts() {
+        for rows in [7, 12, 4 * (u64::from(u32::MAX) + 1)] {
+            let mut cfg = HfModelConfig::from_json_bytes(
+                br#"{"num_hidden_layers":1,"hidden_size":16,"vocab_size":32,"num_attention_heads":4}"#,
+            ).unwrap();
+            let mut layout = KvLayout::new(cfg.hidden_size, None, None);
+            layout
+                .observe(
+                    "model.layers.0.self_attn.v_proj.weight",
+                    TensorDtype::BF16,
+                    &[rows, 16],
+                )
+                .unwrap();
+            assert!(matches!(
+                layout.resolve_config(&mut cfg),
+                Err(ShardError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
     fn mla_sizing_requires_resolved_width_and_consistent_projection_axes() {
         let cfg = HfModelConfig::from_json_bytes(
             br#"{"num_hidden_layers":2,"hidden_size":12,"vocab_size":20,"kv_lora_rank":6}"#,
         )
         .unwrap();
         assert!(cfg.kv_bytes_per_token_per_layer(TensorDtype::BF16).is_err());
-        let mut layout = MlaLayout::new(cfg.hidden_size, cfg.kv_lora_rank, None);
+        let mut layout = KvLayout::new(cfg.hidden_size, cfg.kv_lora_rank, None);
         let name = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight";
         layout.observe(name, TensorDtype::U8, &[8, 6]).unwrap();
         assert_eq!(layout.rope_dim, None);

@@ -12,7 +12,7 @@ use crate::classify::{
     classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
     TensorPlacement,
 };
-use crate::config::{HfModelConfig, MlaLayout};
+use crate::config::{HfModelConfig, KvLayout};
 use crate::error::{Result, ShardError};
 use crate::json_bounds::{BoundedJsonReader, JsonObject, JsonPolicy};
 use crate::manifest::{
@@ -825,7 +825,7 @@ where
         crate::try_default_vec(options.ranges.len(), "range buckets")?;
 
     let mut inventory = LayerInventory::new(n_layers)?;
-    let mut mla = MlaLayout::new(
+    let mut kv = KvLayout::new(
         loaded.config.hidden_size,
         loaded.config.kv_lora_rank,
         loaded.config.qk_rope_head_dim,
@@ -858,10 +858,10 @@ where
             }
             TensorPlacement::Layer { layer_idx, role } => {
                 if role == LayerTensorRole::Attention {
-                    mla.observe(name, tref.descriptor.dtype, &tref.descriptor.shape)
+                    kv.observe(name, tref.descriptor.dtype, &tref.descriptor.shape)
                         .map_err(|msg| ShardError::InvalidConfig(msg.into()))?;
                 }
-                inventory.record(layer_idx, role, byte_len)?;
+                inventory.record(layer_idx, role, name, byte_len)?;
 
                 // Ranges are validated, contiguous and sorted, and layer_idx < num_layers.
                 let range_pos = options.ranges.partition_point(|r| r.end <= layer_idx);
@@ -870,8 +870,8 @@ where
         }
     }
 
-    // Use one resolved value for both the cache reservation and the manifest.
-    loaded.config.qk_rope_head_dim = mla.rope_dim;
+    // Use the same resolved axes for the cache reservation and manifest.
+    kv.resolve_config(&mut loaded.config)?;
 
     // Reject incomplete models and MoE routing contradictions BEFORE creating `output_dir` (`INV-2`, `S2`).
     let declared_routed_experts = loaded.config.routed_experts().unwrap_or(0);

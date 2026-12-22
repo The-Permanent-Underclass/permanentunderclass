@@ -247,13 +247,31 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
 }
 
 fn classify_layer_suffix(suffix: &str) -> Result<LayerTensorRole> {
+    // A shared module may itself contain projections named `experts`.
+    // Neither it nor its private gate supplies routed weights.
+    let mut routed_field = None;
+    let mut parts = suffix.split('.').peekable();
+    while let Some(part) = parts.next() {
+        match part {
+            "experts" if routed_field.is_none() => routed_field = parts.peek().copied(),
+            "shared_experts" | "shared_expert" | "shared_expert_gate" => {
+                if routed_field.is_some() {
+                    return Err(ShardError::InvalidConfig(
+                        "ambiguous routed and shared expert path".into(),
+                    ));
+                }
+                return Ok(if part == "shared_expert_gate" {
+                    LayerTensorRole::MoeRouter
+                } else {
+                    LayerTensorRole::SharedExpert
+                });
+            }
+            _ => {}
+        }
+    }
     // Distinguish explicit routed IDs from named fused projections. Malformed
     // numeric IDs must not bypass pool bounds by falling back to fused weights.
-    if let Some(experts) = suffix
-        .strip_prefix("experts.")
-        .or_else(|| suffix.split_once(".experts.").map(|(_, rest)| rest))
-    {
-        let field = experts.split('.').next().unwrap_or_default();
+    if let Some(field) = routed_field {
         if let Some(id) = parse_strict_u32(field) {
             return Ok(LayerTensorRole::RoutedExpert(id));
         }
@@ -268,13 +286,6 @@ fn classify_layer_suffix(suffix: &str) -> Result<LayerTensorRole> {
 }
 
 fn classify_non_routed_suffix(suffix: &str) -> LayerTensorRole {
-    if suffix
-        .split('.')
-        .any(|part| matches!(part, "shared_experts" | "shared_expert"))
-    {
-        return LayerTensorRole::SharedExpert;
-    }
-
     // Per-layer Engram lookup tables (split storage vs active VRAM).
     if suffix
         .split('.')
@@ -285,7 +296,6 @@ fn classify_non_routed_suffix(suffix: &str) -> LayerTensorRole {
 
     // MoE router / gate (not `gate_proj` or `gate_up_proj`).
     if suffix.starts_with("mlp.gate.")
-        || suffix.starts_with("mlp.shared_expert_gate.")
         || suffix.starts_with("block_sparse_moe.gate.")
         || suffix.starts_with("moe.gate.")
         || suffix.starts_with("router.")

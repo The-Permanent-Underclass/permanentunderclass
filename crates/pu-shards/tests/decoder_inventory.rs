@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use pu_shards::{
     load_manifest_file, reassemble_model, split_model, verify_manifest_file, verify_stage_range,
@@ -137,6 +138,7 @@ fn reject_ambiguous_nested_settings_and_invalid_names_before_staging() {
     let valid = [
         "language_model.model.layers.0.kda.weight",
         "language_model.model.layers.1.mlp.gate.weight",
+        "language_model.model.layers.1.mlp.experts.gate_up_proj.weight",
     ];
     for (pointer, value) in [
         ("/hidden_size", json!(5)),
@@ -165,7 +167,7 @@ fn reject_ambiguous_nested_settings_and_invalid_names_before_staging() {
         "model.language_model.layers.2.kda.weight",
         "model.language_model.layers.0.mlp.shared_expert_gate.weight",
     ] {
-        let options = input(root, &config(), &[bad, valid[1]]);
+        let options = input(root, &config(), &[bad, valid[1], valid[2]]);
         assert!(split_model(&options).is_err(), "{bad}");
         assert!(!options.output_dir.exists());
     }
@@ -287,6 +289,197 @@ fn supplemental_experts_count_toward_the_same_layers_fanout() {
     let report = verify_stage_range(&path, options.ranges[0]).unwrap();
     assert_eq!(report.verified_shards, 2);
     assert_eq!(report.verified_tensors, 2);
+}
+
+fn reject_split_cli(options: &SplitOptions) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pu-shards"))
+        .args(["split", "--input"])
+        .arg(&options.input_dir)
+        .arg("--output")
+        .arg(&options.output_dir)
+        .args(["--ranges", "0-1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid model config"));
+    assert!(!options.output_dir.exists());
+}
+
+fn verify_cli(path: &Path, valid: bool) {
+    for stage in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pu-shards"));
+        cmd.args(["verify", "--manifest"]).arg(path);
+        if stage {
+            cmd.args(["--stage-range", "0-1"]);
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if valid { 0 } else { 1 }),
+            "{output:?}"
+        );
+        if !valid {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("manifest validation failed"));
+        }
+    }
+}
+
+fn fp16_input(root: &Path, cfg: &Value, matrices: &[(&str, usize, usize)]) -> SplitOptions {
+    let tensors = matrices.iter().map(|&(name, rows, cols)| {
+        let data = &[0x3c; 1024][..rows * cols * 2];
+        (
+            name,
+            TensorView::new(Dtype::F16, vec![rows, cols], data).unwrap(),
+        )
+    });
+    fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+    fs::write(
+        root.join("model.safetensors"),
+        serialize(tensors, None).unwrap(),
+    )
+    .unwrap();
+    SplitOptions::new(
+        root,
+        root.join("store"),
+        vec![LayerRange::new(0, 1).unwrap()],
+    )
+}
+
+#[test]
+fn qwen_router_and_shared_expert_cannot_supply_routed_fanout() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cfg = json!({
+        "architectures": ["Qwen2MoeForCausalLM"], "num_hidden_layers": 1,
+        "hidden_size": 16, "vocab_size": 32, "num_attention_heads": 4,
+        "num_experts": 2, "num_experts_per_tok": 2, "torch_dtype": "float16"
+    });
+    let weights = [
+        ("model.layers.0.mlp.gate.weight", 2, 16),
+        ("model.layers.0.mlp.shared_expert_gate.weight", 1, 16),
+        ("model.layers.0.mlp.shared_expert.gate_proj.weight", 8, 16),
+        ("model.layers.0.mlp.shared_expert.up_proj.weight", 8, 16),
+        ("model.layers.0.mlp.shared_expert.down_proj.weight", 16, 8),
+        ("model.layers.0.mlp.experts.gate_up_proj.scales", 2, 1),
+        ("model.layers.0.mlp.experts.gate_up_proj.weight", 32, 16),
+    ];
+    for count in [1, 5, 6] {
+        let options = fp16_input(root, &cfg, &weights[..count]);
+        assert!(
+            matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+            if msg.contains("observed routed expert count (0) at layer 0"))
+        );
+        assert!(!options.output_dir.exists());
+        reject_split_cli(&options);
+    }
+    // Publish the same router and shared weights with fanout unspecified.
+    // Only the fanout changes in the forged manifest, not the shard or index.
+    let mut unspecified = cfg.clone();
+    unspecified
+        .as_object_mut()
+        .unwrap()
+        .remove("num_experts_per_tok");
+    let options = fp16_input(root, &unspecified, &weights[..5]);
+    let mut manifest = split_model(&options).unwrap();
+    assert_eq!(manifest.per_layer_stats[0].moe_router_bytes, 96);
+    assert_eq!(manifest.per_layer_stats[0].moe_routed_bytes, 0);
+    verify_cli(&options.output_dir.join("manifest.json"), true);
+    manifest.num_experts_per_tok = 2;
+    for err in rejection_errors(&options, &manifest) {
+        assert!(matches!(err, ShardError::ManifestValidation(msg)
+            if msg.contains("observed routed expert count (0) at layer 0")));
+    }
+    verify_cli(&options.output_dir.join("changed.json"), false);
+
+    // A fused parameter may live entirely in a supplemental shard. Verify
+    // the same fanout and total bytes before and after moving it there.
+    let mut fused = fp16_input(root, &cfg, &weights);
+    fused.output_dir = root.join("fused");
+    let mut complete = split_model(&fused).unwrap();
+    verify_cli(&fused.output_dir.join("manifest.json"), true);
+    let mut extra = fp16_input(root, &cfg, &weights[5..]);
+    extra.output_dir = options.output_dir.join("extra");
+    let mut shard = split_model(&extra).unwrap().shards.remove(0);
+    shard.kind = ShardKind::RoutedExpert;
+    shard.shard_id = "fused_experts".into();
+    shard.relative_path = format!("extra/{}", shard.relative_path);
+    shard.chunks_index_path = format!("extra/{}", shard.chunks_index_path);
+    complete.shards = manifest.shards;
+    complete.shards.push(shard);
+    let path = options.output_dir.join("supplemented.json");
+    fs::write(&path, serde_json::to_vec(&complete).unwrap()).unwrap();
+    verify_cli(&path, true);
+    assert_eq!(
+        verify_stage_range(&path, options.ranges[0])
+            .unwrap()
+            .verified_shards,
+        2
+    );
+}
+
+#[test]
+fn llama_gqa_cache_reservation_is_bound_to_both_projection_widths() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cfg = json!({
+        "architectures": ["LlamaForCausalLM"], "num_hidden_layers": 1, "hidden_size": 16,
+        "vocab_size": 32, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 4, "torch_dtype": "float16"
+    });
+    let weights = [
+        ("model.layers.0.self_attn.k_proj.weight", 8, 16),
+        ("model.layers.0.self_attn.v_proj.weight", 8, 16),
+    ];
+    let mut wrong = cfg.clone();
+    wrong["num_key_value_heads"] = json!(1);
+    for matrices in [&weights[..], &weights[..1], &weights[1..]] {
+        let options = fp16_input(root, &wrong, matrices);
+        assert!(
+            matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+            if msg.contains("num_kv_heads * head_dim"))
+        );
+        assert!(!options.output_dir.exists());
+        reject_split_cli(&options);
+    }
+    let mut ambiguous = cfg.clone();
+    for key in ["num_attention_heads", "num_key_value_heads", "head_dim"] {
+        ambiguous.as_object_mut().unwrap().remove(key);
+    }
+    let options = fp16_input(root, &ambiguous, &weights);
+    assert!(
+        matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+        if msg.contains("ambiguous head_dim"))
+    );
+    assert!(!options.output_dir.exists());
+
+    let options = fp16_input(root, &cfg, &weights);
+    let mut control = split_model(&options).unwrap();
+    assert_eq!(control.kv_bytes_per_token_per_layer, 32);
+    assert_eq!(
+        control.stage_state_bytes(options.ranges[0], 4096).unwrap(),
+        131_072
+    );
+    verify_cli(&options.output_dir.join("manifest.json"), true);
+    // Resolve each missing operand only when the other follows from config.
+    for key in ["num_attention_heads", "num_key_value_heads", "head_dim"] {
+        let mut inferred = ambiguous.clone();
+        inferred[key] = cfg[key].clone();
+        let mut opts = fp16_input(root, &inferred, &weights);
+        opts.output_dir = root.join(key);
+        let model = split_model(&opts).unwrap();
+        assert_eq!(model.shards, control.shards);
+        assert_eq!((model.num_kv_heads, model.head_dim), (2, 4));
+        assert_eq!(model.kv_bytes_per_token_per_layer, 32);
+        verify_cli(&opts.output_dir.join("manifest.json"), true);
+    }
+    control.num_kv_heads = 1;
+    control.kv_bytes_per_token_per_layer = 16;
+    assert!(control.stage_state_bytes(options.ranges[0], 4096).is_err());
+    for err in rejection_errors(&options, &control) {
+        assert!(matches!(err, ShardError::ManifestValidation(msg)
+            if msg.contains("num_kv_heads * head_dim")));
+    }
+    verify_cli(&options.output_dir.join("changed.json"), false);
 }
 
 #[test]
