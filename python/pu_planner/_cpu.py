@@ -87,8 +87,13 @@ def cpu_layout(raw, config, dims, descriptors, sizes, count, active):
         scale = name + '_scale'
         consumed += 1
         if scale not in descriptors:
-            if dtype in ('F32', 'F16', 'BF16') and physical == shape:
-                return 0 if dtype == 'F32' else sizes[name]
+            if physical != shape:
+                return None
+            if dtype == 'F32':
+                return 0
+            # Native F16 conversion is verified on the client, not at sandboxed LoadStage.
+            if dtype == 'BF16' or (dtype == 'F16' and name in shared):
+                return sizes[name]
             return None
         consumed += 1
         scale_dtype, scale_shape = descriptors[scale]

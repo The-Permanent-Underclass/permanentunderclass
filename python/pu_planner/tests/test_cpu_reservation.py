@@ -8,7 +8,8 @@ import sys
 import pytest
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
+from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from python.pu_planner import Infeasible, InsufficientEvidence, load_fleet, load_model, plan
 from python.pu_worker import Rejected, SplitModel, wire
@@ -119,6 +120,60 @@ def test_router_must_match_inventory(binaries, tmp_path, store, variant):
         client.reserve(8)
         assert client.forward(torch.ones((1, 1), dtype=torch.long)).nbytes == result['logits_bytes']
         client.free()
+
+
+@pytest.mark.parametrize('stage_dtype,client_dtype,half_bias', [
+    pytest.param(torch.float16, torch.float32, False, id='stages-f16'),
+    pytest.param(torch.float16, torch.float16, False, id='all-f16'),
+    pytest.param(torch.float32, torch.float32, True, id='one-stage-bias-f16'),
+    pytest.param(torch.bfloat16, torch.float16, False, id='stages-bf16'),
+    pytest.param(torch.float32, torch.float16, False, id='client-f16'),
+    pytest.param(torch.float32, torch.float32, False, id='all-f32'),
+])
+def test_native_storage_by_role(binaries, tmp_path, stage_dtype, client_dtype, half_bias):
+    # Keep the same tied HF config and change the physical safetensors only.
+    torch.set_num_threads(1)
+    torch.manual_seed(1729)
+    src, dest = tmp_path / 'hf', tmp_path / 'store'
+    cfg = Qwen2Config(hidden_size=64, intermediate_size=128, num_hidden_layers=3,
+                      num_attention_heads=4, num_key_value_heads=2, vocab_size=256,
+                      max_position_embeddings=80, tie_word_embeddings=True)
+    Qwen2ForCausalLM(cfg).half().save_pretrained(src)
+    shard = src / 'model.safetensors'
+    tensors = {name: t.to(stage_dtype if name.startswith('model.layers.') else client_dtype)
+               for name, t in load_file(shard).items()}
+    if half_bias:
+        name = 'model.layers.2.self_attn.v_proj.bias'
+        tensors[name] = tensors[name].half()
+    save_file(tensors, shard, metadata={'format': 'pt'})
+    manifest = dest / 'manifest.json'
+    subprocess.run([binaries / 'pu-shards', 'split', '--input', src, '--output', dest,
+                    '--ranges', '0-1,1-3'], check=True)
+    subprocess.run([binaries / 'pu-shards', 'verify', '--manifest', manifest], check=True)
+
+    config = src / 'config.json'
+    model, slots = planner_inputs(config, tmp_path, weight_dtype='fp32')
+    tokens, batch = cfg.max_position_embeddings, 2
+    offline = plan(model, slots, ctx_len=tokens, batch_size=batch)
+    assert offline['evidence'] == 'offline_estimate' and not offline['admitted']
+    assert offline['model_summary']['total_weight_bytes'] == sum(t.nbytes for t in tensors.values())
+    kwargs = dict(profile='local-cpu', split=1, ctx_len=tokens, batch_size=batch)
+    if stage_dtype == torch.float16 or half_bias:
+        with pytest.raises(InsufficientEvidence) as error:
+            plan(model, slots, **kwargs)
+        assert error.value.reason == 'insufficient_evidence'
+        return
+
+    result = plan(model, slots, **kwargs)
+    assert result['evidence'] == 'cpu_preflight' and not result['admitted']
+    with SplitModel(manifest, config, 1, supervisor=binaries / 'pu-supervisor') as client:
+        assert len(set(client.pids)) == 2 and client.embed is client.head
+        assert result['client_weight_bytes'] == client.embed.nbytes + client.norm.nbytes
+        client.reserve(tokens, batch)
+        logits = client.forward(torch.ones((batch, 1), dtype=torch.long))
+        assert logits.dtype == torch.float32 and logits.nbytes == result['logits_bytes']
+        client.free()
+        assert (client.active_sessions, client.free_acks) == (0, 3)
 
 
 @pytest.mark.parametrize('mixed', [False, True])
