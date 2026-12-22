@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -15,6 +18,7 @@ import torch.nn.functional as F
 
 from pu_diloco.spec import (
     DEFAULT_EXECUTION_LIMITS,
+    AuditConfigurationError,
     ExecutionLimits,
     ResourceLimitError,
     ValidationError,
@@ -26,10 +30,62 @@ from pu_diloco.spec import (
 )
 
 
+@lru_cache(maxsize=1)
+def _cpu_thread_controls() -> ctypes.CDLL:
+    """Bind only the task/thread-local C APIs of PyTorch's own OpenMP and MKL runtimes."""
+    try:
+        runtime = ctypes.CDLL(torch._C.__file__, mode=getattr(os, "RTLD_NOLOAD", 0))
+        runtime.omp_get_max_threads.argtypes = []
+        runtime.omp_get_max_threads.restype = ctypes.c_int
+        runtime.omp_set_num_threads.argtypes = [ctypes.c_int]
+        runtime.omp_set_num_threads.restype = None
+        if torch.backends.mkl.is_available():
+            # The mixed-case symbol is the C ABI; the lowercase Fortran ABI takes a pointer.
+            runtime.MKL_Set_Num_Threads_Local.argtypes = [ctypes.c_int]
+            runtime.MKL_Set_Num_Threads_Local.restype = ctypes.c_int
+            runtime.MKL_Get_Max_Threads.argtypes = []
+            runtime.MKL_Get_Max_Threads.restype = ctypes.c_int
+        return runtime
+    except (AttributeError, OSError) as exc:
+        raise AuditConfigurationError("PyTorch lacks local CPU thread controls") from exc
+
+
+def _pin_cpu_reductions(stack: ExitStack) -> None:
+    """Use one reduction order without torch.set_num_threads or any process-wide writes."""
+    try:
+        precision = torch.get_float32_matmul_precision()
+    except RuntimeError as exc:
+        raise AuditConfigurationError("Conflicting FP32 matmul precision settings") from exc
+    if precision != "highest":
+        raise AuditConfigurationError("CPU replay requires full FP32 matmul precision")
+
+    # Initialize ATen's lazy per-thread defaults before overriding them.
+    threads = torch.get_num_threads()
+    if not torch.backends.openmp.is_available():
+        if threads != 1:
+            raise AuditConfigurationError("CPU replay requires a single-threaded process or OpenMP")
+        return
+
+    runtime = _cpu_thread_controls()
+    # OpenMP's nthreads-var belongs to the calling task. MKL has a separate
+    # per-thread override, where 0 means inherit the process default.
+    if threads != 1:
+        stack.callback(runtime.omp_set_num_threads, runtime.omp_get_max_threads())
+        runtime.omp_set_num_threads(1)
+    if torch.backends.mkl.is_available() and runtime.MKL_Get_Max_Threads() != 1:
+        previous = runtime.MKL_Set_Num_Threads_Local(1)
+        stack.callback(runtime.MKL_Set_Num_Threads_Local, previous)
+        if runtime.MKL_Get_Max_Threads() != 1:
+            raise AuditConfigurationError("Cannot pin MKL replay parallelism")
+    if torch.get_num_threads() != 1:
+        raise AuditConfigurationError("Cannot pin ATen replay parallelism")
+
+
 @contextmanager
 def fp32_arithmetic(device: str | torch.device = "cpu") -> Iterator[None]:
-    """Keep replay, CPU aggregation and model arithmetic independent of caller AMP."""
+    """Scope CPU reduction order and disable caller AMP for training and verification."""
     with ExitStack() as stack:
+        _pin_cpu_reductions(stack)
         for kind in {"cpu", "cuda", torch.device(device).type}:
             stack.enter_context(torch.autocast(device_type=kind, enabled=False))
         yield

@@ -99,7 +99,7 @@ class ReplayAuditError(DiLoCoError):
 
 
 class AuditConfigurationError(ValidationError):
-    """Verified parent model configuration is missing or inconsistent for replay audit."""
+    """Replay lacks a verified parent model or a compatible local arithmetic profile."""
 
 
 class ResourceLimitError(ValidationError):

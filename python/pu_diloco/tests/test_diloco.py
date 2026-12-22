@@ -12,6 +12,7 @@ import threading
 import time
 import tracemalloc
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -67,6 +68,7 @@ from pu_diloco.model import (
     TinyCausalLM,
     create_model,
     evaluate_loss,
+    fp32_arithmetic,
     iter_eval_batches,
     load_parameter_state,
     make_eval_batches,
@@ -102,7 +104,7 @@ from pu_diloco.worker import (
 
 
 def setUpModule() -> None:
-    # Pin CPU replay arithmetic and avoid thread-pool overhead for tiny matrices.
+    # Avoid thread-pool overhead for tiny matrices. Mixed-thread tests override this.
     unittest.addModuleCleanup(torch.set_num_threads, torch.get_num_threads())
     torch.set_num_threads(1)
 
@@ -1232,6 +1234,100 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertEqual(result.rejected_workers, {})
             reopened = ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus)
             self.assertEqual(reopened.evicted_workers_for_run(spec.run_id), {})
+
+    def test_s9_cpu_arithmetic_is_thread_local_and_exception_safe(self) -> None:
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(4)
+
+        def other_thread() -> tuple[int, int, int]:
+            before = torch.get_num_threads()
+            with fp32_arithmetic():
+                inside = torch.get_num_threads()
+            return before, inside, torch.get_num_threads()
+
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with fp32_arithmetic():
+                self.assertEqual(torch.get_num_threads(), 1)
+                # A new thread must inherit the unmodified process default, not our override.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    self.assertEqual(pool.submit(other_thread).result(timeout=10), (4, 1, 4))
+                self.assertEqual(torch.get_num_threads(), 1)
+                raise RuntimeError("abort")
+        self.assertEqual(torch.get_num_threads(), 4)
+
+    def test_s9_incompatible_arithmetic_is_not_worker_misconduct(self) -> None:
+        roster = tuple("abcde")
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            spec = self._make_spec(root, corpus, roster, inner_steps_H=2)
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec)
+            updates = {w: DiLoCoWorker(w, store, corpus).compute_round_update(spec) for w in roster}
+            for update in updates.values():
+                agg.submit_commitment(1, update.commitment)
+            agg.close_commit_window(1)
+            for wid, update in updates.items():
+                agg.submit_reveal(1, wid, update.compressed_delta)
+            previous = torch.get_float32_matmul_precision()
+            try:
+                torch.set_float32_matmul_precision("medium")
+                with self.assertRaises(AuditConfigurationError):
+                    DiLoCoWorker("a", store, corpus).compute_round_update(spec)
+                with self.assertRaises(AuditConfigurationError):
+                    agg.finalize_round(corpus.eval_bytes)
+            finally:
+                torch.set_float32_matmul_precision(previous)
+            reopened = ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus)
+            self.assertEqual(reopened.evicted_workers_for_run(spec.run_id), {})
+            self.assertEqual(reopened.applied_rounds, {})
+            self.assertEqual(agg.finalize_round(corpus.eval_bytes).accepted_workers, roster)
+
+    def test_s9_mixed_thread_exact_replay_and_durable_evictions(self) -> None:
+        roster = tuple("abcde")
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        for codec in ("fp16", "int8"):
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as td:
+                store, cfg, corpus, root = self._setup_genesis(td)
+                spec = self._make_spec(
+                    root, corpus, roster, run_id="probe", inner_steps_H=8,
+                    inner_cfg=default_inner_optimizer_config(),
+                    outer_cfg=default_outer_optimizer_config(
+                        compression=codec, audit_sample_count=5, audit_tol=0.0, audit_min_cosine=1.0,
+                    ),
+                )
+                spec = replace(spec, shard_assignment_seed=bytes(32))
+                agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+                agg.open_round(spec)
+                updates = {}
+                for wid in roster:
+                    threads = 8 if wid == "a" else 1
+                    torch.set_num_threads(threads)
+                    updates[wid] = DiLoCoWorker(wid, store, corpus).compute_round_update(spec)
+                    self.assertEqual(torch.get_num_threads(), threads)
+                    agg.submit_commitment(1, updates[wid].commitment)
+                agg.close_commit_window(1)
+                for wid, update in updates.items():
+                    agg.submit_reveal(1, wid, update.compressed_delta)
+                result = agg.finalize_round(corpus.eval_bytes)
+                self.assertCountEqual(result.audited_workers, roster)
+                self.assertEqual(result.accepted_workers, roster)
+                self.assertEqual(result.rejected_workers, {})
+                reopened = ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus)
+                self.assertEqual(reopened.evicted_workers_for_run(spec.run_id), {})
+
+                # Reverse the thread mismatch. Exact replay must still catch a forged opening.
+                torch.set_num_threads(2)
+                assignment = corpus.derive_worker_assignment(spec, "b")
+                parent = store.load_checkpoint(root)
+                forged = compress_delta({k: v * 0.95 for k, v in updates["b"].raw_delta.items()}, codec)
+                for packet, expected in ((updates["b"].compressed_delta, True), (forged, False)):
+                    audit = audit_worker_update(
+                        spec, parent, assignment.slice_bytes, assignment.worker_seed,
+                        packet, 0.0, min_cosine=1.0,
+                    )
+                    self.assertEqual(audit.passed, expected, audit)
+                    self.assertEqual(torch.get_num_threads(), 2)
+                torch.set_num_threads(1)
 
     def test_s9_two_preexisting_aggregators_enforce_single_winner(self) -> None:
         """Fix 1: Two live writers opened on the same (parent, round_id) produce at most one winner."""
@@ -4258,6 +4354,32 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                     1e-2,
                     model_config=ModelConfig(n_heads=4),
                 )
+
+            # 7. A real round-2 child must have the same ordering checks in every form.
+            report = run_diloco_training(
+                store_dir=td, model_config=cfg, corpus=corpus, worker_ids=roster,
+                num_rounds=2, inner_steps_H=2, inner_optimizer_config=inner_cfg,
+            )
+            child = store.load_checkpoint(report.checkpoint_chain[-1])
+            self.assertEqual(child.manifest.round_id, 2)
+            for proposed in (2, 1, 3):
+                candidate = replace(
+                    report.round_specs[-1], round_id=proposed, parent_checkpoint_digest=child.digest,
+                )
+                assignment = corpus.derive_worker_assignment(candidate, roster[0])
+                delta, _ = run_local_inner_steps(
+                    round_spec=candidate, parent_weights=child.weights, model_config=cfg,
+                    shard_bytes=assignment.slice_bytes, worker_seed=assignment.worker_seed,
+                )
+                packet = compress_delta(delta, codec="fp16")
+                for state in (child, child.weights, dict(child.weights)):
+                    with self.subTest(proposed=proposed, parent=type(state).__name__):
+                        args = (candidate, state, assignment.slice_bytes, assignment.worker_seed, packet, 0.01)
+                        if proposed == 3:
+                            self.assertTrue(audit_worker_update(*args).passed)
+                        else:
+                            with self.assertRaisesRegex(CheckpointIntegrityError, "not older"):
+                                audit_worker_update(*args)
 
     def test_inv2_inv6_dataset_manifest_binds_chunk_count_and_geometry_rejecting_odd_width_collision(
         self,

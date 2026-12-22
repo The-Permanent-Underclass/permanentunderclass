@@ -303,18 +303,27 @@ def safe_unlink_direct_child(parent_dir: Path, child_name: str) -> None:
         os.close(dir_fd)
 
 
+@dataclass(frozen=True)
+class _VerifiedCheckpointEntry:
+    """Digest-bound fields needed to audit a bare parameter mapping."""
+
+    round_id: int
+    weights_digest: str
+    weights_format: str
+    model_config: ModelConfig
+
+
 _VERIFIED_CONFIG_LOCK = threading.Lock()
 _VERIFIED_CONFIG_MAX_ENTRIES = 1024
-_VERIFIED_CHECKPOINT_CONFIGS: dict[str, tuple[str, str, ModelConfig]] = {}
+_VERIFIED_CHECKPOINT_CONFIGS: dict[str, _VerifiedCheckpointEntry] = {}
 
 
-def _register_verified_checkpoint_config(
-    checkpoint_digest: str,
-    weights_digest: str,
-    weights_format: str,
-    model_config: ModelConfig,
-) -> None:
-    """Record a cryptographically verified (checkpoint_digest -> weights_digest, fmt, ModelConfig) entry."""
+def _register_verified_checkpoint_config(manifest: CheckpointManifest) -> None:
+    checkpoint_digest = manifest.child_checkpoint_digest
+    entry = _VerifiedCheckpointEntry(
+        manifest.round_id, manifest.weights_digest, manifest.weights_format,
+        ModelConfig.from_dict(manifest.model_config),
+    )
     with _VERIFIED_CONFIG_LOCK:
         if (
             len(_VERIFIED_CHECKPOINT_CONFIGS) >= _VERIFIED_CONFIG_MAX_ENTRIES
@@ -322,17 +331,11 @@ def _register_verified_checkpoint_config(
         ):
             oldest = next(iter(_VERIFIED_CHECKPOINT_CONFIGS))
             del _VERIFIED_CHECKPOINT_CONFIGS[oldest]
-        _VERIFIED_CHECKPOINT_CONFIGS[checkpoint_digest] = (
-            weights_digest,
-            weights_format,
-            model_config,
-        )
+        _VERIFIED_CHECKPOINT_CONFIGS[checkpoint_digest] = entry
 
 
-def get_verified_checkpoint_entry(
-    checkpoint_digest: str,
-) -> tuple[str, str, ModelConfig] | None:
-    """Return ``(weights_digest, weights_format, model_config)`` if ``checkpoint_digest`` is registered."""
+def get_verified_checkpoint_entry(checkpoint_digest: str) -> _VerifiedCheckpointEntry | None:
+    """Look up verified metadata by the full checkpoint digest, not just its weights."""
     with _VERIFIED_CONFIG_LOCK:
         return _VERIFIED_CHECKPOINT_CONFIGS.get(checkpoint_digest)
 
@@ -345,7 +348,7 @@ def lookup_verified_checkpoint_config(
     entry = get_verified_checkpoint_entry(checkpoint_digest)
     if entry is None:
         return None
-    weights_digest, weights_format, cfg = entry
+    cfg = entry.model_config
     expected_shapes = cfg.expected_parameter_shapes()
     if set(parent_state.keys()) != set(expected_shapes.keys()):
         return None
@@ -356,11 +359,11 @@ def lookup_verified_checkpoint_config(
     try:
         raw, _ = serialize_tensors(
             parent_state,
-            use_safetensors=(weights_format == "safetensors"),
+            use_safetensors=(entry.weights_format == "safetensors"),
         )
     except Exception:
         return None
-    if blake3_hex(raw) != weights_digest:
+    if blake3_hex(raw) != entry.weights_digest:
         return None
     return cfg
 
@@ -1341,9 +1344,7 @@ class CheckpointStore:
             round_spec=round_spec,
         )
         self.publish_staged_checkpoint(manifest, tmp_dir)
-        _register_verified_checkpoint_config(
-            manifest.child_checkpoint_digest, manifest.weights_digest, manifest.weights_format, model_config
-        )
+        _register_verified_checkpoint_config(manifest)
         return manifest
 
     def save_lineage_edge(self, edge: LineageEdge) -> bool:
@@ -1901,7 +1902,7 @@ class CheckpointStore:
         )
 
         weights = ModelStateDict(raw_weights, model_config=cfg)
-        _register_verified_checkpoint_config(digest, manifest.weights_digest, manifest.weights_format, cfg)
+        _register_verified_checkpoint_config(manifest)
         return CheckpointRecord(manifest, weights, outer_state, persisted_spec)
 
     def verify_lineage_chain(

@@ -199,6 +199,11 @@ def _snapshot_audit_weights(weights: dict[str, torch.Tensor]) -> dict[str, torch
     }
 
 
+def _check_audit_parent_round(parent_round_id: int, round_spec: RoundSpec) -> None:
+    if parent_round_id >= round_spec.round_id:
+        raise CheckpointIntegrityError("Audit parent is not older than the proposed round")
+
+
 def _resolve_verified_audit_model_config(
     round_spec: RoundSpec,
     parent_state: dict[str, torch.Tensor] | CheckpointRecord,
@@ -232,8 +237,7 @@ def _resolve_verified_audit_model_config(
                 f"round_spec.parent_checkpoint_digest {round_spec.parent_checkpoint_digest}"
             )
         verify_spec_binding(manifest, parent_state.round_spec)
-        if manifest.round_id >= round_spec.round_id:
-            raise CheckpointIntegrityError("Audit parent is not older than the proposed round")
+        _check_audit_parent_round(manifest.round_id, round_spec)
         weights: dict[str, torch.Tensor] = parent_state.weights
         try:
             ckpt_cfg = ModelConfig.from_dict(manifest.model_config)
@@ -370,8 +374,8 @@ def _resolve_verified_audit_model_config(
             "for deterministic replay audit; pass a verified CheckpointRecord or load/save the "
             "parent checkpoint via CheckpointStore"
         )
-    reg_weights_digest, reg_weights_format, reg_cfg = reg_entry
-    candidates.append(("verified_checkpoint_registry", reg_cfg))
+    _check_audit_parent_round(reg_entry.round_id, round_spec)
+    candidates.append(("verified_checkpoint_registry", reg_entry.model_config))
 
     base_source, resolved_cfg = candidates[0]
     for source, cfg in candidates[1:]:
@@ -392,13 +396,13 @@ def _resolve_verified_audit_model_config(
     weights = _snapshot_audit_weights(weights)
     try:
         w_bytes, _ = serialize_tensors(
-            weights, use_safetensors=(reg_weights_format == "safetensors")
+            weights, use_safetensors=(reg_entry.weights_format == "safetensors")
         )
     except Exception as exc:
         raise CheckpointIntegrityError(
             f"Failed to serialize parent_state weights for digest verification: {exc}"
         ) from exc
-    if blake3_hex(w_bytes) != reg_weights_digest:
+    if blake3_hex(w_bytes) != reg_entry.weights_digest:
         raise CheckpointIntegrityError(
             f"parent_state weights digest does not match verified parent checkpoint "
             f"{round_spec.parent_checkpoint_digest}"
