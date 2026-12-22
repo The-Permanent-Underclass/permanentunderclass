@@ -210,6 +210,50 @@ fn split_does_not_log_untrusted_tensor_names() {
 }
 
 #[test]
+fn manifest_kind_and_dtype_require_canonical_strings_for_all_consumers() {
+    let dir = tempdir().unwrap();
+    let options = fixture(dir.path(), false);
+    let model = split_model(&options).unwrap();
+    let path = options.output_dir.join("candidate.json");
+    let output = dir.path().join("out.safetensors");
+    let original = serde_json::to_value(&model).unwrap();
+    for (field, canonical) in [
+        ("/shards/0/kind", "LayerRange"),
+        ("/shards/0/expected_tensors/0/dtype", "F32"),
+    ] {
+        assert_eq!(original.pointer(field).unwrap(), canonical);
+        for invalid in [
+            json!({(canonical):null}),
+            json!([canonical]),
+            json!(null),
+            json!(true),
+            json!(1),
+            json!(canonical.to_lowercase()),
+            json!("X".repeat(64)),
+        ] {
+            let mut value = original.clone();
+            *value.pointer_mut(field).unwrap() = invalid;
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            for err in [
+                load_manifest_file(&path).unwrap_err(),
+                verify_manifest_file(&path).unwrap_err(),
+                verify_stage_range(&path, options.ranges[0]).unwrap_err(),
+                reassemble_model(&path, &output).unwrap_err(),
+            ] {
+                assert!(matches!(err, ShardError::Json { .. }), "{field}: {err}");
+            }
+            assert!(!output.exists());
+        }
+    }
+    fs::write(&path, serde_json::to_vec(&model).unwrap()).unwrap();
+    assert_eq!(load_manifest_file(&path).unwrap(), model);
+    verify_manifest_file(&path).unwrap();
+    verify_stage_range(&path, options.ranges[0]).unwrap();
+    reassemble_model(&path, &output).unwrap();
+    assert!(output.is_file());
+}
+
+#[test]
 fn manifest_records_are_not_positional_arrays() {
     let dir = tempdir().unwrap();
     let options = fixture(dir.path(), false);

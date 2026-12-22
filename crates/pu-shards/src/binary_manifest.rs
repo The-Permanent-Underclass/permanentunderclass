@@ -37,9 +37,7 @@ const MODEL_FLAGS_KNOWN_MASK: u16 =
     MODEL_FLAG_IS_MOE | MODEL_FLAG_HAS_MLA | MODEL_FLAG_TIED_EMBEDDINGS;
 
 /// Shard role discriminant matching `ShardKind` (V1 wire contract: `0..=7`).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 #[repr(u16)]
 pub enum ShardKind {
     LayerRange = 0,
@@ -50,6 +48,26 @@ pub enum ShardKind {
     SharedExpert = 5,
     Attn = 6,
     DenseMlp = 7,
+}
+
+// The JSON schema uses scalar strings, not Serde's externally tagged objects.
+impl<'de> serde::Deserialize<'de> for ShardKind {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = crate::safetensors_io::deserialize_bounded_string::<D, 12>(deserializer)?;
+        match value.as_str() {
+            "LayerRange" => Ok(Self::LayerRange),
+            "Embed" => Ok(Self::Embed),
+            "Norm" => Ok(Self::Norm),
+            "LmHead" => Ok(Self::LmHead),
+            "RoutedExpert" => Ok(Self::RoutedExpert),
+            "SharedExpert" => Ok(Self::SharedExpert),
+            "Attn" => Ok(Self::Attn),
+            "DenseMlp" => Ok(Self::DenseMlp),
+            _ => Err(serde::de::Error::custom("unknown shard kind")),
+        }
+    }
 }
 
 impl ShardKind {

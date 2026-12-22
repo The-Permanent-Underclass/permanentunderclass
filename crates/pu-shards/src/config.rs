@@ -117,6 +117,13 @@ pub const MAX_CONFIG_LAYER_TYPES_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) struct BoundedLayerTypesVec(pub(crate) Vec<String>);
 
+impl BoundedLayerTypesVec {
+    pub(crate) fn next_capacity(old: usize) -> usize {
+        old.saturating_add((old / 2).max(16))
+            .min(MAX_MODEL_LAYERS as usize)
+    }
+}
+
 impl<'de> Deserialize<'de> for BoundedLayerTypesVec {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -157,11 +164,7 @@ impl<'de> Deserialize<'de> for BoundedLayerTypesVec {
                     }
                     if out.len() == out.capacity() {
                         let old_cap = out.capacity();
-                        let new_cap = if old_cap == 0 {
-                            16.min(max_len)
-                        } else {
-                            old_cap.saturating_add((old_cap / 2).max(16)).min(max_len)
-                        };
+                        let new_cap = BoundedLayerTypesVec::next_capacity(old_cap);
                         out.try_reserve_exact(new_cap - old_cap).map_err(|_| {
                             de::Error::custom(format!(
                                 "memory allocation of {} bytes failed for config.json layer_types",

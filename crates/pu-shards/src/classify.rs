@@ -156,6 +156,16 @@ pub enum LayerTensorRole {
     EngramTable,
 }
 
+impl LayerTensorRole {
+    // Presence, not payload size, determines whether a layer can be dense.
+    pub(crate) const fn is_moe(self) -> bool {
+        matches!(
+            self,
+            Self::MoeRouter | Self::SharedExpert | Self::RoutedExpert(_) | Self::FusedRoutedExperts
+        )
+    }
+}
+
 /// Deterministic classification result for any model tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TensorPlacement {
@@ -254,6 +264,13 @@ fn classify_layer_suffix(suffix: &str) -> Result<LayerTensorRole> {
 }
 
 fn classify_non_routed_suffix(suffix: &str) -> LayerTensorRole {
+    if suffix
+        .split('.')
+        .any(|part| matches!(part, "shared_experts" | "shared_expert"))
+    {
+        return LayerTensorRole::SharedExpert;
+    }
+
     // Per-layer Engram lookup tables (split storage vs active VRAM).
     if suffix.starts_with("engram.")
         || suffix.starts_with("engram_table.")
@@ -261,13 +278,6 @@ fn classify_non_routed_suffix(suffix: &str) -> LayerTensorRole {
         || suffix.contains(".engram_table.")
     {
         return LayerTensorRole::EngramTable;
-    }
-
-    if suffix
-        .split('.')
-        .any(|part| matches!(part, "shared_experts" | "shared_expert"))
-    {
-        return LayerTensorRole::SharedExpert;
     }
 
     // MoE router / gate (not `gate_proj` or `gate_up_proj`).

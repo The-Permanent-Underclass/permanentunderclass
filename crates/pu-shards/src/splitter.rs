@@ -16,8 +16,9 @@ use crate::config::HfModelConfig;
 use crate::error::{Result, ShardError};
 use crate::json_bounds::{BoundedJsonReader, JsonObject, JsonPolicy};
 use crate::manifest::{
-    ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
-    MANIFEST_JSON_VERSION, MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
+    ExpectedTensor, LayerByteBreakdown, ManifestPreflight, ModelManifest, ShardEntry,
+    SharedTensorsSummary, MANIFEST_JSON_VERSION, MAX_MANIFEST_EXPANDED_BYTES,
+    MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
 };
 use crate::merkle::{validate_chunk_size, StreamingShardWriter, DEFAULT_CHUNK_SIZE};
 use crate::path_safety::{
@@ -629,6 +630,15 @@ struct PlannedShard {
     expected_n_chunks: u32,
 }
 
+impl PlannedShard {
+    fn relative_paths(&self) -> (String, String) {
+        (
+            format!("shards/{}.safetensors", self.shard_id),
+            format!("shards/{}.chunks.idx", self.shard_id),
+        )
+    }
+}
+
 struct StagedArtifact {
     in_shards_dir: bool,
     staged: StagedFile,
@@ -825,6 +835,7 @@ where
     let mut layer_expert_ids: Vec<BTreeSet<u32>> =
         crate::try_default_vec(n_layers, "split layer experts")?;
     let mut layer_tensor_counts = crate::try_default_vec::<usize>(n_layers, "split tensor counts")?;
+    let mut layer_moe = crate::try_default_vec::<bool>(n_layers, "split MoE layers")?;
     let mut storage_total_bytes: u64 = 0;
 
     let mut first_dtype: Option<TensorDtype> = None;
@@ -854,6 +865,7 @@ where
             TensorPlacement::Layer { layer_idx, role } => {
                 let idx = layer_idx as usize;
                 layer_tensor_counts[idx] += 1;
+                layer_moe[idx] |= role.is_moe();
                 per_layer_bytes[idx] = per_layer_bytes[idx]
                     .checked_add(byte_len)
                     .ok_or(ShardError::ArithmeticOverflow("per_layer_bytes"))?;
@@ -908,7 +920,6 @@ where
     let declared_routed_experts = loaded.config.routed_experts().unwrap_or(0);
     let declared_top_k = loaded.config.num_experts_per_tok.unwrap_or(0);
     let declared_first_k_dense = loaded.config.first_k_dense_replace.unwrap_or(0);
-    let mut preflight_observed_moe = false;
     let mut preflight_max_experts: u32 = 0;
 
     for idx in 0..n_layers {
@@ -931,18 +942,13 @@ where
         if present > preflight_max_experts {
             preflight_max_experts = present;
         }
-        let layer_is_moe =
-            present > 0 || layer_moe_routed_bytes[idx] > 0 || layer_moe_router_bytes[idx] > 0;
-        if layer_is_moe {
-            preflight_observed_moe = true;
-            if (idx as u32) < declared_first_k_dense {
-                return Err(ShardError::InvalidConfig(format!(
-                    "layer {idx} lies within first_k_dense_replace ({declared_first_k_dense}) dense prefix but contains MoE routed/router tensors"
-                )));
-            }
+        if layer_moe[idx] && (idx as u32) < declared_first_k_dense {
+            return Err(ShardError::InvalidConfig(format!(
+                "layer {idx} lies within first_k_dense_replace ({declared_first_k_dense}) dense prefix but contains MoE tensors"
+            )));
         }
     }
-    let preflight_is_moe = loaded.config.is_moe() || preflight_observed_moe;
+    let preflight_is_moe = loaded.config.is_moe() || layer_moe.contains(&true);
     if declared_top_k > 0 && !preflight_is_moe {
         return Err(ShardError::InvalidConfig(format!(
             "num_experts_per_tok ({declared_top_k}) declared on a non-MoE model"
@@ -1169,6 +1175,33 @@ where
         )?;
     }
 
+    // Match the canonical manifest field order before creating the store or
+    // copying any payload. Boundary descriptors occur in both summary and shard.
+    let architecture = loaded.config.architecture_name();
+    let mut preflight = ManifestPreflight::new(
+        &model_id,
+        &architecture,
+        resolved_dtype.as_str(),
+        loaded.config.layer_types.as_deref(),
+        n_layers,
+        n_layers + 1,
+    )?;
+    let dimensions = |&idx: &usize| {
+        let desc = &loaded.tensors[idx].descriptor;
+        (desc.name.len(), desc.shape.len())
+    };
+    for plan in planned.iter().filter(|p| p.layer_range.is_none()) {
+        preflight.descriptors(plan.tensor_indices.iter().map(dimensions))?;
+    }
+    for plan in &planned {
+        let (path, index) = plan.relative_paths();
+        preflight.shard(
+            &plan.shard_id,
+            &path,
+            &index,
+            plan.tensor_indices.iter().map(dimensions),
+        )?;
+    }
     loaded.check_staging_space(planned.len(), &options.output_dir, largest_header)?;
 
     // Open/create output directory tree safely without following ANY symlink along any component.
@@ -1209,8 +1242,7 @@ where
     for plan in planned {
         let shard_file_name = format!("{}.safetensors", plan.shard_id);
         let idx_file_name = format!("{}.chunks.idx", plan.shard_id);
-        let rel_path = format!("shards/{shard_file_name}");
-        let chunks_idx_rel = format!("shards/{idx_file_name}");
+        let (rel_path, chunks_idx_rel) = plan.relative_paths();
         validate_safe_rel_path(&rel_path)?;
         validate_safe_rel_path(&chunks_idx_rel)?;
 
@@ -1385,16 +1417,9 @@ where
             requested_bytes: (n_layers * std::mem::size_of::<LayerByteBreakdown>()) as u64,
             context: "split layer statistics".to_owned(),
         })?;
-    let mut observed_moe = false;
     for idx in 0..n_layers {
         let num_experts_present = u32::try_from(layer_expert_ids[idx].len())
             .map_err(|_| ShardError::ArithmeticOverflow("num_routed_experts_present"))?;
-        let is_moe_layer = num_experts_present > 0
-            || layer_moe_routed_bytes[idx] > 0
-            || layer_moe_router_bytes[idx] > 0;
-        if is_moe_layer {
-            observed_moe = true;
-        }
         per_layer_stats.push(LayerByteBreakdown {
             layer_index: idx as u32,
             total_bytes: per_layer_bytes[idx],
@@ -1405,7 +1430,7 @@ where
             moe_router_bytes: layer_moe_router_bytes[idx],
             engram_bytes: layer_engram_bytes[idx],
             active_vram_bytes: Some(per_layer_bytes[idx]),
-            is_moe: is_moe_layer,
+            is_moe: layer_moe[idx],
             num_routed_experts_present: num_experts_present,
         });
     }
@@ -1415,7 +1440,7 @@ where
     let manifest = ModelManifest {
         manifest_version: MANIFEST_JSON_VERSION,
         model_id,
-        architecture: loaded.config.architecture_name(),
+        architecture,
         arch_id: loaded.config.architecture_id(),
         dtype: resolved_dtype.as_str().to_string(),
         num_layers,
@@ -1426,7 +1451,7 @@ where
         num_routed_experts: loaded.config.routed_experts().unwrap_or(0),
         num_experts_per_tok: loaded.config.num_experts_per_tok.unwrap_or(0),
         first_k_dense_replace: loaded.config.first_k_dense_replace.unwrap_or(0),
-        is_moe: loaded.config.is_moe() || observed_moe,
+        is_moe: preflight_is_moe,
         has_mla: loaded.config.has_mla(),
         kv_lora_rank: loaded.config.kv_lora_rank.filter(|&r| r > 0),
         qk_rope_head_dim: if loaded.config.has_mla() {

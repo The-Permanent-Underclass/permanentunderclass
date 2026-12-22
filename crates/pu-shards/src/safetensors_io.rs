@@ -63,7 +63,7 @@ const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 /// Standard Hugging Face `safetensors` tensor element data types, including OCP
 /// microscaling dtypes (`F4`, `F6_E2M3`, `F6_E3M2`, `F8_E4M3`, `F8_E5M2`, `F8_E8M0`)
 /// used by MXFP4/MXFP6/MXFP8 checkpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[allow(non_camel_case_types)]
 pub enum TensorDtype {
     BOOL,
@@ -240,6 +240,13 @@ impl TensorDtype {
 impl fmt::Display for TensorDtype {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TensorDtype {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = deserialize_bounded_string::<D, 7>(deserializer)?;
+        Self::from_str(&value).map_err(|_| de::Error::custom("unknown tensor dtype"))
     }
 }
 

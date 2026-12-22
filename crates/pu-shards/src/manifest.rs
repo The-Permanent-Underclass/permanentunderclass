@@ -49,19 +49,6 @@ const HEAP_ALLOC_OVERHEAD_BYTES: usize = 32;
 const MAX_MODEL_LAYERS_USIZE: usize = MAX_MODEL_LAYERS as usize;
 const MAX_LEGAL_CUT_INDICES: usize = MAX_MODEL_LAYERS_USIZE + 1;
 
-// Cover the 16-element initial allocation, both sides of a 1.5x vector
-// reallocation, and all owned strings. Charge the same amount on split and load.
-fn layer_types_cost(types: &[String]) -> usize {
-    let slots = types.len().saturating_mul(3).max(16);
-    types.iter().fold(
-        slots.saturating_mul(std::mem::size_of::<String>()),
-        |cost, name| {
-            cost.saturating_add(HEAP_ALLOC_OVERHEAD_BYTES)
-                .saturating_add(name.len())
-        },
-    )
-}
-
 fn deserialize_bounded_tensor_name<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -97,92 +84,76 @@ impl ManifestDecodeBudget {
         }
     }
 
-    fn charge_bytes<E: de::Error>(
-        &mut self,
-        bytes: usize,
+    fn decode_error<E: de::Error>(
         deferred_error: &mut Option<&mut Option<ShardError>>,
-    ) -> std::result::Result<(), E> {
-        let next = self.expanded_bytes.saturating_add(bytes);
-        if next > self.max_expanded_bytes {
-            let msg = format!(
-                "manifest expanded memory budget ({next} bytes) exceeds maximum allowed {} bytes",
-                self.max_expanded_bytes
-            );
-            Self::record_deferred(deferred_error, ShardError::ManifestValidation(msg.clone()));
-            return Err(de::Error::custom(msg));
-        }
-        self.expanded_bytes = next;
-        Ok(())
+        err: ShardError,
+    ) -> E {
+        let error = E::custom(&err);
+        Self::record_deferred(deferred_error, err);
+        error
     }
 
-    fn charge_bytes_check_peak<E: de::Error>(
-        &mut self,
-        add_bytes: usize,
-        transient_peak_extra: usize,
-        deferred_error: &mut Option<&mut Option<ShardError>>,
-    ) -> std::result::Result<(), E> {
-        let next = self.expanded_bytes.saturating_add(add_bytes);
-        let peak = next.saturating_add(transient_peak_extra);
-        if next > self.max_expanded_bytes || peak > self.max_expanded_bytes {
-            let msg = format!(
+    fn charge(&mut self, retained: usize, transient: usize) -> Result<()> {
+        let next = self.expanded_bytes.saturating_add(retained);
+        let peak = next.saturating_add(transient);
+        if peak > self.max_expanded_bytes {
+            return Err(ShardError::ManifestValidation(format!(
                 "manifest expanded memory budget ({peak} bytes) exceeds maximum allowed {} bytes",
                 self.max_expanded_bytes
-            );
-            Self::record_deferred(deferred_error, ShardError::ManifestValidation(msg.clone()));
-            return Err(de::Error::custom(msg));
+            )));
         }
         self.expanded_bytes = next;
         Ok(())
     }
 
-    fn charge_string<E: de::Error>(
-        &mut self,
-        s: &str,
-        deferred_error: &mut Option<&mut Option<ShardError>>,
-    ) -> std::result::Result<(), E> {
-        if !s.is_empty() {
-            let cost = HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(s.len());
-            self.charge_bytes(cost, deferred_error)?;
+    fn charge_buffer(&mut self, bytes: usize) -> Result<()> {
+        if bytes != 0 {
+            self.charge(HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(bytes), 0)?;
         }
         Ok(())
     }
 
-    fn charge_descriptor<E: de::Error>(
-        &mut self,
-        tensor: &ExpectedTensor,
-        deferred_error: &mut Option<&mut Option<ShardError>>,
-    ) -> std::result::Result<(), E> {
-        let next_count = self.descriptor_count.saturating_add(1);
-        if next_count > self.max_descriptors {
-            let msg = format!(
-                "cumulative manifest tensor descriptor count ({next_count}) exceeds maximum allowed {}",
-                self.max_descriptors
-            );
-            Self::record_deferred(deferred_error, ShardError::ManifestValidation(msg.clone()));
-            return Err(de::Error::custom(msg));
+    fn charge_descriptor(&mut self, name_bytes: usize, shape_slots: usize) -> Result<()> {
+        self.descriptor_count += 1;
+        if self.descriptor_count > self.max_descriptors {
+            return Err(ShardError::ManifestValidation(format!(
+                "cumulative manifest tensor descriptor count ({}) exceeds maximum allowed {}",
+                self.descriptor_count, self.max_descriptors
+            )));
         }
-        self.descriptor_count = next_count;
-
-        let name_bytes = if tensor.name.is_empty() {
-            0
-        } else {
-            HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(tensor.name.capacity().max(tensor.name.len()))
-        };
-        let shape_bytes = if tensor.shape.is_empty() {
-            0
-        } else {
-            HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(
-                tensor
-                    .shape
-                    .capacity()
-                    .max(tensor.shape.len())
-                    .saturating_mul(std::mem::size_of::<u64>()),
-            )
-        };
-        self.charge_bytes(name_bytes.saturating_add(shape_bytes), deferred_error)
+        self.charge_buffer(name_bytes)?;
+        self.charge_buffer(shape_slots.saturating_mul(std::mem::size_of::<u64>()))
     }
 
-    /// Grow `vec` deterministically (1.5x steps) with capacity and transient realloc peak
+    // At a moving realloc both buffers are live, but the old buffer is freed
+    // before the next element (and its owned name/shape) can be decoded.
+    fn charge_growth<T>(&mut self, old: usize, new: usize) -> Result<usize> {
+        let slot = std::mem::size_of::<T>();
+        self.charge((new - old).saturating_mul(slot), old.saturating_mul(slot))?;
+        Ok(new)
+    }
+
+    fn charge_layer_types(&mut self, types: &[String]) -> Result<()> {
+        let mut capacity = 0;
+        for (idx, name) in types.iter().enumerate() {
+            self.charge_buffer(name.len())?;
+            if idx == capacity {
+                capacity = self.charge_growth::<String>(
+                    capacity,
+                    BoundedLayerTypesVec::next_capacity(capacity),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // Bound slack to 1/8 for large arrays while retaining geometric growth.
+    fn grow<T>(&mut self, old: usize, max_len: usize) -> Result<usize> {
+        let new = old.saturating_add((old / 8).max(8)).min(max_len);
+        self.charge_growth::<T>(old, new)
+    }
+
+    /// Grow `vec` deterministically with capacity and transient realloc peak
     /// accounted against `self.max_expanded_bytes` BEFORE calling fallible `try_reserve_exact`.
     fn grow_vec_for_push<T, E: de::Error>(
         &mut self,
@@ -200,19 +171,11 @@ impl ManifestDecodeBudget {
             return Ok(());
         }
         let old_cap = vec.capacity();
-        let grow_by = if old_cap == 0 {
-            8
-        } else {
-            (old_cap / 2).max(8)
-        };
-        let new_cap = old_cap.saturating_add(grow_by).min(max_len);
-        let add_elems = new_cap - old_cap;
-        let elem_size = std::mem::size_of::<T>();
-        let add_bytes = add_elems.saturating_mul(elem_size);
-        let transient_old_bytes = old_cap.saturating_mul(elem_size);
-        self.charge_bytes_check_peak(add_bytes, transient_old_bytes, deferred_error)?;
-        vec.try_reserve_exact(add_elems).map_err(|_| {
-            let requested = new_cap.saturating_mul(elem_size) as u64;
+        let new_cap = self
+            .grow::<T>(old_cap, max_len)
+            .map_err(|err| Self::decode_error(deferred_error, err))?;
+        vec.try_reserve_exact(new_cap - old_cap).map_err(|_| {
+            let requested = new_cap.saturating_mul(std::mem::size_of::<T>()) as u64;
             let msg =
                 format!("memory allocation of {requested} bytes failed while growing {label}");
             Self::record_deferred(
@@ -228,25 +191,106 @@ impl ManifestDecodeBudget {
     }
 }
 
-/// Simulate the exact 1.5x growth sequence used by `ManifestDecodeBudget::grow_vec_for_push`,
-/// returning `(final_cap_bytes, last_transient_old_cap_bytes)` so `ModelManifest::validate`
-/// enforces the exact same memory budget as deserialization (`INV-2`, `INV-7`).
-fn simulated_vec_growth_bytes<T>(len: usize, max_len: usize) -> (usize, usize) {
-    let mut cap = 0usize;
-    let mut last_old_cap = 0usize;
-    while cap < len {
-        last_old_cap = cap;
-        let grow_by = if cap == 0 { 8 } else { (cap / 2).max(8) };
-        cap = cap.saturating_add(grow_by).min(max_len);
-        if cap == last_old_cap {
-            break;
+/// Replay canonical JSON decoding without allocating the output arrays. Both
+/// source plans and validated manifests supply borrowed (name length, rank)
+/// pairs. The decoder reserves exactly those lengths for the owned buffers.
+pub(crate) struct ManifestPreflight {
+    budget: ManifestDecodeBudget,
+    shards: usize,
+    shard_capacity: usize,
+}
+
+impl ManifestPreflight {
+    pub(crate) fn new(
+        model_id: &str,
+        architecture: &str,
+        dtype: &str,
+        layer_types: Option<&[String]>,
+        layers: usize,
+        cuts: usize,
+    ) -> Result<Self> {
+        let mut budget = ManifestDecodeBudget::new();
+        for (field, value) in [
+            ("model_id", model_id),
+            ("architecture", architecture),
+            ("dtype", dtype),
+        ] {
+            Self::string(&mut budget, field, value)?;
         }
+        budget.charge_buffer(64)?; // config_digest: 32 bytes in hex
+        if let Some(types) = layer_types {
+            budget.charge_layer_types(types)?;
+        }
+        Self::table::<u64>(&mut budget, layers, MAX_MODEL_LAYERS_USIZE)?;
+        Self::table::<LayerByteBreakdown>(&mut budget, layers, MAX_MODEL_LAYERS_USIZE)?;
+        Self::table::<u32>(&mut budget, cuts, MAX_LEGAL_CUT_INDICES)?;
+        Ok(Self {
+            budget,
+            shards: 0,
+            shard_capacity: 0,
+        })
     }
-    let elem_size = std::mem::size_of::<T>();
-    (
-        cap.saturating_mul(elem_size),
-        last_old_cap.saturating_mul(elem_size),
-    )
+
+    fn string(budget: &mut ManifestDecodeBudget, field: &str, value: &str) -> Result<()> {
+        if value.len() > MAX_MANIFEST_STRING_BYTES {
+            return Err(ShardError::ManifestValidation(format!(
+                "{field} length ({} bytes) exceeds maximum allowed {MAX_MANIFEST_STRING_BYTES} bytes",
+                value.len()
+            )));
+        }
+        budget.charge_buffer(value.len())
+    }
+
+    fn table<T>(budget: &mut ManifestDecodeBudget, len: usize, max: usize) -> Result<()> {
+        if len > max {
+            return Err(ShardError::ManifestValidation(
+                "oversized layer table".into(),
+            ));
+        }
+        let mut capacity = 0;
+        while capacity < len {
+            capacity = budget.grow::<T>(capacity, max)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn descriptors(
+        &mut self,
+        tensors: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<()> {
+        let mut capacity = 0;
+        for (idx, (name_len, rank)) in tensors.enumerate() {
+            self.budget.charge_descriptor(name_len, rank)?;
+            if idx == capacity {
+                capacity = self
+                    .budget
+                    .grow::<ExpectedTensor>(capacity, MAX_TOTAL_TENSORS)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shard(
+        &mut self,
+        id: &str,
+        path: &str,
+        index: &str,
+        tensors: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<()> {
+        Self::string(&mut self.budget, "shard_id", id)?;
+        self.budget.charge_buffer(path.len())?;
+        self.budget.charge_buffer(index.len())?;
+        self.budget.charge_buffer(64)?; // chunk_root: 32 bytes in hex
+        self.descriptors(tensors)?;
+        // A ShardEntry is pushed only after its nested arrays have been decoded.
+        if self.shards == self.shard_capacity {
+            self.shard_capacity = self
+                .budget
+                .grow::<ShardEntry>(self.shard_capacity, MAX_SHARDS)?;
+        }
+        self.shards += 1;
+        Ok(())
+    }
 }
 
 struct BoundedManifestStringSeed<'a, 'b> {
@@ -262,7 +306,9 @@ impl<'de> DeserializeSeed<'de> for BoundedManifestStringSeed<'_, '_> {
         D: Deserializer<'de>,
     {
         let s = deserialize_bounded_string::<D, MAX_MANIFEST_STRING_BYTES>(deserializer)?;
-        self.budget.charge_string(&s, &mut self.deferred_error)?;
+        self.budget
+            .charge_buffer(s.len())
+            .map_err(|err| ManifestDecodeBudget::decode_error(&mut self.deferred_error, err))?;
         Ok(s)
     }
 }
@@ -299,7 +345,9 @@ impl Visitor<'_> for BoundedRelPathSeed<'_, '_> {
             ManifestDecodeBudget::record_deferred(&mut self.deferred_error, err);
             return Err(de::Error::custom(msg));
         }
-        self.budget.charge_string(v, &mut self.deferred_error)?;
+        self.budget
+            .charge_buffer(v.len())
+            .map_err(|err| ManifestDecodeBudget::decode_error(&mut self.deferred_error, err))?;
         let mut s = String::new();
         s.try_reserve_exact(v.len()).map_err(|_| {
             let requested = v.len() as u64;
@@ -327,7 +375,9 @@ impl Visitor<'_> for BoundedRelPathSeed<'_, '_> {
             ManifestDecodeBudget::record_deferred(&mut self.deferred_error, err);
             return Err(de::Error::custom(msg));
         }
-        self.budget.charge_string(&v, &mut self.deferred_error)?;
+        self.budget
+            .charge_buffer(v.len())
+            .map_err(|err| ManifestDecodeBudget::decode_error(&mut self.deferred_error, err))?;
         Ok(v)
     }
 }
@@ -452,7 +502,8 @@ impl<'de> Visitor<'de> for BoundedExpectedTensorsSeed<'_, '_> {
                 }
             }
             self.budget
-                .charge_descriptor(&item, &mut self.deferred_error)?;
+                .charge_descriptor(item.name.capacity(), item.shape.capacity())
+                .map_err(|err| ManifestDecodeBudget::decode_error(&mut self.deferred_error, err))?;
             self.budget.grow_vec_for_push(
                 &mut out,
                 MAX_TOTAL_TENSORS,
@@ -1029,8 +1080,9 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
                         return Err(de::Error::duplicate_field("layer_types"));
                     }
                     let BoundedLayerTypesVec(types) = map.next_value()?;
-                    self.budget
-                        .charge_bytes(layer_types_cost(&types), &mut self.deferred_error)?;
+                    self.budget.charge_layer_types(&types).map_err(|err| {
+                        ManifestDecodeBudget::decode_error(&mut self.deferred_error, err)
+                    })?;
                     layer_types = Some(types);
                 }
                 Field::CsaWindowSize => {
@@ -1706,167 +1758,31 @@ impl ModelManifest {
     /// Enforce the exact same cumulative descriptor count and expanded-memory budgets as
     /// streaming deserialization so `split` can never publish a manifest rejected on load (`INV-2`, `INV-7`, `S2`).
     fn validate_memory_budgets(&self) -> Result<()> {
-        let mut descriptor_count: usize = 0;
-        let mut expanded_bytes: usize = 0;
-
-        let check_add = |expanded: &mut usize, add: usize, peak_extra: usize| -> Result<()> {
-            let next = expanded.saturating_add(add);
-            let peak = next.saturating_add(peak_extra);
-            if next > MAX_MANIFEST_EXPANDED_BYTES || peak > MAX_MANIFEST_EXPANDED_BYTES {
-                return Err(ShardError::ManifestValidation(format!(
-                    "manifest expanded memory budget ({peak} bytes) exceeds maximum allowed {MAX_MANIFEST_EXPANDED_BYTES} bytes"
-                )));
-            }
-            *expanded = next;
-            Ok(())
-        };
-
-        let check_string =
-            |expanded: &mut usize, s: &str, max_len: usize, field: &str| -> Result<()> {
-                if s.len() > max_len {
-                    return Err(ShardError::ManifestValidation(format!(
-                        "{field} length ({} bytes) exceeds maximum allowed {max_len} bytes",
-                        s.len()
-                    )));
-                }
-                if !s.is_empty() {
-                    check_add(
-                        expanded,
-                        HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(s.len()),
-                        0,
-                    )?;
-                }
-                Ok(())
-            };
-
-        check_string(
-            &mut expanded_bytes,
+        let mut preflight = ManifestPreflight::new(
             &self.model_id,
-            MAX_MANIFEST_STRING_BYTES,
-            "model_id",
-        )?;
-        check_string(
-            &mut expanded_bytes,
             &self.architecture,
-            MAX_MANIFEST_STRING_BYTES,
-            "architecture",
-        )?;
-        check_string(
-            &mut expanded_bytes,
             &self.dtype,
-            MAX_MANIFEST_STRING_BYTES,
-            "dtype",
+            self.layer_types.as_deref(),
+            self.num_layers as usize,
+            self.legal_cut_indices.len(),
         )?;
-        check_string(
-            &mut expanded_bytes,
-            &self.config_digest,
-            MAX_MANIFEST_STRING_BYTES,
-            "config_digest",
-        )?;
-
-        if let Some(types) = &self.layer_types {
-            check_add(&mut expanded_bytes, layer_types_cost(types), 0)?;
-        }
-        let (cap_b, peak_b) =
-            simulated_vec_growth_bytes::<u64>(self.per_layer_bytes.len(), MAX_MODEL_LAYERS_USIZE);
-        check_add(&mut expanded_bytes, cap_b, peak_b)?;
-        let (cap_s, peak_s) = simulated_vec_growth_bytes::<LayerByteBreakdown>(
-            self.per_layer_stats.len(),
-            MAX_MODEL_LAYERS_USIZE,
-        );
-        check_add(&mut expanded_bytes, cap_s, peak_s)?;
-        let (cap_c, peak_c) =
-            simulated_vec_growth_bytes::<u32>(self.legal_cut_indices.len(), MAX_LEGAL_CUT_INDICES);
-        check_add(&mut expanded_bytes, cap_c, peak_c)?;
-
-        let account_descriptor_slice = |descriptor_count: &mut usize,
-                                        expanded_bytes: &mut usize,
-                                        tensors: &[ExpectedTensor]|
-         -> Result<()> {
-            let (vec_cap, vec_peak) =
-                simulated_vec_growth_bytes::<ExpectedTensor>(tensors.len(), MAX_TOTAL_TENSORS);
-            for t in tensors {
-                *descriptor_count = descriptor_count.saturating_add(1);
-                if *descriptor_count > MAX_TOTAL_TENSORS {
-                    return Err(ShardError::ManifestValidation(format!(
-                        "cumulative manifest tensor descriptor count ({}) exceeds maximum allowed {MAX_TOTAL_TENSORS}",
-                        *descriptor_count
-                    )));
-                }
-                let name_bytes = if t.name.is_empty() {
-                    0
-                } else {
-                    HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(t.name.len())
-                };
-                let shape_bytes = if t.shape.is_empty() {
-                    0
-                } else {
-                    HEAP_ALLOC_OVERHEAD_BYTES
-                        .saturating_add(t.shape.len().saturating_mul(std::mem::size_of::<u64>()))
-                };
-                check_add(expanded_bytes, name_bytes.saturating_add(shape_bytes), 0)?;
-            }
-            check_add(expanded_bytes, vec_cap, vec_peak)?;
-            Ok(())
-        };
-
-        account_descriptor_slice(
-            &mut descriptor_count,
-            &mut expanded_bytes,
+        let dimensions = |t: &ExpectedTensor| (t.name.len(), t.shape.len());
+        for summary in [
             &self.shared_tensors.embed,
-        )?;
-        account_descriptor_slice(
-            &mut descriptor_count,
-            &mut expanded_bytes,
             &self.shared_tensors.norm,
-        )?;
-        account_descriptor_slice(
-            &mut descriptor_count,
-            &mut expanded_bytes,
             &self.shared_tensors.lm_head,
-        )?;
-        account_descriptor_slice(
-            &mut descriptor_count,
-            &mut expanded_bytes,
             &self.shared_tensors.engram,
-        )?;
-
-        let (shards_cap, shards_peak) =
-            simulated_vec_growth_bytes::<ShardEntry>(self.shards.len(), MAX_SHARDS);
+        ] {
+            preflight.descriptors(summary.iter().map(dimensions))?;
+        }
         for shard in &self.shards {
-            check_string(
-                &mut expanded_bytes,
+            preflight.shard(
                 &shard.shard_id,
-                MAX_MANIFEST_STRING_BYTES,
-                "shard_id",
-            )?;
-            if !shard.relative_path.is_empty() {
-                check_add(
-                    &mut expanded_bytes,
-                    HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(shard.relative_path.len()),
-                    0,
-                )?;
-            }
-            if !shard.chunks_index_path.is_empty() {
-                check_add(
-                    &mut expanded_bytes,
-                    HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(shard.chunks_index_path.len()),
-                    0,
-                )?;
-            }
-            check_string(
-                &mut expanded_bytes,
-                &shard.chunk_root,
-                MAX_MANIFEST_STRING_BYTES,
-                "chunk_root",
-            )?;
-            account_descriptor_slice(
-                &mut descriptor_count,
-                &mut expanded_bytes,
-                &shard.expected_tensors,
+                &shard.relative_path,
+                &shard.chunks_index_path,
+                shard.expected_tensors.iter().map(dimensions),
             )?;
         }
-        check_add(&mut expanded_bytes, shards_cap, shards_peak)?;
 
         Ok(())
     }
@@ -2135,6 +2051,7 @@ impl ModelManifest {
         let mut computed_engram_bytes = layer_bytes()?;
         let mut computed_expert_ids: Vec<BTreeSet<u32>> =
             crate::try_default_vec(n_layers, "manifest layer experts")?;
+        let mut computed_moe = crate::try_default_vec::<bool>(n_layers, "manifest MoE layers")?;
         let mut computed_layer_tensor_counts =
             crate::try_default_vec::<usize>(n_layers, "manifest tensor counts")?;
 
@@ -2190,6 +2107,7 @@ impl ModelManifest {
                     TensorPlacement::Layer { layer_idx, role } => {
                         let idx = layer_idx as usize;
                         computed_layer_tensor_counts[idx] += 1;
+                        computed_moe[idx] |= role.is_moe();
                         computed_per_layer_bytes[idx] = computed_per_layer_bytes[idx]
                             .checked_add(t.byte_len)
                             .ok_or(ShardError::ArithmeticOverflow("per_layer_bytes"))?;
@@ -2289,14 +2207,12 @@ impl ModelManifest {
             if num_experts > max_observed_routed_experts {
                 max_observed_routed_experts = num_experts;
             }
-            let layer_is_moe = num_experts > 0
-                || computed_moe_routed_bytes[idx] > 0
-                || computed_moe_router_bytes[idx] > 0;
+            let layer_is_moe = computed_moe[idx];
             if layer_is_moe {
                 observed_moe = true;
                 if (idx as u32) < self.first_k_dense_replace {
                     return Err(ShardError::ManifestValidation(format!(
-                        "layer {idx} lies within first_k_dense_replace ({}) dense prefix but contains MoE routed/router tensors",
+                        "layer {idx} lies within first_k_dense_replace ({}) dense prefix but contains MoE tensors",
                         self.first_k_dense_replace
                     )));
                 }
@@ -2512,4 +2428,53 @@ pub(crate) fn decode_hex_32(s: &str, field: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_and_decoder_charge_old_slots_only_at_growth() {
+        let tensors: Vec<_> = ('a'..='j')
+            .map(|c| ExpectedTensor {
+                name: c.to_string(),
+                dtype: TensorDtype::F32,
+                shape: vec![1, 1],
+                byte_len: 4,
+            })
+            .collect();
+        let json = serde_json::to_vec(&tensors).unwrap();
+        // The ninth element triggers growth from 8 to 16. Its name and
+        // shape are live at that point, but the tenth element's are not.
+        let owned = 2 * HEAP_ALLOC_OVERHEAD_BYTES + 1 + 2 * std::mem::size_of::<u64>();
+        let slot = std::mem::size_of::<ExpectedTensor>();
+        let peak = 24 * slot + 9 * owned;
+        for limit in [peak - 1, peak] {
+            let mut budget = ManifestDecodeBudget::new();
+            budget.max_expanded_bytes = limit;
+            let mut replay = ManifestPreflight {
+                budget,
+                shards: 0,
+                shard_capacity: 0,
+            };
+            let result = replay.descriptors(tensors.iter().map(|t| (t.name.len(), t.shape.len())));
+            assert_eq!(result.is_ok(), limit == peak);
+
+            let mut budget = ManifestDecodeBudget::new();
+            budget.max_expanded_bytes = limit;
+            let decoded = BoundedExpectedTensorsSeed {
+                budget: &mut budget,
+                deferred_error: None,
+                label: "expected_tensors",
+            }
+            .deserialize(&mut serde_json::Deserializer::from_reader(&json[..]));
+            assert_eq!(decoded.is_ok(), limit == peak);
+            assert_eq!(budget.expanded_bytes, replay.budget.expanded_bytes);
+            if limit == peak {
+                assert_eq!(decoded.unwrap(), tensors);
+                assert_eq!(budget.expanded_bytes, 16 * slot + 10 * owned);
+            }
+        }
+    }
 }
