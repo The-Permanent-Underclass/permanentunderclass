@@ -41,6 +41,7 @@ fn shared_planner_decoder_contract() {
                 &case["config"],
                 axes["heads"].as_u64().unwrap() * dim,
                 axes["kv_heads"].as_u64().unwrap() * dim,
+                TensorDtype::BF16,
             );
             assert_eq!(manifest.kv_bytes_per_token_per_layer, kv);
             let stored = manifest.per_layer_stats[0].total_bytes;
@@ -48,6 +49,35 @@ fn shared_planner_decoder_contract() {
             let total = stored + kv * p["context"].as_u64().unwrap();
             assert!(total > p["reject_bytes"].as_u64().unwrap(), "{id}");
         }
+    }
+}
+
+#[test]
+fn nested_dtype_contract() {
+    let corpus: Value =
+        serde_json::from_str(include_str!("../../../contracts/fixtures/planner-v1.json")).unwrap();
+    let pairs = &corpus["nested_dtypes"];
+    let text = &pairs["text_config"];
+    let dim = text["head_dim"].as_u64().unwrap();
+    let q = text["num_attention_heads"].as_u64().unwrap() * dim;
+    let kv = text["num_key_value_heads"].as_u64().unwrap() * dim;
+    for case in pairs["cases"].as_array().unwrap() {
+        let mut config = json!({"model_type":"wrapper", "dtype":case["outer"], "text_config":text});
+        config["text_config"]["torch_dtype"] = case["inner"].clone();
+        let parsed = HfModelConfig::from_json_bytes(&serde_json::to_vec(&config).unwrap());
+        if case["reject"] == true {
+            assert!(parsed.is_err(), "{case} should fail");
+            continue;
+        }
+        let cfg = parsed.unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert_eq!(cfg.torch_dtype.as_deref(), case["inner"].as_str());
+        let physical = case["physical"].as_str().unwrap().parse().unwrap();
+        let manifest = split_dense(&config, q, kv, physical);
+        assert_eq!(manifest.dtype, case["physical"], "{case}");
+        assert_eq!(
+            manifest.kv_bytes_per_token_per_layer, case["kv_bytes"],
+            "{case}"
+        );
     }
 }
 
@@ -64,7 +94,7 @@ fn v1_schedules_charge_both_buffers() {
             .unwrap()
             .extend(case["fields"].as_object().unwrap().clone());
         let width = config["hidden_size"].as_u64().unwrap();
-        let manifest = split_dense(&config, width, width);
+        let manifest = split_dense(&config, width, width, TensorDtype::BF16);
         assert_eq!(
             manifest.per_layer_stats[0].total_bytes,
             state["layer_bytes"]
@@ -77,9 +107,8 @@ fn v1_schedules_charge_both_buffers() {
     }
 }
 
-// Generate physical BF16 projections from the expected axes, independently of
-// the reader. This exercises KvLayout and shard byte accounting on both forms.
-fn split_dense(config: &Value, q: u64, kv: u64) -> pu_shards::ModelManifest {
+// Generate physical projections from the expected axes, independently of the reader.
+fn split_dense(config: &Value, q: u64, kv: u64, dtype: TensorDtype) -> pu_shards::ModelManifest {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -87,14 +116,15 @@ fn split_dense(config: &Value, q: u64, kv: u64) -> pu_shards::ModelManifest {
         serde_json::to_vec(config).unwrap(),
     )
     .unwrap();
-    let d = config["hidden_size"].as_u64().unwrap();
+    let decoder = config.get("text_config").unwrap_or(config);
+    let d = decoder["hidden_size"].as_u64().unwrap();
     let mut projections = vec![
         ("self_attn.q_proj", q, d),
         ("self_attn.k_proj", kv, d),
         ("self_attn.v_proj", kv, d),
         ("self_attn.o_proj", d, q),
     ];
-    if let Some(inner) = config["intermediate_size"].as_u64() {
+    if let Some(inner) = decoder["intermediate_size"].as_u64() {
         projections.extend([
             ("mlp.up_proj", inner, d),
             ("mlp.gate_proj", inner, d),
@@ -106,9 +136,9 @@ fn split_dense(config: &Value, q: u64, kv: u64) -> pu_shards::ModelManifest {
         tensors.insert(
             format!("model.layers.0.{name}.weight"),
             (
-                TensorDtype::BF16,
+                dtype,
                 vec![rows, cols],
-                vec![0; (rows * cols * 2) as usize],
+                vec![0; dtype.checked_byte_len(&[rows, cols]).unwrap() as usize],
             ),
         );
     }

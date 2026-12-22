@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from ._cpu import CpuLayout, cpu_layout
-from ._decoder import reconcile_projections, resolve_decoder
+from ._decoder import physical_dtype, reconcile_projections, resolve_decoder
 from ._inputs import InputError, InsufficientEvidence, integer, mapping, read_json, tensor_metadata
 
 # Effective bytes per 64 parameters, including group metadata. Round each
@@ -38,8 +38,12 @@ def _dtype(config, requested):
         else:
             raise InputError("unsupported quantization_config; specify --weight-dtype")
     else:
-        name = config.get("torch_dtype", "bf16")
-        dtype = {"float8_e4m3fn": "fp8", "float8_e5m2": "fp8"}.get(name, name)
+        # Apply planner shorthand only after resolving the raw HF declarations.
+        # Explicit MX rates include scales even when the element format is FP8.
+        dtype = config.get("torch_dtype", "bf16").strip().lower().removeprefix("torch.")
+        if dtype not in RATES:
+            dtype = {"BF16": "bf16", "F16": "fp16", "F32": "fp32",
+                     "F8_E4M3": "fp8", "F8_E5M2": "fp8"}.get(physical_dtype(dtype))
     if dtype not in RATES:
         raise InputError("unsupported weight dtype")
     return dtype

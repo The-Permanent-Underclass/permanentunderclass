@@ -29,6 +29,39 @@ _SHARED = _NUMERIC | {'torch_dtype', 'tie_word_embeddings', 'layer_types', 'engr
                       'recurrent_state_bytes_per_layer', 'intermediate_size', 'moe_intermediate_size'}
 
 
+# TensorDtype::from_torch_dtype in pu-shards. These are physical formats,
+# not storage rates: e.g. E4M3 and E5M2 occupy the same width but differ.
+_PHYSICAL_DTYPES = {
+    alias: physical
+    for physical, aliases in {
+        'BF16': ('bfloat16', 'bf16', 'torch.bfloat16'),
+        'F16': ('float16', 'fp16', 'f16', 'torch.float16'),
+        'F32': ('float32', 'fp32', 'f32', 'torch.float32'),
+        'F64': ('float64', 'fp64', 'f64', 'torch.float64'),
+        'F8_E4M3': ('float8_e4m3fn', 'f8_e4m3', 'fp8_e4m3', 'fp8', 'mxfp8'),
+        'F8_E5M2': ('float8_e5m2', 'f8_e5m2', 'fp8_e5m2'),
+        'F8_E8M0': ('float8_e8m0', 'float8_e8m0fnu', 'f8_e8m0'),
+        'F4': ('f4', 'fp4', 'mxfp4', 'float4_e2m1fn', 'float4_e2m1'),
+        'F6_E2M3': ('f6_e2m3', 'mxfp6', 'mxfp6_e2m3'),
+        'F6_E3M2': ('f6_e3m2', 'mxfp6_e3m2'),
+        'I8': ('int8', 'i8'), 'U8': ('uint8', 'u8'),
+        'I16': ('int16', 'i16'), 'U16': ('uint16', 'u16'),
+        'I32': ('int32', 'i32'), 'U32': ('uint32', 'u32'),
+        'I64': ('int64', 'i64'), 'U64': ('uint64', 'u64'),
+        'BOOL': ('bool',),
+    }.items()
+    for alias in aliases
+}
+
+
+def physical_dtype(value):
+    # Python strip() treats these separators as whitespace; Rust str::trim does not.
+    if any(c in value for c in '\x1c\x1d\x1e\x1f'):
+        return None
+    name = value.strip()
+    return _PHYSICAL_DTYPES.get(name.lower()) if name.isascii() else None
+
+
 def _fields(raw):
     result = {}
     for key, value in raw.items():
@@ -46,10 +79,6 @@ def _fields(raw):
                 raise InputError('invalid decoder identifier')
             if name == 'architectures' and not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
                 raise InputError('invalid architectures')
-            if name == 'torch_dtype':
-                dtype = value.strip().lower().removeprefix('torch.')
-                value = {'bfloat16': 'bf16', 'float16': 'fp16', 'f16': 'fp16',
-                         'float32': 'fp32', 'f32': 'fp32'}.get(dtype, dtype)
         result[name] = value
     return {k: v for k, v in result.items() if v is not None or k == 'num_key_value_heads'}
 
@@ -60,8 +89,13 @@ def resolve_decoder(raw):
     if 'text_config' in inner:
         raise InputError('nested text_config')
     for name in _SHARED & outer.keys() & inner.keys():
-        if outer[name] != inner[name]:
-            raise InputError('conflicting text_config field')
+        if outer[name] == inner[name]:
+            continue
+        if name == 'torch_dtype':
+            dtype = physical_dtype(outer[name])
+            if dtype is not None and dtype == physical_dtype(inner[name]):
+                continue
+        raise InputError('conflicting text_config field')
     config = outer | inner
     pools = {config[k] for k in _POOLS if k in config}
     if len(pools) > 1:

@@ -25,6 +25,7 @@ class PlannerContract(unittest.TestCase):
         self.assertEqual(contract['version'], 1)
         self.cases = contract['cases']
         self.state = contract['state']
+        self.nested_dtypes = contract['nested_dtypes']
 
     def write(self, name, data):
         path = self.root / name
@@ -294,6 +295,38 @@ class PlannerContract(unittest.TestCase):
             for strategy in STRATEGIES:
                 with self.subTest(case=case['id'], strategy=strategy), self.assertRaises(Infeasible):
                     plan(model, self.fleet(p['reject_bytes']), ctx_len=p['context'], strategy=strategy)
+
+    def test_nested_dtype_contract(self):
+        text = self.nested_dtypes['text_config']
+        d = text['hidden_size']
+        q = text['num_attention_heads'] * text['head_dim']
+        kv = text['num_key_value_heads'] * text['head_dim']
+        shapes = {'q': [q, d], 'k': [kv, d], 'v': [kv, d], 'o': [d, q]}
+        names = {p: f'model.layers.0.self_attn.{p}_proj.weight' for p in shapes}
+        index = self.write('model.safetensors.index.json', {
+            'weight_map': dict.fromkeys(names.values(), 'model.safetensors')})
+        for case in self.nested_dtypes['cases']:
+            with self.subTest(outer=case['outer'], inner=case['inner']):
+                config = self.write('config.json', dict(model_type='wrapper', dtype=case['outer'],
+                                    text_config=dict(text, torch_dtype=case['inner'])))
+                if case.get('reject'):
+                    # A storage override must not hide conflicting decoder declarations.
+                    with self.assertRaisesRegex(ValueError, 'conflicting text_config'):
+                        load_model(config, index, weight_dtype='bf16')
+                    continue
+                physical = case['physical']
+                width = {'BF16': 2, 'F8_E4M3': 1, 'F8_E5M2': 1}[physical]
+                header, end = {}, 0
+                for p, shape in shapes.items():
+                    start = end
+                    end += width * math.prod(shape)
+                    header[names[p]] = dict(dtype=physical, shape=shape, data_offsets=[start, end])
+                self.shard(header, end)
+                model = load_model(config, index, kv_dtype=case['kv_dtype'],
+                                   weight_dtype=case.get('override', 'auto'))
+                self.assertEqual(model.weight_dtype, case.get('weight_dtype', case['kv_dtype']))
+                self.assertEqual(model.layer_weight_bytes, (end,))
+                self.assertEqual(model.kv_bytes_per_layer_tok, case['kv_bytes'])
 
     def test_decoder_contract(self):
         for case in self.cases:

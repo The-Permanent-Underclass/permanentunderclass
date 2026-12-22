@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import prod
 
+from ._decoder import physical_dtype
 from ._inputs import Infeasible, InputError, InsufficientEvidence
 
 _STATE_CAP = 256 << 20
@@ -136,8 +137,7 @@ def cpu_layout(raw, config, dims, descriptors, sizes, count, active):
     # weight/cache override. Its fallback is the first physical tensor, and
     # every descriptor accepted above is at most FP32 wide. Only these V1
     # aliases can raise Stage::bytes_per_row above the FP32 floor.
-    dtype = raw.get('torch_dtype', raw.get('dtype')) or ''
-    wide = dtype.strip().lower() in ('float64', 'fp64', 'f64', 'torch.float64', 'int64', 'i64', 'uint64', 'u64')
+    wide = physical_dtype(config.get('torch_dtype', '')) in ('F64', 'I64', 'U64')
     supervisor_row = dims.kv_elements * (8 if wide else 4)
     return CpuLayout(context, dims.heads, dims.vocab, dims.kv_elements, supervisor_row,
                      tuple(layers), 4 * sum(map(prod, shared.values())), tuple(mappings), client_mapping)
