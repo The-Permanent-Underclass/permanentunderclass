@@ -26,6 +26,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from secrets import token_bytes
 from typing import Any
 
 import torch
@@ -92,6 +93,7 @@ from pu_diloco.spec import (
     ExecutionLimits,
     InsufficientQuorumError,
     MalformedDeltaError,
+    ResourceLimitError,
     RoundExpiredError,
     RoundResult,
     RoundSpec,
@@ -113,6 +115,9 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 MIN_UPDATE_NORM = 1e-12
 DEFAULT_MAX_PARTICIPANTS = 64
+# At most 4 MiB of FP32 inputs per coordinate tile, plus 4 MiB sorted
+# values and 8 MiB int64 indices. Never sort an entire model-sized matrix.
+_MAX_TILE_ELEMENTS = 1 << 20
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[Path, threading.RLock] = {}
@@ -157,6 +162,35 @@ def _unflatten_state(
         out[name] = vec[offset : offset + numel].reshape(shape).contiguous().clone()
         offset += numel
     return out
+
+
+def _coordinate_tiles(vectors: list[torch.Tensor]) -> Iterator[tuple[slice, torch.Tensor]]:
+    """Gather every worker for each contiguous coordinate range."""
+    width = max(1, _MAX_TILE_ELEMENTS // len(vectors))
+    for start in range(0, vectors[0].numel(), width):
+        span = slice(start, start + width)
+        yield span, torch.stack([vec[span] for vec in vectors])
+
+
+def _coordinate_median(vectors: list[torch.Tensor]) -> torch.Tensor:
+    result = torch.empty_like(vectors[0])
+    for span, tile in _coordinate_tiles(vectors):
+        result[span] = torch.median(tile, dim=0).values
+    return result
+
+
+def _clipped_trimmed_mean(
+    vectors: list[torch.Tensor], clip_scales: list[float], trim_k: int
+) -> torch.Tensor:
+    """Clip only the private tiles so refiltering always uses the original updates."""
+    result = torch.empty_like(vectors[0])
+    scales = vectors[0].new_tensor(clip_scales).unsqueeze(1)
+    for span, tile in _coordinate_tiles(vectors):
+        tile.mul_(scales)
+        ordered = torch.sort(tile, dim=0).values
+        result[span] = ordered[trim_k : len(vectors) - trim_k].mean(dim=0)
+        del ordered
+    return result
 
 
 def _snapshot_audit_weights(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -470,13 +504,16 @@ class _StaleEvictionConflict(Exception):
 def select_audit_order(
     round_spec: RoundSpec,
     commitments: Mapping[str, Commitment],
+    *,
+    nonce: bytes = bytes(32),
 ) -> tuple[str, ...]:
-    """Deterministically rank committed workers for replay audit after commitments are fixed.
+    """Replay the audit draw from the frozen commitment transcript and draw nonce.
 
-    The selection seed binds ``round_spec.spec_digest()`` and the sorted canonical
-    Phase-1 commitment transcript so no contributor can predict audit selection
-    before the commit window closes.
+    The zero nonce is for deterministic reference calculations. The coordinator
+    samples its own nonce at commit close and releases it with the round result.
     """
+    if type(nonce) is not bytes or len(nonce) != 32:
+        raise ValidationError("Audit nonce must be exactly 32 bytes")
     if not commitments:
         return ()
     transcript = canonical_json_bytes(
@@ -491,7 +528,7 @@ def select_audit_order(
         ]
     )
     audit_seed = blake3_digest(
-        AUDIT_SELECT_DOMAIN + bytes.fromhex(round_spec.spec_digest()) + transcript
+        AUDIT_SELECT_DOMAIN + nonce + bytes.fromhex(round_spec.spec_digest()) + transcript
     )
     ranked = sorted(
         commitments.keys(),
@@ -520,8 +557,8 @@ def _snapshot_untrusted_delta(
     *,
     max_wire_bytes: int,
     raw_override: bytes | bytearray | memoryview | None = None,
-) -> tuple[bytes, str, int, str]:
-    """Bound-check layout & ``nbytes``, copy into an immutable ``bytes`` snapshot, and verify header."""
+) -> tuple[bytes, str]:
+    """Return a bounded, header-verified immutable snapshot and its BLAKE3 digest."""
     is_wrapped = isinstance(delta_obj, CompressedDelta)
     raw = raw_override if raw_override is not None else (
         delta_obj.wire_bytes if is_wrapped else delta_obj
@@ -550,7 +587,7 @@ def _snapshot_untrusted_delta(
         if delta_obj.digest != wire_digest:
             raise MalformedDeltaError("wrapper digest does not match wire_bytes BLAKE3 digest")
 
-    return snapshot, wire_codec, header_num_tensors, wire_digest
+    return snapshot, wire_digest
 
 
 @dataclass
@@ -567,8 +604,9 @@ class _ActiveRoundState:
     phase: str = "commit"  # "commit" | "reveal" | "finalizing"
     finalizer_owner: str | None = None
     commitments: dict[str, Commitment] = field(default_factory=dict)
-    reveals: dict[str, CompressedDelta] = field(default_factory=dict)
+    reveals: dict[str, bytes] = field(default_factory=dict)
     rejected_workers: dict[str, str] = field(default_factory=dict)
+    audit_nonce: bytes = b""
     audit_order: tuple[str, ...] = ()
     retained_reveal_bytes: int = 0
 
@@ -1064,6 +1102,14 @@ class ByzantineResilientAggregator:
                 max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
             )
 
+            expected_decoded_bytes = self.model_config.expected_parameter_bytes(4)
+            gather_bytes = len(pinned_spec.worker_roster) * expected_decoded_bytes
+            if gather_bytes > self.execution_limits.max_gather_bytes:
+                raise ResourceLimitError(
+                    f"Decoded FP32 updates ({gather_bytes} bytes) exceed max_gather_bytes "
+                    f"({self.execution_limits.max_gather_bytes} bytes)"
+                )
+
             if pinned_spec.model_config is not None:
                 spec_model_cfg = ModelConfig.from_dict(dict(pinned_spec.model_config))
                 if spec_model_cfg != self.model_config:
@@ -1151,7 +1197,6 @@ class ByzantineResilientAggregator:
                 max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
             )
             expected_wire_bytes = compute_expected_wire_bytes(expected_shapes, expected_codec)
-            expected_decoded_bytes = self.model_config.expected_parameter_bytes(4)
 
             default_round_budget = min(
                 MAX_WIRE_BYTES,
@@ -1229,7 +1274,12 @@ class ByzantineResilientAggregator:
             self._check_deadline(self._active.spec)
             if self._active.phase != "commit":
                 raise ValidationError(f"Round {round_id} commit window is already closed")
-            self._active.audit_order = select_audit_order(self._active.spec, self._active.commitments)
+            # Draw only after the transcript is frozen. A last contributor who
+            # knows the other updates must not be able to choose its audit rank.
+            self._active.audit_nonce = token_bytes(32)
+            self._active.audit_order = select_audit_order(
+                self._active.spec, self._active.commitments, nonce=self._active.audit_nonce
+            )
             self._active.phase = "reveal"
 
     def submit_reveal(
@@ -1305,7 +1355,7 @@ class ByzantineResilientAggregator:
                 )
 
             try:
-                snapshot, _wire_codec, _num_tensors, actual_delta_digest = _snapshot_untrusted_delta(
+                snapshot, actual_delta_digest = _snapshot_untrusted_delta(
                     compressed_delta,
                     max_wire_bytes=max_single_copy,
                     raw_override=raw,
@@ -1343,20 +1393,9 @@ class ByzantineResilientAggregator:
                 active.rejected_workers[worker_id] = _extract_rejection_tag(exc)
                 raise
 
-            immutable_delta = CompressedDelta.from_wire_bytes(
-                snapshot, max_wire_bytes=max_single_copy
-            )
-            # Re-verify immutable snapshot byte size against caps before retention
-            if (
-                immutable_delta.byte_size > max_single_copy
-                or active.retained_reveal_bytes + immutable_delta.byte_size > active.max_round_bytes
-            ):
-                active.rejected_workers[worker_id] = "round_byte_budget_exceeded"
-                raise MalformedDeltaError(
-                    f"round_byte_budget_exceeded: snapshot_bytes={immutable_delta.byte_size}"
-                )
-            active.reveals[worker_id] = immutable_delta
-            active.retained_reveal_bytes += immutable_delta.byte_size
+            # Retain exactly the immutable bytes we bounded, hashed and preflighted.
+            active.reveals[worker_id] = snapshot
+            active.retained_reveal_bytes += len(snapshot)
 
     def evaluate_validation_gate(
         self,
@@ -1496,30 +1535,30 @@ class ByzantineResilientAggregator:
         )
 
     @staticmethod
-    def _filter_and_clip_vectors(
+    def _filter_and_compute_clip_scales(
         candidates: list[tuple[str, torch.Tensor]],
         *,
         norm_low_mult: float,
         norm_high_mult: float,
         norm_clip_mult: float,
         min_cosine: float,
-    ) -> tuple[list[str], list[torch.Tensor], dict[str, str], float]:
-        """Run adaptive L2 norm & coordinate-median cosine pre-filter plus L2 clipping."""
+    ) -> tuple[list[str], list[float], dict[str, str], float]:
+        """Filter by L2 norm and median cosine; compute one clip factor per survivor."""
         if not candidates:
             return [], [], {}, 0.0
-        stacked = torch.stack([vec for _, vec in candidates], dim=0)  # [N, D]
-        norms = torch.linalg.vector_norm(stacked, dim=1)  # [N]
+        vectors = [vec for _, vec in candidates]
+        norms = torch.stack([torch.linalg.vector_norm(vec) for vec in vectors])
         median_norm = float(torch.median(norms).item())
         if not math.isfinite(median_norm) or median_norm <= MIN_UPDATE_NORM:
             rejected = {wid: "degenerate_zero_median" for wid, _ in candidates}
             return [], [], rejected, 0.0
 
-        coord_med = torch.median(stacked, dim=0).values  # [D]
+        coord_med = _coordinate_median(vectors)
         coord_med_norm = float(torch.linalg.vector_norm(coord_med).item())
         n_valid = len(candidates)
 
         surviving_ids: list[str] = []
-        surviving_vecs: list[torch.Tensor] = []
+        clip_scales: list[float] = []
         rejected: dict[str, str] = {}
 
         for idx, (wid, vec) in enumerate(candidates):
@@ -1543,14 +1582,10 @@ class ByzantineResilientAggregator:
                     rejected[wid] = f"cosine_below_threshold:{cos_i:.4f}<{min_cosine:.4f}"
                     continue
 
-            clipped = vec
-            if norm_i > norm_clip_mult * median_norm:
-                clipped = vec * ((norm_clip_mult * median_norm) / norm_i)
-
             surviving_ids.append(wid)
-            surviving_vecs.append(clipped)
+            clip_scales.append(min(1.0, norm_clip_mult * median_norm / norm_i))
 
-        return surviving_ids, surviving_vecs, rejected, median_norm
+        return surviving_ids, clip_scales, rejected, median_norm
 
     def _commit_round_locked(
         self,
@@ -1679,15 +1714,13 @@ class ByzantineResilientAggregator:
                         f"Serialized {self._ledger_path.name!r} ({len(ledger_raw)} bytes) "
                         f"exceeds max_metadata_bytes ({max_meta} bytes)"
                     )
+                _atomic_write_json(self._pending_path, pending_record, max_bytes=max_meta)
             except Exception:
-                try:
-                    safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
-                    _fsync_dir(self.checkpoint_store.checkpoints_dir)
-                except (CheckpointIntegrityError, OSError):
-                    pass
+                # Publication has not started. Remove only our staging directory;
+                # a renamed journal is safe to recover on restart.
+                safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
+                _fsync_dir(self.checkpoint_store.checkpoints_dir)
                 raise
-
-            _atomic_write_json(self._pending_path, pending_record, max_bytes=max_meta)
 
             try:
                 self.checkpoint_store.publish_staged_checkpoint(manifest, tmp_dir)
@@ -1848,7 +1881,7 @@ class ByzantineResilientAggregator:
             audit_min_cosine = float(outer_cfg.get("audit_min_cosine", 0.99))
 
             rejected = dict(rejected_snap)
-            valid_vectors: list[tuple[str, torch.Tensor]] = []
+            pool: list[tuple[str, torch.Tensor]] = []
             total_compressed_bytes = 0
 
             # Exclude workers already evicted in the store before decoding/filtering
@@ -1868,7 +1901,7 @@ class ByzantineResilientAggregator:
                 if wid in rejected:
                     continue
                 comp = reveals_snap[wid]
-                total_compressed_bytes += comp.byte_size
+                total_compressed_bytes += len(comp)
                 try:
                     tensors = decompress_delta(
                         comp,
@@ -1881,31 +1914,26 @@ class ByzantineResilientAggregator:
                     rejected[wid] = _extract_rejection_tag(exc)
                     continue
 
-                non_finite = False
-                for name in sorted_names:
-                    t = tensors[name]
-                    if not bool(torch.isfinite(t).all().item()):
-                        non_finite = True
-                        break
-                if non_finite:
+                if any(not torch.isfinite(t).all().item() for t in tensors.values()):
                     rejected[wid] = "non_finite_values"
+                    del tensors
                     continue
 
                 flat = _flatten_state(tensors, sorted_names)
+                del tensors
                 norm_i = float(torch.linalg.vector_norm(flat).item())
                 if not math.isfinite(norm_i) or norm_i <= MIN_UPDATE_NORM:
                     rejected[wid] = "degenerate_zero_update"
                     continue
 
-                valid_vectors.append((wid, flat))
+                pool.append((wid, flat))
 
-            if len(valid_vectors) < min_quorum:
+            if len(pool) < min_quorum:
                 raise InsufficientQuorumError(
-                    f"Only {len(valid_vectors)} valid updates after sanity checks "
+                    f"Only {len(pool)} valid updates after sanity checks "
                     f"(need min_quorum={min_quorum}); rejected={rejected}"
                 )
 
-            pool: list[tuple[str, torch.Tensor]] = list(valid_vectors)
             audited_workers: list[str] = []
             audited_passed: set[str] = set()
 
@@ -1916,8 +1944,8 @@ class ByzantineResilientAggregator:
                 # replay-audit eviction we re-filter the remaining unclipped survivors, re-check
                 # quorum, and ensure the final contributor set satisfies the configured audit coverage.
                 while True:
-                    surviving_ids, surviving_vecs, filter_rejected, median_norm = (
-                        self._filter_and_clip_vectors(
+                    surviving_ids, clip_scales, filter_rejected, median_norm = (
+                        self._filter_and_compute_clip_scales(
                             pool,
                             norm_low_mult=norm_low_mult,
                             norm_high_mult=norm_high_mult,
@@ -1930,7 +1958,7 @@ class ByzantineResilientAggregator:
                     surviving_set = set(surviving_ids)
                     pool = [(wid, vec) for wid, vec in pool if wid in surviving_set]
 
-                    m = len(surviving_vecs)
+                    m = len(surviving_ids)
                     trim_k = math.floor(trim_beta * m)
                     if m < min_quorum or m <= 2 * trim_k:
                         raise InsufficientQuorumError(
@@ -1987,13 +2015,7 @@ class ByzantineResilientAggregator:
                 assert set(surviving_ids).isdisjoint(set(rejected.keys()))
 
                 # 4. Coordinate-wise trimmed mean over all-gathered surviving vectors
-                surv_matrix = torch.stack(surviving_vecs, dim=0)  # [m, D]
-                sorted_vals = torch.sort(surv_matrix, dim=0).values
-                if trim_k > 0:
-                    trimmed = sorted_vals[trim_k : m - trim_k]
-                else:
-                    trimmed = sorted_vals
-                agg_vec = trimmed.mean(dim=0)
+                agg_vec = _clipped_trimmed_mean([vec for _, vec in pool], clip_scales, trim_k)
                 aggregated_norm = float(torch.linalg.vector_norm(agg_vec).item())
                 if not math.isfinite(aggregated_norm) or aggregated_norm <= MIN_UPDATE_NORM:
                     raise InsufficientQuorumError(
@@ -2058,6 +2080,7 @@ class ByzantineResilientAggregator:
                 accepted_workers=tuple(surviving_ids),
                 rejected_workers=rejected,
                 audited_workers=tuple(audited_workers),
+                audit_nonce=active.audit_nonce,
                 median_norm=median_norm,
                 aggregated_norm=aggregated_norm,
                 compressed_bytes_received=total_compressed_bytes,
@@ -2127,7 +2150,7 @@ def audit_worker_update(
     expected_decoded_bytes = sum(weights[name].numel() * 4 for name in sorted_names)
 
     try:
-        snapshot, _wire_codec, _num_tensors, _digest = _snapshot_untrusted_delta(
+        snapshot, _digest = _snapshot_untrusted_delta(
             opened_delta,
             max_wire_bytes=expected_wire_bytes,
         )

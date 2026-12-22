@@ -15,14 +15,23 @@ from pu_diloco.checkpoint import CheckpointStore
 from pu_diloco.compression import CompressedDelta
 from pu_diloco.corpus import PublicCorpus
 from pu_diloco.hash_utils import blake3_digest
+from pu_diloco.layout import StageLayout
 from pu_diloco.model import ModelConfig, create_model, evaluate_loss
 from pu_diloco.spec import (
     Commitment,
+    CommitmentMismatchError,
+    DuplicateSubmissionError,
+    ExecutionLimits,
     InsufficientQuorumError,
+    MalformedDeltaError,
     RoundResult,
     RoundSpec,
+    ValidationError,
     default_inner_optimizer_config,
     default_outer_optimizer_config,
+    merge_execution_limits,
+    validate_eval_limits,
+    validate_stage_limits,
 )
 from pu_diloco.worker import DiLoCoWorker, WorkerPreparedRound
 
@@ -57,9 +66,12 @@ def run_diloco_training(
         "worker-4",
     ),
     num_rounds: int = 4,
+    round_timeout_ms: int = 300_000,
     inner_steps_H: int = 8,
     compression: str = "fp16",
     model_config: ModelConfig | None = None,
+    stage_layout: StageLayout | None = None,
+    execution_limits: ExecutionLimits | None = None,
     corpus: PublicCorpus | None = None,
     model_seed: int = 42,
     inner_optimizer_config: dict | None = None,
@@ -68,29 +80,54 @@ def run_diloco_training(
     device: str | torch.device = "cpu",
 ) -> TrainingRunReport:
     """Execute a complete multi-round, commit-reveal DiLoCo run with BLAKE3 lineage."""
+    if type(num_rounds) is not int or num_rounds < 1:
+        raise ValidationError("num_rounds must be a positive integer")
+    if type(round_timeout_ms) is not int or round_timeout_ms < 1:
+        raise ValidationError("round_timeout_ms must be a positive integer")
+    if not worker_ids or any(not isinstance(w, str) or not w for w in worker_ids):
+        raise ValidationError("Expected a non-empty list of worker IDs")
+    if len(set(worker_ids)) != len(worker_ids):
+        raise DuplicateSubmissionError("Duplicate worker ID in training roster")
     cfg = model_config or ModelConfig()
-    data = corpus or PublicCorpus()
-    store = CheckpointStore(store_dir)
-    inner_cfg = inner_optimizer_config or default_inner_optimizer_config()
-    outer_cfg = outer_optimizer_config or default_outer_optimizer_config(compression=compression)
+    data = corpus or PublicCorpus(execution_limits=execution_limits)
+    limits = merge_execution_limits(data.execution_limits, execution_limits)
+    store = CheckpointStore(store_dir, execution_limits=limits)
+    inner_cfg = (
+        default_inner_optimizer_config()
+        if inner_optimizer_config is None else dict(inner_optimizer_config)
+    )
+    outer_cfg = (
+        default_outer_optimizer_config(compression=compression)
+        if outer_optimizer_config is None else dict(outer_optimizer_config)
+    )
 
-    # 1. Initialize deterministic genesis checkpoint (round 0)
-    genesis_model = create_model(cfg, seed=model_seed, device=device)
+    # Apply the same local caps to genesis as to worker training and replay.
+    seq_len, batch_size = inner_cfg.get("seq_len"), inner_cfg.get("batch_size")
+    validate_eval_limits(
+        seq_len=seq_len, batch_size=batch_size, d_model=cfg.d_model, d_ff=cfg.d_ff,
+        n_heads=cfg.n_heads, n_layers=cfg.n_layers, vocab_size=cfg.vocab_size,
+        max_model_seq_len=cfg.max_seq_len, eval_len_bytes=len(data.eval_bytes),
+        training=True, limits=limits, max_parameter_bytes=store.max_tensor_bytes,
+    )
+    validate_stage_limits(stage_layout, batch_size, seq_len, limits)
+    genesis_model = create_model(cfg, seed=model_seed, device=device, execution_limits=limits)
     genesis_val_loss = evaluate_loss(
         genesis_model,
         data.eval_bytes,
-        seq_len=int(inner_cfg["seq_len"]),
-        batch_size=int(inner_cfg["batch_size"]),
+        seq_len=seq_len,
+        batch_size=batch_size,
         device=device,
+        execution_limits=limits,
     )
     genesis_manifest = store.save_genesis(
         weights=genesis_model.parameter_state_dict(),
         model_config=cfg,
         val_loss=genesis_val_loss,
         eval_shard_digest=data.eval_shard_digest,
-        eval_seq_len=int(inner_cfg["seq_len"]),
-        eval_batch_size=int(inner_cfg["batch_size"]),
+        eval_seq_len=seq_len,
+        eval_batch_size=batch_size,
     )
+    del genesis_model
 
     aggregator = ByzantineResilientAggregator(store, cfg, corpus=data, device=device)
     workers = {
@@ -104,7 +141,7 @@ def run_diloco_training(
     specs: list[RoundSpec] = []
     results: list[RoundResult] = []
 
-    candidate_roster = tuple(sorted(set(worker_ids)))
+    candidate_roster = tuple(sorted(workers))
     min_quorum = int(outer_cfg.get("min_quorum", 3))
 
     for round_id in range(1, num_rounds + 1):
@@ -126,34 +163,36 @@ def run_diloco_training(
             inner_optimizer_config=dict(inner_cfg),
             outer_optimizer_config=dict(outer_cfg),
             eval_shard_digest=data.eval_shard_digest,
-            deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+            deadline_epoch_ms=int(time.time() * 1000) + round_timeout_ms,
             worker_roster=pinned_roster,
             model_config=cfg.to_dict(),
-        )
-
-        slices = data.assign_disjoint_slices(
-            round_id=round_id,
-            shard_assignment_seed=shard_seed,
-            worker_ids=pinned_roster,
+            stage_layout=stage_layout,
         )
 
         # Open Phase 1 (commit window)
         aggregator.open_round(round_spec)
-        staged: dict[str, tuple[Commitment, CompressedDelta]] = {}
+        staged: dict[str, CompressedDelta] = {}
         for wid in pinned_roster:
-            prepared = workers[wid].compute_round_update(round_spec, slices[wid])
+            prepared = workers[wid].compute_round_update(round_spec)
             if wid in injectors:
                 commit, comp_delta = injectors[wid](round_spec, wid, prepared)
             else:
                 commit, comp_delta = prepared.commitment, prepared.compressed_delta
+            if commit.worker_id != wid:
+                raise ValidationError("Commitment does not match assigned worker")
             aggregator.submit_commitment(round_id, commit)
-            staged[wid] = (commit, comp_delta)
+            staged[wid] = comp_delta
+            del prepared
 
         # Close commit window -> Phase 2 (reveal window)
         aggregator.close_commit_window(round_id)
-        for wid in pinned_roster:
-            _, comp_delta = staged[wid]
-            aggregator.submit_reveal(round_id, wid, comp_delta)
+        for wid, comp_delta in staged.items():
+            try:
+                aggregator.submit_reveal(round_id, wid, comp_delta)
+            except (CommitmentMismatchError, MalformedDeltaError):
+                # Terminal rejection is recorded by the coordinator. Only the
+                # remaining valid openings can count towards final quorum.
+                continue
 
         result = aggregator.finalize_round(data.eval_bytes, corpus=data)
         current_digest = result.child_checkpoint_digest

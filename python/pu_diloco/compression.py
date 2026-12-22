@@ -93,12 +93,10 @@ def validate_wire_buffer(
             f"min_wire_bytes must be a non-negative integer, got {min_wire_bytes!r}"
         )
 
-    if isinstance(raw, bytes):
+    # Subclass overrides of __len__ or __bytes__ must not control admission.
+    if type(raw) in (bytes, bytearray):
         nbytes = len(raw)
         buf: bytes | bytearray | memoryview = raw
-    elif isinstance(raw, bytearray):
-        nbytes = len(raw)
-        buf = raw
     elif isinstance(raw, memoryview):
         try:
             ndim = raw.ndim
@@ -139,14 +137,16 @@ def copy_bounded_wire_bytes(
         max_wire_bytes=max_wire_bytes,
         min_wire_bytes=min_wire_bytes,
     )
-    snapshot = buf if type(buf) is bytes else bytes(buf)
-    limit = min(MAX_WIRE_BYTES, max_wire_bytes)
-    actual_len = len(snapshot)
-    if actual_len != expected_nbytes or actual_len > limit or actual_len < min_wire_bytes:
-        raise MalformedDeltaError(
-            f"wire_size_exceeded:snapshot_len={actual_len},expected={expected_nbytes},limit={limit}"
-        )
-    return snapshot
+    if type(buf) is bytes:
+        return buf
+    # Pin the export before copying so a concurrent resize cannot exceed the cap.
+    try:
+        with memoryview(buf) as view:
+            if view.nbytes != expected_nbytes:
+                raise MalformedDeltaError("wire_size_exceeded:buffer resized before snapshot")
+            return view.tobytes()
+    except ValueError as exc:
+        raise MalformedDeltaError("Invalid or released wire buffer") from exc
 
 
 @dataclass(frozen=True)
@@ -465,21 +465,27 @@ def compress_delta(
 
     codec_id = _CODEC_NAME_TO_ID[codec]
     block_size = 0 if codec_id == CODEC_FP16 else INT8_BLOCK_SIZE
-    sorted_names = sorted(delta.keys())
+    # Check every shape and the aggregate wire size before materializing even
+    # the first expanded, strided or device-backed tensor on the host.
+    shapes = {}
+    for name, tensor in delta.items():
+        if not isinstance(name, str) or not name or len(name.encode("utf-8")) > MAX_NAME_BYTES:
+            raise ValidationError(f"Invalid tensor name {name!r}")
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim > MAX_NDIM:
+            raise ValidationError(f"Invalid tensor or rank for {name!r}")
+        if not 0 < tensor.numel() <= MAX_TENSOR_ELEMENTS:
+            raise ValidationError(f"Tensor {name!r} numel {tensor.numel()} out of bounds")
+        shapes[name] = tuple(tensor.shape)
+    if compute_expected_wire_bytes(shapes, codec) > MAX_WIRE_BYTES:
+        raise MalformedDeltaError("Serialized CompressedDelta exceeds MAX_WIRE_BYTES")
 
+    sorted_names = sorted(shapes)
     payload = bytearray()
     for name in sorted_names:
         name_bytes = name.encode("utf-8")
-        if not name_bytes or len(name_bytes) > MAX_NAME_BYTES:
-            raise ValidationError(f"Invalid tensor name length for {name!r}")
         tensor = delta[name].detach().cpu().to(torch.float32).contiguous()
         if not allow_nonfinite and not bool(torch.isfinite(tensor).all().item()):
             raise ValidationError(f"Non-finite value in tensor {name!r}")
-        if tensor.ndim > MAX_NDIM:
-            raise ValidationError(f"Tensor {name!r} ndim {tensor.ndim} > {MAX_NDIM}")
-        numel = tensor.numel()
-        if numel <= 0 or numel > MAX_TENSOR_ELEMENTS:
-            raise ValidationError(f"Tensor {name!r} numel {numel} out of bounds")
 
         payload.extend(struct.pack("<H", len(name_bytes)))
         payload.extend(name_bytes)
@@ -489,8 +495,10 @@ def compress_delta(
 
         flat = tensor.view(-1)
         if codec_id == CODEC_FP16:
-            fp16_bytes = _tensor_to_le_bytes(flat.to(torch.float16))
-            payload.extend(fp16_bytes)
+            encoded = flat.to(torch.float16)
+            if not allow_nonfinite and not torch.isfinite(encoded).all().item():
+                raise ValidationError(f"FP16 overflow in tensor {name!r}")
+            payload.extend(_tensor_to_le_bytes(encoded))
         else:
             scales_bytes, quants_bytes = _quantize_int8_block32(flat)
             payload.extend(scales_bytes)

@@ -161,6 +161,8 @@ class ExecutionLimits:
     max_parameter_bytes: int = 256 * 1024 * 1024
     max_stage_storage_bytes: int = 256 * 1024 * 1024
     max_stage_vram_bytes: int = 256 * 1024 * 1024
+    # Independent of the compressed wire cap: one retained FP32 vector per worker.
+    max_gather_bytes: int = 256 * 1024 * 1024
 
     def __post_init__(self) -> None:
         _require_strict_int(self.max_batch_size, "max_batch_size", min_value=1)
@@ -183,6 +185,7 @@ class ExecutionLimits:
         _require_strict_int(self.max_parameter_bytes, "max_parameter_bytes", min_value=1)
         _require_strict_int(self.max_stage_storage_bytes, "max_stage_storage_bytes", min_value=1)
         _require_strict_int(self.max_stage_vram_bytes, "max_stage_vram_bytes", min_value=1)
+        _require_strict_int(self.max_gather_bytes, "max_gather_bytes", min_value=1)
 
 
 DEFAULT_EXECUTION_LIMITS = ExecutionLimits()
@@ -235,58 +238,27 @@ def snapshot_flat_bytes(
             raise ValidationError(f"{label} length ({nbytes}) must be >= {min_bytes}")
         return raw
 
-    if raw_type is bytearray:
-        nbytes = len(raw)
-        if max_bytes is not None and nbytes > max_bytes:
-            raise ResourceLimitError(
-                f"{label} length ({nbytes}) exceeds local max_shard_bytes ({max_bytes})"
-            )
-        if nbytes < min_bytes:
-            raise ValidationError(f"{label} length ({nbytes}) must be >= {min_bytes}")
-        snapshot = bytes(raw)
-        actual_len = len(snapshot)
-        if max_bytes is not None and actual_len > max_bytes:
-            raise ResourceLimitError(
-                f"{label} length ({actual_len}) exceeds local max_shard_bytes ({max_bytes})"
-            )
-        if actual_len != nbytes or actual_len < min_bytes:
-            raise ValidationError(
-                f"{label} changed length concurrently during snapshot ({nbytes} -> {actual_len})"
-            )
-        return snapshot
-
-    if isinstance(raw, memoryview):
+    if raw_type in (bytearray, memoryview):
+        # Hold a private export from length check through copy. A concurrent
+        # resize or release cannot turn an admitted buffer into a larger one.
         try:
-            ndim = raw.ndim
-            itemsize = raw.itemsize
-            fmt = raw.format
-            c_contig = raw.c_contiguous
-            nbytes = raw.nbytes
+            with memoryview(raw) as view:
+                if (view.ndim != 1 or view.itemsize != 1 or view.format != "B"
+                        or not view.c_contiguous):
+                    raise ValidationError(
+                        f"{label} must be flat immutable bytes or a 1D C-contiguous uint8 ('B') "
+                        f"memoryview, got memoryview(ndim={view.ndim}, format={view.format!r}, "
+                        f"itemsize={view.itemsize}, c_contiguous={view.c_contiguous}, nbytes={view.nbytes})"
+                    )
+                if max_bytes is not None and view.nbytes > max_bytes:
+                    raise ResourceLimitError(
+                        f"{label} length ({view.nbytes}) exceeds local max_shard_bytes ({max_bytes})"
+                    )
+                if view.nbytes < min_bytes:
+                    raise ValidationError(f"{label} length ({view.nbytes}) must be >= {min_bytes}")
+                return view.tobytes()
         except ValueError as exc:
             raise ValidationError(f"{label} is an invalid or released memoryview: {exc}") from exc
-        if ndim != 1 or itemsize != 1 or fmt != "B" or not c_contig:
-            raise ValidationError(
-                f"{label} must be flat immutable bytes or a 1D C-contiguous uint8 ('B') "
-                f"memoryview, got memoryview(ndim={ndim}, format={fmt!r}, "
-                f"itemsize={itemsize}, c_contiguous={c_contig}, nbytes={nbytes})"
-            )
-        if max_bytes is not None and nbytes > max_bytes:
-            raise ResourceLimitError(
-                f"{label} length ({nbytes}) exceeds local max_shard_bytes ({max_bytes})"
-            )
-        if nbytes < min_bytes:
-            raise ValidationError(f"{label} length ({nbytes}) must be >= {min_bytes}")
-        snapshot = raw.tobytes()
-        actual_len = len(snapshot)
-        if max_bytes is not None and actual_len > max_bytes:
-            raise ResourceLimitError(
-                f"{label} length ({actual_len}) exceeds local max_shard_bytes ({max_bytes})"
-            )
-        if actual_len != nbytes or actual_len < min_bytes:
-            raise ValidationError(
-                f"{label} changed length concurrently during snapshot ({nbytes} -> {actual_len})"
-            )
-        return snapshot
 
     raise ValidationError(
         f"{label} must be immutable bytes, bytearray, or 1D C-contiguous uint8 memoryview, "
@@ -554,6 +526,22 @@ def validate_eval_limits(
         )
 
 
+def validate_stage_limits(
+    layout: StageLayout | None, batch_size: int, seq_len: int, limits: ExecutionLimits
+) -> None:
+    if layout is None:
+        return
+    if not isinstance(layout, StageLayout):
+        raise ValidationError("stage_layout must be a StageLayout")
+    reservation = layout.reserve(batch_size, seq_len)
+    if reservation.storage_bytes > limits.max_stage_storage_bytes:
+        raise ResourceLimitError("Stage storage exceeds max_stage_storage_bytes")
+    if reservation.active_vram_bytes > limits.max_stage_vram_bytes:
+        raise ResourceLimitError("Stage residency and state exceed max_stage_vram_bytes")
+    if reservation.state_bytes > limits.max_activation_bytes:
+        raise ResourceLimitError("Stage state exceeds max_activation_bytes")
+
+
 def validate_round_spec_limits(
     round_spec: RoundSpec,
     *,
@@ -569,14 +557,7 @@ def validate_round_spec_limits(
     steps_h = int(round_spec.inner_steps_H)
 
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=lim)
-    if round_spec.stage_layout is not None:
-        reservation = round_spec.stage_layout.reserve(batch_size, seq_len)
-        if reservation.storage_bytes > lim.max_stage_storage_bytes:
-            raise ResourceLimitError("Stage storage exceeds max_stage_storage_bytes")
-        if reservation.active_vram_bytes > lim.max_stage_vram_bytes:
-            raise ResourceLimitError("Stage residency and state exceed max_stage_vram_bytes")
-        if reservation.state_bytes > lim.max_activation_bytes:
-            raise ResourceLimitError("Stage state exceeds max_activation_bytes")
+    validate_stage_limits(round_spec.stage_layout, batch_size, seq_len, lim)
     if steps_h > lim.max_inner_steps_H:
         raise ResourceLimitError(
             f"inner_steps_H ({steps_h}) exceeds local max_inner_steps_H ({lim.max_inner_steps_H})"
@@ -1010,10 +991,14 @@ class RoundSpec:
     @classmethod
     def from_canonical_bytes(cls, data: bytes) -> RoundSpec:
         try:
-            obj = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            spec = cls.from_dict(json.loads(data.decode("utf-8")))
+            canonical = spec.to_canonical_bytes()
+        except (ValueError, OverflowError, RecursionError) as exc:
             raise ValidationError(f"Invalid RoundSpec canonical JSON: {exc}") from exc
-        return cls.from_dict(obj)
+        # Reject duplicate keys, silently discarded fields and alternate encodings.
+        if canonical != data:
+            raise ValidationError("Non-canonical RoundSpec encoding")
+        return spec
 
     def hyperparams_hash(self) -> bytes:
         """32-byte BLAKE3 hash over all round hyperparameters, roster, and pinned eval/seed config."""
@@ -1115,6 +1100,7 @@ class RoundResult:
     median_norm: float = 0.0
     aggregated_norm: float = 0.0
     compressed_bytes_received: int = 0
+    audit_nonce: bytes = b""
 
 
 @dataclass(frozen=True)
