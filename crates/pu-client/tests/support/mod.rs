@@ -77,10 +77,28 @@ pub fn worker() {
                     if fault == "refuse" || (fault == "first_refuses" && meta.generation == 0) {
                         continue 'connections;
                     }
-                    replies.push(Frame::ReserveKv {
-                        meta: *meta,
-                        max_tokens: *max_tokens,
-                    });
+                    match fault.as_str() {
+                        "reserve_mismatch" if meta.generation == 0 => {
+                            replies.push(Frame::ReserveKv {
+                                meta: *meta,
+                                max_tokens: max_tokens.wrapping_add(1),
+                            });
+                        }
+                        "reserve_wrong_meta" if meta.generation == 0 => {
+                            replies.push(Frame::ReserveKv {
+                                meta: SessionMeta {
+                                    seq_pos: 1,
+                                    ..*meta
+                                },
+                                max_tokens: *max_tokens,
+                            });
+                        }
+                        "reserve_silent" if meta.generation == 0 => {}
+                        _ => replies.push(Frame::ReserveKv {
+                            meta: *meta,
+                            max_tokens: *max_tokens,
+                        }),
+                    }
                 }
                 Frame::Cancel { meta } => {
                     let active = admission.unwrap();
@@ -114,6 +132,9 @@ pub fn worker() {
                     if inject && fault == "kill" {
                         std::process::exit(17);
                     }
+                    if inject && fault == "drop" {
+                        continue 'connections;
+                    }
                     let replay = meta.generation == 1 && meta.seq_pos == 2;
                     if (inject && fault == "crash_client") || (replay && fault == "hold_replay") {
                         // Hold the response until the parent kills the client.
@@ -130,6 +151,41 @@ pub fn worker() {
                         match fault.as_str() {
                             "tamper" => outputs[0].hidden_states.data[0] ^= 1,
                             "conflict" => outputs[0].hidden_states.data[0] ^= 2,
+                            "dtype" => {
+                                outputs[0].hidden_states.dtype = DType::BF16;
+                                outputs[0].hidden_states.data.truncate(32);
+                            }
+                            "shape" => {
+                                outputs[0].hidden_states.shape[2] = 32;
+                                outputs[0].hidden_states.data.resize(128, 0);
+                            }
+                            "logits" => {
+                                outputs[0].logits_out = Some(pu_proto::LogitsOut::Dense(
+                                    pu_proto::TensorCut {
+                                        dtype: DType::FP32,
+                                        shape: vec![1, 1, 1],
+                                        data: 0f32.to_le_bytes().to_vec(),
+                                    },
+                                ));
+                            }
+                            "moe" => {
+                                outputs[0].moe_expert_ids = Some(pu_proto::TensorCut {
+                                    dtype: DType::Int32,
+                                    shape: vec![1, 1, 2],
+                                    data: [0u32, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                                });
+                                outputs[0].moe_router_weights = Some(pu_proto::TensorCut {
+                                    dtype: DType::FP32,
+                                    shape: vec![1, 1, 2],
+                                    data: [0.5f32, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                                });
+                            }
+                            "pos_dtype" => {
+                                outputs[0].position_ids.dtype = DType::Uint8;
+                                outputs[0].position_ids.shape = vec![1, 4];
+                            }
+                            "anchor" => outputs[0].kv_anchor[7] ^= 1,
+                            "wrong_msg" => replies.push(Frame::Cancel { meta: *meta }),
                             _ => (),
                         }
                     }
@@ -186,6 +242,41 @@ pub fn worker() {
                             });
                         }
                         writeln!(trace, "late").unwrap();
+                    }
+                    if fault == "stale_future" && meta.generation == 1 && meta.seq_pos == 0 {
+                        fn dup(t: &pu_proto::TensorCut) -> pu_proto::TensorCut {
+                            pu_proto::TensorCut {
+                                dtype: t.dtype,
+                                shape: t.shape.clone(),
+                                data: t.data.clone(),
+                            }
+                        }
+                        let o = &outputs[0];
+                        let mut stale = pu_proto::Cut {
+                            hidden_states: dup(&o.hidden_states),
+                            position_ids: dup(&o.position_ids),
+                            moe_expert_ids: o.moe_expert_ids.as_ref().map(dup),
+                            moe_router_weights: o.moe_router_weights.as_ref().map(dup),
+                            draft_mask: o.draft_mask.as_ref().map(dup),
+                            kv_anchor: o.kv_anchor,
+                            logits_out: None,
+                        };
+                        stale.hidden_states.data[0] ^= 1;
+                        let mut stale_meta = *meta;
+                        stale_meta.generation = meta.generation + 1;
+                        stale_meta.attempt_id = meta.attempt_id.wrapping_add(1);
+                        stale_meta.deadline_ms = u64::MAX;
+                        replies.push(if audit {
+                            Frame::VerifyResp {
+                                meta: stale_meta,
+                                cut: stale,
+                            }
+                        } else {
+                            Frame::ForwardResp {
+                                meta: stale_meta,
+                                cut: stale,
+                            }
+                        });
                     }
                     for (layer, cut) in span.clone().zip(outputs) {
                         let meta = SessionMeta {
@@ -393,6 +484,18 @@ impl Farm {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn backend(&self) -> Arc<CTorBackend> {
+        self.backend.clone()
+    }
+    #[allow(dead_code)]
+    pub fn client(&self) -> NodeIdentity {
+        self.client.clone()
+    }
+    #[allow(dead_code)]
+    pub fn addresses(&self) -> &[OnionV3Addr] {
+        &self.addresses
+    }
     pub fn plan(&self) -> Plan<ClientModel> {
         let dialer = TorDialer::new(self.backend.clone(), self.client.clone());
         let timeout = if self.proxy.is_some() {
