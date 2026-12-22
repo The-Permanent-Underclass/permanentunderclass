@@ -71,6 +71,7 @@ pub const MIN_VRAM_BYTES: u64 = 64 << 20;
 pub enum GpuPolicy {
     #[default]
     Disabled,
+    /// Requires the managed Python runtime to enforce the allocator limit.
     Nvidia {
         device_index: u32,
         vram_limit_bytes: u64,
@@ -87,6 +88,21 @@ impl GpuPolicy {
             } if device_index < 64 && vram_limit_bytes >= MIN_VRAM_BYTES => Ok(()),
             _ => Err(SandboxError::InvalidPolicy),
         }
+    }
+
+    fn check_devices(self) -> Result<(), SandboxError> {
+        #[cfg(all(
+            target_os = "linux",
+            target_endian = "little",
+            target_pointer_width = "64",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        platform::pin_devices(self)?;
+        Ok(())
     }
 }
 
@@ -151,6 +167,13 @@ impl SandboxConfig {
     }
 
     pub fn validate(&self) -> Result<(), SandboxError> {
+        self.validate_with_devices(GpuPolicy::check_devices)
+    }
+
+    fn validate_with_devices(
+        &self,
+        check_devices: impl FnOnce(GpuPolicy) -> Result<(), SandboxError>,
+    ) -> Result<(), SandboxError> {
         if !self.deny_network
             || !self.disable_core_dumps
             || self.max_open_fds < 4
@@ -168,17 +191,12 @@ impl SandboxConfig {
             return Err(SandboxError::InvalidPolicy);
         }
         self.gpu_policy.validate()?;
-        #[cfg(all(
-            target_os = "linux",
-            target_endian = "little",
-            target_pointer_width = "64",
-            any(
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "riscv64"
-            )
-        ))]
-        platform::pin_devices(self.gpu_policy)?;
+        check_devices(self.gpu_policy)?;
+        // Preserve GpuUnavailable for missing nodes. A visibility mask alone
+        // cannot enforce the VRAM cap for a native executable.
+        if self.python.is_none() && matches!(self.gpu_policy, GpuPolicy::Nvidia { .. }) {
+            return Err(SandboxError::InvalidPolicy);
+        }
         let runtime_dirs = self
             .python
             .iter()

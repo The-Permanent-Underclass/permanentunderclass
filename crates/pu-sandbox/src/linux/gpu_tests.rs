@@ -95,6 +95,37 @@ fn unavailable_card_never_starts_a_worker() {
 }
 
 #[test]
+fn native_gpu_worker_rejected_before_launch_even_with_valid_devices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scratch = tmp.path().join("scratch");
+    let mut cfg = SandboxConfig::new(std::env::current_exe().unwrap(), scratch.clone());
+    assert!(cfg.python.is_none());
+    cfg.validate().unwrap(); // Native CPU workers remain eligible.
+    cfg.gpu_policy = GPU;
+
+    let devices = |policy| {
+        assert_eq!(policy, GPU);
+        validate_gpu_policy_and_paths(policy, |_| {
+            fs::symlink_metadata("/dev/null").map(|m| m.file_type())
+        })?;
+        Ok(())
+    };
+    let mut managed = cfg.clone();
+    managed.python = Some(PythonRuntime {
+        worker_package: tempfile::tempdir_in(tmp.path()).unwrap().keep(),
+        site_packages: tempfile::tempdir_in(tmp.path()).unwrap().keep(),
+    });
+    managed.validate_with_devices(devices).unwrap();
+
+    let supervisor = Supervisor::default();
+    let result = supervisor.start(cfg, super::launch::Program::Worker, devices);
+    assert!(matches!(result, Err(SandboxError::InvalidPolicy)));
+    assert!(supervisor.logger.events().is_empty()); // No PID was registered.
+    assert_eq!(supervisor.active_reservations(), 0);
+    assert!(!scratch.try_exists().unwrap());
+}
+
+#[test]
 fn pre_ioctl_landlock_abis_never_enable_gpu_syscalls() {
     let instructions = |abi, policy| {
         build_seccomp_policy(100, 101, abi, true, policy)

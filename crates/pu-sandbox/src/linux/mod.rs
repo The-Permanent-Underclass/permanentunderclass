@@ -59,7 +59,7 @@ impl Supervisor {
     }
 
     pub fn spawn(&self, config: SandboxConfig) -> Result<SandboxedWorker> {
-        self.start(config, launch::Program::Worker)
+        self.start(config, launch::Program::Worker, GpuPolicy::check_devices)
     }
 
     /// Only the installed runtime and device policy enter this short-lived
@@ -74,15 +74,16 @@ impl Supervisor {
         config.max_wall_ms = config.max_wall_ms.min(30_000);
         config.max_cpu_secs = config.max_cpu_secs.min(30);
         config.allowed_opcodes = ClosedOpSet::NONE.with(Opcode::Hello);
-        self.start(config, launch::Program::CudaProbe)
+        self.start(config, launch::Program::CudaProbe, GpuPolicy::check_devices)
     }
 
     fn start(
         &self,
         mut config: SandboxConfig,
         program: launch::Program,
+        check_devices: impl FnOnce(GpuPolicy) -> Result<()>,
     ) -> Result<SandboxedWorker> {
-        config.validate()?;
+        config.validate_with_devices(check_devices)?;
         let identity = gpu_uuid(config.gpu_policy)?;
         if config.expected_gpu_uuid.is_some() && config.expected_gpu_uuid != identity {
             return Err(SandboxError::GpuUnavailable);
