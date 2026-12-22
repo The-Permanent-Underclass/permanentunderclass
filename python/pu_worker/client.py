@@ -1,0 +1,164 @@
+"""Local client boundary. Only embeddings, positions and anchors leave this process."""
+
+from contextlib import AbstractContextManager, suppress
+import json
+from pathlib import Path
+import secrets
+from struct import pack
+import subprocess
+import sys
+import sysconfig
+
+from blake3 import blake3
+import torch
+from torch.nn import functional as F
+
+from . import wire as w
+from .model import read_weights, rms
+
+
+class Rejected(Exception):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+class AttemptFailed(Rejected):
+    """Terminal. Both stage assignments must be discarded."""
+
+
+class SplitModel(AbstractContextManager):
+    """Single-flight API for a local, trusted caller. Use as a context manager."""
+
+    def __init__(self, manifest, config, split, *, supervisor='pu-supervisor', timeout_ms=10000):
+        self.timeout_ms = timeout_ms
+        self.active_sessions = self.free_acks = self.reservations = 0
+        self.session = None
+        self.split = split
+        self.process = subprocess.Popen(
+            [supervisor, Path(manifest).absolute(), Path(config).absolute(), str(split),
+             sys.executable, Path(__file__).parent.resolve(), sysconfig.get_path('purelib')],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            ready = json.loads(self.process.stdout.readline(1 << 20))
+            self.pids = tuple(ready['pids'])
+            self.layers = ready['layers']
+            self.eps = ready['eps']
+            weights = read_weights(ready['shared'])
+            self.embed = weights.pop('model.embed_tokens.weight').float()
+            self.norm = weights.pop('model.norm.weight').float()
+            self.head = weights.pop('lm_head.weight', self.embed if ready['tied'] else None)
+            shape = (ready['vocab'], ready['width'])
+            if (weights or self.embed.shape != shape or self.norm.shape != shape[1:]
+                    or self.head is None or self.head.shape != shape):
+                raise ValueError
+            self.head = self.head.float()
+        except Exception:
+            self.close()
+            raise AttemptFailed(w.ERR_ATTEMPT) from None
+
+    def _rpc(self, op, frame):
+        if self.process.stdin.closed:
+            raise AttemptFailed(w.ERR_ATTEMPT)
+        request = w.OP.pack(w.OPSET_VERSION, op) + w.encode(frame)
+        try:
+            self.process.stdin.write(request)
+            self.process.stdin.flush()
+            reply = w.receive(self.process.stdout)
+            self.last_receipt = w.read_exact(self.process.stdout, 3)
+            self.active_sessions, self.free_acks, self.reservations = self.last_receipt
+            if reply.kind == w.ERROR:
+                if reply.value == w.ERR_ATTEMPT:
+                    raise AttemptFailed(reply.value)
+                raise Rejected(reply.value)
+            if (reply.kind != (w.RESPONSE if op == w.FORWARD else frame.kind)
+                    or reply.meta != frame.meta or reply.value != frame.value
+                    or w.now_ms() >= frame.meta.deadline_ms):
+                raise w.InvalidFrame
+            return reply
+        except (OSError, EOFError, w.InvalidFrame, AttemptFailed):
+            self.close()
+            raise AttemptFailed(w.ERR_ATTEMPT) from None
+
+    def _meta(self):
+        if self.session is None:
+            raise Rejected(w.ERR_STALE)
+        return w.Meta(*self.session, 0, self.pos, w.now_ms() + self.timeout_ms)
+
+    def reserve(self, max_tokens, batch_size=1, *, nonce=None, attempt_id=1, generation=0):
+        if not 0 < max_tokens < 2**32 or not 0 < batch_size < 2**32:
+            raise Rejected(w.ERR_CAP)
+        identity = (secrets.token_bytes(16) if nonce is None else nonce, attempt_id, generation)
+        meta = w.Meta(*identity, 0, batch_size, w.now_ms() + self.timeout_ms)
+        self._rpc(w.RESERVE, w.Frame(w.KV, meta, max_tokens))
+        self.session, self.pos, self.batch = identity, 0, batch_size
+        self.anchors = [bytes(32)] * (max_tokens + 1)
+
+    def rewind(self, new_pos):
+        if not 0 <= new_pos < 2**32:
+            raise Rejected(w.ERR_INVALID)
+        self._rpc(w.REWIND, w.Frame(w.KV, self._meta(), new_pos))
+        self.pos = new_pos
+
+    def free(self):
+        self._rpc(w.FREE, w.Frame(w.CANCEL, self._meta()))
+        self.session, self.anchors = None, []
+
+    @torch.inference_mode()
+    def forward(self, token_ids):
+        """Return per-position local logits. token_ids are CPU [batch, tokens]."""
+        meta = self._meta()
+        batch, length = token_ids.shape
+        end = self.pos + length
+        if batch != self.batch or not length:
+            raise Rejected(w.ERR_INVALID)
+        if end >= len(self.anchors):
+            raise Rejected(w.ERR_CAP)
+        hidden = F.embedding(token_ids, self.embed)
+        positions = torch.arange(self.pos, end, dtype=torch.int32).expand(batch, -1)
+        anchor = self.anchors[self.pos]
+        reply = self._rpc(w.FORWARD, w.Frame(w.REQUEST, meta, hidden=hidden,
+                                             positions=positions, anchor=anchor))
+        for pos in range(self.pos, end):
+            anchor = blake3(anchor + pack('<III', pos, self.split, self.layers)).digest()
+            self.anchors[pos + 1] = anchor
+        if (reply.anchor != anchor or not torch.equal(positions, reply.positions)
+                or reply.hidden.shape != hidden.shape):
+            self.close()
+            raise AttemptFailed(w.ERR_ATTEMPT)
+        self.pos = end
+        return F.linear(rms(reply.hidden, self.norm, self.eps), self.head)
+
+    def generate(self, text, tokenizer, count, *, seed=None):
+        """Use a local tokenizer. Greedy by default, categorical if seeded."""
+        if count < 0:
+            raise ValueError('negative token count')
+        ids = torch.tensor([tokenizer.encode(text)], dtype=torch.long)
+        rng = None if seed is None else torch.Generator().manual_seed(seed)
+        self.reserve(ids.size(1) + count)
+        tokens = []
+        try:
+            for _ in range(count):
+                logits = self.forward(ids)[:, -1]
+                ids = (logits.argmax(-1, keepdim=True) if rng is None else
+                       torch.multinomial(logits.softmax(-1), 1, generator=rng))
+                tokens.append(ids.item())
+        finally:
+            if self.session is not None:
+                self.free()
+        return tokenizer.decode(tokens)
+
+    def close(self):
+        self.session, self.anchors = None, []
+        with suppress(BrokenPipeError):
+            self.process.stdin.close()
+        self.process.stdout.close()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.active_sessions = self.reservations = 0
+
+    def __exit__(self, *exc):
+        self.close()

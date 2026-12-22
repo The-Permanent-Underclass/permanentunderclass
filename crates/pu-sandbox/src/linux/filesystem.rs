@@ -208,6 +208,19 @@ impl Landlock {
                 Err(e) => return Err(e),
             }
         }
+        if let Some(rt) = &config.python {
+            // PyTorch seeds its CPU generator during import.
+            allow(&pin(Path::new("/dev/urandom"))?, READ)?;
+            for dir in [&rt.worker_package, &rt.site_packages] {
+                if ["/dev", "/proc", "/sys", "/run"]
+                    .iter()
+                    .any(|p| dir.starts_with(p))
+                {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                allow(&pin(dir)?, RO)?;
+            }
+        }
         let mut mounts = Vec::new();
         for dir in &config.ro_shard_dirs {
             let file = pin(dir)?;

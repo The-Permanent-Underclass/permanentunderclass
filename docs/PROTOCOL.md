@@ -74,4 +74,22 @@ The Rust supervisor communicates with the isolated ML worker over a local Unix d
 - Supervisor sends `LoadStage(manifest_slice, ro_paths)`, `ReserveKv(session_id, max_tokens)`, `Forward(attempt_id, tensors)`, `RewindKv(session_id, pos)`, `TrainStep(...)`, `FreeSession(session_id)`.
 - On cancel, timeout, or cap breach (`S10`), supervisor kills the worker process group immediately and reclaims all state.
 
+### Local inference opset 1
+
+Each request is `version:u16 = 1`, `opcode:u16`, then one `pu-proto` PU01 frame, all little-endian. A worker returns one PU01 frame. This local subset has five operations. The worker receives no peer-selected paths or source code.
+
+| Op | Request and successful reply |
+| --- | --- |
+| 2 `LoadStage` | `Hello` echoes the first 16 bytes of BLAKE3 over `stage.json`. Rust creates this private manifest slice with model ID, stage ID, half-open layer range, verified read-only shard paths and execution parameters. Both snapshots and shared weights pass `pu-shards` before launch. |
+| 3 `ReserveKv` | `ReserveKv` echoes `max_tokens` and metadata. Before the cursor exists, `seq_pos` carries `batch_size`. One assignment has one live session, capped at 256 MiB of state per stage. |
+| 4 `Forward` | `ForwardReq` → `ForwardResp`. Zero optional flags. FP32 `[batch, tokens, boundary_width]` and consecutive int32 positions. `boundary_width = hidden_size * state_width_multiplier`. The CPU backend limits each call to 2²⁵ attention scores. |
+| 7 `RewindKv` | `ReserveKv` echoes current cursor in `seq_pos`, new cursor in `max_tokens`. Truncation changes only a logical cursor. |
+| 8 `FreeSession` | `Cancel` is echoed only after dropping session state. |
+
+Each stage starts with 32 zero bytes. For every appended zero-based position `p`, its next anchor is `BLAKE3(previous || p:u32 || layer_start:u32 || layer_end:u32)`. The supervisor tracks both chains and checks the full echoed metadata and Unix millisecond deadline. Rewind restores the anchor at the new cursor. The client checks the last stage's chain. Anchors bind position, not activation correctness.
+
+The private client pipes start with one JSON readiness line containing worker PIDs and verified client weight locations. Subsequent requests use the same opset except `LoadStage`. Responses append three `u8` counters: active sessions, `FreeSession` acknowledgement bitmask (A=1, B=2), live sandbox reservations. `Error` codes are 1 unsupported op, 2 invalid input, 3 stale metadata or anchor, 4 cap exceeded, 5 terminal attempt failure. A partial stage transition never returns an activation. The supervisor frees surviving sessions and reaps both process groups before reporting code 5.
+
+The closed kernels implement Llama/Qwen2-style default RoPE, RMSNorm, GQA/MHA and SwiGLU. Layouts separate growing and fixed state, storage bytes and active VRAM. Weights support FP32/BF16/FP16 and explicit row-wise MXFP4/MXFP8 blocks with one E8M0 scale per 32 values. Routed SwiGLU accepts up to 32 experts per token. An unimplemented residual mixer or recurrent transition fails stage load rather than running dense attention in its place.
+
 [Architecture](../ARCHITECTURE.md) · [Invariants](../INVARIANTS.md) · [Training](TRAINING.md) · [Security](../SECURITY.md)

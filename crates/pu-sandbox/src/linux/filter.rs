@@ -46,7 +46,7 @@ fn arg(n: u32) -> sock_filter {
     load(16 + n * 8)
 }
 
-pub fn compile(status_fd: RawFd, executable: RawFd, abi: i64) -> Vec<sock_filter> {
+pub fn compile(status_fd: RawFd, executable: RawFd, abi: i64, python: bool) -> Vec<sock_filter> {
     let deny = ret(SECCOMP_RET_ERRNO | EPERM as u32);
     let allow = ret(SECCOMP_RET_ALLOW);
     let notify = ret(SECCOMP_RET_USER_NOTIF);
@@ -149,6 +149,10 @@ pub fn compile(status_fd: RawFd, executable: RawFd, abi: i64) -> Vec<sock_filter
         SYS_execveat,
         &[arg(0), eq(executable as u32, 0, 1), notify, deny],
     );
+    // CPython marks files close-on-exec. No other ioctl, including FIONCLEX.
+    if python {
+        rule(SYS_ioctl, &[arg(1), eq(FIOCLEX as u32, 0, 1), allow, deny]);
+    }
     rule(
         SYS_fcntl,
         &[
