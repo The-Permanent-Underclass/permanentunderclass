@@ -6,7 +6,8 @@ mod session;
 use plan::Plan;
 use pu_proto::{Frame, ReceivedFrame, SessionQuota, MAX_LOGICAL_FRAME_BYTES};
 use pu_sandbox::{
-    ClosedOpSet, Opcode, PythonRuntime, SandboxConfig, SandboxedWorker, Supervisor, OPSET_VERSION,
+    ClosedOpSet, GpuPolicy, Opcode, PythonRuntime, SandboxConfig, SandboxError, SandboxedWorker,
+    Supervisor, OPSET_VERSION,
 };
 use session::{now, Attempt, ERR_ATTEMPT, ERR_UNSUPPORTED_OP};
 use std::{
@@ -65,6 +66,33 @@ fn exchange<'a>(
     Ok(result)
 }
 
+/// Finish and reap the shard-free probe before opening either stage. Even a
+/// successful exit must carry the expected CUDA class, not a CPU Hello echo.
+fn launch_pair(
+    execution: &execution::StageLaunchPlan,
+    probe: impl FnOnce() -> Result<SandboxedWorker, SandboxError>,
+    mut stage: impl FnMut(usize) -> Result<SandboxedWorker, SandboxError>,
+) -> Result<([SandboxedWorker; 2], Option<String>), SandboxError> {
+    let mut class = None;
+    if execution.gpu != GpuPolicy::Disabled {
+        let mut process = probe()?;
+        let nonce = *b"pu-cuda-probe-v1";
+        let quota = SessionQuota::new(16);
+        let reply = exchange(&mut process, Opcode::Hello, &Frame::Hello { nonce }, &quota)
+            .map_err(|_| SandboxError::GpuUnavailable)?;
+        let Frame::Hello { nonce: ack } = &*reply else {
+            return Err(SandboxError::GpuUnavailable);
+        };
+        class = Some(
+            execution
+                .arithmetic_class(&nonce, ack)
+                .ok_or(SandboxError::GpuUnavailable)?,
+        );
+        process.wait().map_err(|_| SandboxError::GpuUnavailable)?;
+    }
+    Ok(([stage(0)?, stage(1)?], class))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     // All launch parameters are local. No path or executable exists in the RPC schema.
     let mut args = std::env::args_os().skip(1);
@@ -79,18 +107,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let execution = execution::StageLaunchPlan::parse(args)?;
     let mut plan = Plan::prepare(&manifest, &config, split)?;
     let supervisor = Supervisor::default();
-    let launch = |i: usize| {
-        let mut cfg =
-            SandboxConfig::new(python.clone(), plan.dir.path().join(format!("scratch{i}")));
-        cfg.allowed_opcodes = OPS;
-        cfg.gpu_policy = execution.gpu;
-        cfg.dtype = execution.dtype;
-        cfg.python = Some(runtime.clone());
-        cfg.ro_shard_dirs.push(plan.stages[i].root.clone());
-        supervisor.spawn(cfg)
-    };
-    let mut workers = [launch(0)?, launch(1)?];
-    let mut arithmetic_class = None;
+    let mut base = SandboxConfig::new(python, plan.dir.path().join("probe"));
+    base.allowed_opcodes = OPS;
+    base.gpu_policy = execution.gpu;
+    base.dtype = execution.dtype;
+    base.python = Some(runtime);
+    let (mut workers, mut arithmetic_class) = launch_pair(
+        &execution,
+        || supervisor.spawn_cuda_probe(base.clone()),
+        |i| {
+            let mut cfg = base.clone();
+            cfg.scratch_dir = plan.dir.path().join(format!("scratch{i}"));
+            cfg.ro_shard_dirs.push(plan.stages[i].root.clone());
+            supervisor.spawn(cfg)
+        },
+    )?;
     for (worker, stage) in workers.iter_mut().zip(&plan.stages) {
         let request = Frame::Hello {
             nonce: stage.commitment,
@@ -160,5 +191,49 @@ pub(super) fn start() -> ExitCode {
     } else {
         eprintln!("ERR_SUPERVISOR");
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unusable_runtime_reaps_probe_without_starting_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let execution = execution::StageLaunchPlan {
+            gpu: GpuPolicy::Nvidia {
+                device_index: 1,
+                vram_limit_bytes: pu_sandbox::MIN_VRAM_BYTES,
+            },
+            ..Default::default()
+        };
+        // Simulate passing device admission, but the sandboxed runtime exits
+        // without a working CUDA context. Even exit 0 isn't a valid receipt.
+        for exe in ["/usr/bin/false", "/usr/bin/true"] {
+            let supervisor = Supervisor::default();
+            let cfg = SandboxConfig::new(PathBuf::from(exe), tmp.path().join("probe"));
+            let mut starts = 0;
+            let result = launch_pair(
+                &execution,
+                || supervisor.spawn(cfg),
+                |_| {
+                    starts += 1;
+                    Err(SandboxError::InvalidPolicy)
+                },
+            );
+            assert!(matches!(result, Err(SandboxError::GpuUnavailable)));
+            assert_eq!(starts, 0);
+            assert_eq!(supervisor.active_reservations(), 0);
+            let events = supervisor.logger.events();
+            let pids: Vec<_> = events
+                .iter()
+                .filter(|e| e.event_kind == pu_sandbox::EventKind::Started)
+                .map(|e| e.worker_id)
+                .collect();
+            assert_eq!(pids.len(), 1);
+            assert!(!PathBuf::from(format!("/proc/{}", pids[0])).exists());
+            assert!(!tmp.path().join("probe").exists());
+        }
     }
 }

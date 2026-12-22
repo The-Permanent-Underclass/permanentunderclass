@@ -6,6 +6,8 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import resource
+import socket
 import subprocess
 import sys
 import sysconfig
@@ -19,47 +21,87 @@ import torch
 from python.pu_worker import AttemptFailed, Rejected, SplitModel, wire as w
 from python.pu_worker.execution import Execution, MIN_VRAM_BYTES, vram_fraction
 from python.pu_worker.model import PagedCache, RoutedMLP, StateLayout
+from python.pu_worker.probe import probe
+from python.pu_worker.tests.precision import (MeasuredSplit, calibrate, evidence, measure,
+                                              reference_class, run_verifier)
 from python.pu_worker.tests.test_split import ROOT, PROMPT, binaries, store
 from python.pu_worker.worker import Worker, parse_execution
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires an NVIDIA CUDA device')
-# Local class-pair pins for the seeded FP32 checkpoint. Measure the same
-# full-vector and per-row rank residuals as pu-verify, not only the argmax.
-LIMITS = {'fp32': (1e-4, 1e-5, 1e-8, 32),
-          'bf16': (0.006, 0.009, 4e-5, 16),
-          'fp16': (0.001, 0.0015, 1.2e-6, 26)}
+CPU_PINS = json.loads(Path(__file__).with_name('precision_pins.json').read_bytes())
 
 
-def check_logits(actual, reference, dtype):
-    assert actual.dtype == torch.float32 and torch.isfinite(actual).all()
-    assert torch.equal(actual.argmax(-1), reference.argmax(-1))
-    a, b = actual.double(), reference.double()
-    absolute, relative, cosine, ranks = LIMITS[dtype]
-    assert (a - b).abs().max() <= absolute
-    assert (a - b).norm() <= relative * b.norm()
-    assert 1 - torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0) <= cosine
-    left, right = (x.argsort(dim=-1, descending=True, stable=True)[..., :32] for x in (a, b))
-    assert (left == right).sum(-1).min() >= ranks
+@pytest.fixture(scope='module')
+def verifier(binaries):
+    subprocess.run(['cargo', 'build', '-p', 'pu-supervisor', '--example', 'precision'],
+                   cwd=ROOT, check=True)
+    return binaries / 'examples/precision'
+
+
+def test_verifier_requires_pinned_pair_and_rejects_unchanged_greedy(verifier, store):
+    ref, _ = store
+    with torch.inference_mode():
+        logits = ref(PROMPT).logits
+        hidden = ref.model.embed_tokens(PROMPT)
+    honest = evidence(0, hidden, logits)
+    pair = ('cpu-bf16', 'cpu-fp32')
+    pin = CPU_PINS['/'.join(pair)]
+    samples = [honest + honest]
+    assert run_verifier(verifier, 'verify', pair, samples, pin).returncode == 0
+    for wrong in [None, CPU_PINS['cpu-fp16/cpu-fp32'], pin | {'limits': [1, 1, 1, 0, 1]}]:
+        result = run_verifier(verifier, 'verify', pair, samples, wrong)
+        assert result.returncode != 0 and b'calibration' in result.stderr
+    for wrong in [('cuda-sm89-bf16', 'cuda-sm89-fp32'), ('cpu-bf16', 'cuda-sm90-fp32')]:
+        result = run_verifier(verifier, 'verify', wrong, samples, pin)
+        assert result.returncode != 0 and b'calibration mismatch' in result.stderr
+    altered = logits.clone()
+    altered[0, 0, logits[0, 0].argmin()] -= 2 * pin['limits'][0]
+    assert torch.equal(logits.argmax(-1), altered.argmax(-1))
+    result = run_verifier(verifier, 'verify', pair, [evidence(0, hidden, altered) + honest], pin)
+    assert result.returncode != 0 and b'AbsoluteError' in result.stderr
 
 
 @torch.inference_mode()
-def check_split(store, dtype, device, profile, **options):
+def check_split(store, verifier, dtype, device, profile, **options):
     ref, args = store
     if device != 'cpu':
         ref = deepcopy(ref).to(device)
-    with SplitModel(**args, device=device, dtype=dtype, **options) as client:
+    pair = (profile, reference_class(ref))
+    # Freeze the local pin before starting either held-out worker. Never use
+    # CUDA results from a different SM, CPU limits, or the acceptance prompt.
+    with MeasuredSplit(**args, device=device, dtype=dtype, **options) as local:
+        assert local.arith_class_id == profile
+        fitted = calibrate(verifier, local, ref)
+    pins = [fitted]
+    if device == 'cpu':
+        # A regression cannot widen its own CPU acceptance bounds by also
+        # affecting the calibration run. Both independent gates must pass.
+        pins.append(CPU_PINS['/'.join(pair)])
+    with MeasuredSplit(**args, device=device, dtype=dtype, **options) as client:
         assert len(set(client.pids)) == 2
         assert client.arith_class_id == profile
+        for pid in client.pids:
+            assert resource.prlimit(pid, resource.RLIMIT_DATA) == (4 << 30,) * 2
+            if device == 'cpu':
+                assert resource.prlimit(pid, resource.RLIMIT_AS) == (4 << 30,) * 2
+            else:
+                assert resource.prlimit(pid, resource.RLIMIT_AS) == (64 << 40,) * 2
+                membership = Path(f'/proc/{pid}/cgroup').read_text().splitlines()
+                group = next(line[4:] for line in membership if line.startswith('0::/'))
+                limit = Path('/sys/fs/cgroup', group, 'memory.max')
+                assert 0 < int(limit.read_text()) <= 4 << 30
         client.reserve(14)
         prefix = ids = PROMPT
-        replay = []
+        replay, samples = [], []
         for _ in range(9):
-            expected = ref(prefix.to(device), use_cache=False).logits[:, -ids.size(1):].cpu()
-            actual = client.forward(ids)
-            check_logits(actual, expected, dtype)
+            actual, sample = measure(client, ref, prefix, ids)
+            samples.append(sample)
             replay.append((ids, actual, client.anchors[client.pos]))
             ids = actual[:, -1].argmax(-1, keepdim=True)
             prefix = torch.cat((prefix, ids), 1)
+        for pin in pins:
+            result = run_verifier(verifier, 'verify', pair, samples, pin)
+            assert result.returncode == 0, result.stderr
         client.rewind(PROMPT.size(1))
         for ids, logits, anchor in replay[1:]:
             assert torch.equal(client.forward(ids), logits)
@@ -72,15 +114,16 @@ def check_split(store, dtype, device, profile, **options):
 
 
 @pytest.mark.parametrize('dtype', ['bf16', 'fp16', 'fp32'])
-def test_cpu_split_precision_and_exact_replay(store, dtype):
-    check_split(store, dtype, 'cpu', f'cpu-{dtype}')
+def test_cpu_split_precision_and_exact_replay(store, verifier, dtype):
+    check_split(store, verifier, dtype, 'cpu', f'cpu-{dtype}')
 
 
 @CUDA
 @pytest.mark.parametrize('dtype', ['bf16', 'fp16'])
-def test_cuda_split_precision_and_exact_replay(store, dtype):
+def test_cuda_split_precision_and_exact_replay(store, verifier, dtype):
     major, minor = torch.cuda.get_device_capability(0)
-    check_split(store, dtype, 'cuda:0', f'cuda-sm{major}{minor}-{dtype}', vram_limit_bytes=512 << 20)
+    check_split(store, verifier, dtype, 'cuda:0', f'cuda-sm{major}{minor}-{dtype}',
+                vram_limit_bytes=512 << 20)
 
 
 def test_router_selection_and_softmax_keep_fp32_under_bf16():
@@ -123,6 +166,37 @@ def test_fraction_and_index_admission(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
     with pytest.raises(RuntimeError, match='ERR_GPU_UNAVAILABLE'):
         replace(policy, device='cuda:1').initialize()
+
+
+def test_probe_process_with_no_visible_runtime_is_reaped():
+    request = w.OP.pack(1, 1) + w.encode(w.Frame(w.HELLO, value=b'pu-cuda-probe-v1'))
+    cmd = [sys.executable, '-IBS', ROOT / 'python/pu_worker/probe.py', sysconfig.get_path('purelib'),
+           *Execution('cuda:0', 'bf16', MIN_VRAM_BYTES).arguments()]
+    parent, child = socket.socketpair()
+    with parent, child, subprocess.Popen(cmd, env={'CUDA_VISIBLE_DEVICES': ''}, stdin=child,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        child.close()
+        parent.sendall(request)
+        stdout, stderr = process.communicate(timeout=30)
+        assert process.returncode != 0 and not stdout and b'ERR_GPU_UNAVAILABLE' in stderr
+        parent.settimeout(1)
+        assert parent.recv(1) == b''
+        assert not Path(f'/proc/{process.pid}').exists()
+
+
+def test_probe_rejects_enumerable_device_with_unusable_kernel(monkeypatch):
+    request = w.OP.pack(1, 1) + w.encode(w.Frame(w.HELLO, value=b'pu-cuda-probe-v1'))
+    output = BytesIO()
+    monkeypatch.setattr(Execution, 'initialize', lambda self: 'cuda-sm90-fp16')
+
+    def unusable(shape, *, device, dtype):
+        assert device == 'cuda:0' and dtype == torch.float16
+        raise RuntimeError('device access denied')
+
+    monkeypatch.setattr(torch, 'ones', unusable)
+    with pytest.raises(RuntimeError, match='device access denied'):
+        probe(BytesIO(request), output, Execution('cuda:0', 'fp16', MIN_VRAM_BYTES))
+    assert not output.getvalue()
 
 
 def test_cuda_configuration_precedes_allocation(monkeypatch):

@@ -42,8 +42,37 @@ impl Launch {
     }
 }
 
-pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> io::Result<Launch> {
+#[derive(Clone, Copy)]
+pub(super) enum Program {
+    Worker,
+    CudaProbe,
+}
+
+fn address_space(cfg: &SandboxConfig, memory_max: Option<u64>) -> io::Result<u64> {
+    match cfg.gpu_policy {
+        GpuPolicy::Disabled => Ok(cfg.max_rss_bytes),
+        // CUDA reserves large unbacked ranges. Neither RLIMIT_DATA nor RSS
+        // sampling can replace a kernel charge limit for file-backed mappings.
+        GpuPolicy::Nvidia { .. } if matches!(memory_max, Some(n) if n > 0 && n <= cfg.max_rss_bytes) => {
+            Ok(64 << 40)
+        }
+        _ => Err(io::ErrorKind::PermissionDenied.into()),
+    }
+}
+
+pub(super) fn spawn(
+    cfg: &SandboxConfig,
+    scratch: &Scratch,
+    group: Option<&Cgroup>,
+    program: Program,
+) -> io::Result<Launch> {
     let membership = group.map(Cgroup::membership).transpose()?;
+    let memory_max = match cfg.gpu_policy {
+        GpuPolicy::Disabled => None,
+        GpuPolicy::Nvidia { .. } => group.map(Cgroup::memory_limit).transpose()?,
+    };
+    // pre_exec must write the membership fd successfully before setrlimit.
+    let address_space = address_space(cfg, memory_max)?;
     let worker = pin(&cfg.worker_bin)?;
     let stat = worker.metadata()?;
     if !stat.is_file() || stat.mode() & 0o111 == 0 || stat.mode() & 0o6000 != 0 {
@@ -65,12 +94,6 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
         rlim_cur: cfg.max_open_fds,
         rlim_max: cfg.max_open_fds,
     };
-    // Unified addressing and expandable segments reserve large unbacked
-    // ranges. Keep DATA, monitored aggregate RSS and memory.max unchanged.
-    let address_space = match cfg.gpu_policy {
-        GpuPolicy::Disabled => cfg.max_rss_bytes,
-        GpuPolicy::Nvidia { .. } => 64 << 40,
-    };
     let limits = [
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_DATA, cfg.max_rss_bytes),
@@ -83,8 +106,12 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
     if let Some(rt) = &cfg.python {
         // Ignore environment, user site, .pth hooks and cwd; never write pyc.
         args.push(c"-IBS".to_owned());
+        let script = match program {
+            Program::Worker => "worker.py",
+            Program::CudaProbe => "probe.py",
+        };
         args.push(CString::new(
-            rt.worker_package.join("worker.py").as_os_str().as_bytes(),
+            rt.worker_package.join(script).as_os_str().as_bytes(),
         )?);
         args.push(CString::new(rt.site_packages.as_os_str().as_bytes())?);
     }
@@ -294,6 +321,29 @@ fn mount_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuda_address_space_requires_a_verified_charge_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg =
+            SandboxConfig::new(std::env::current_exe().unwrap(), tmp.path().join("scratch"));
+        assert_eq!(address_space(&cfg, None).unwrap(), cfg.max_rss_bytes);
+        cfg.gpu_policy = GpuPolicy::Nvidia {
+            device_index: 0,
+            vram_limit_bytes: crate::MIN_VRAM_BYTES,
+        };
+        for cap in [None, Some(0), Some(cfg.max_rss_bytes + 1), Some(u64::MAX)] {
+            assert!(address_space(&cfg, cap).is_err());
+        }
+        assert_eq!(
+            address_space(&cfg, Some(cfg.max_rss_bytes)).unwrap(),
+            64 << 40
+        );
+        let scratch = Scratch::create(&cfg.scratch_dir).unwrap();
+        assert!(
+            matches!(spawn(&cfg, &scratch, None, Program::Worker), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+    }
 
     #[test]
     fn optional_mount_failure_keeps_netns_and_stops_at_first_denial() {

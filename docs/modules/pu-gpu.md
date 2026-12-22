@@ -4,7 +4,7 @@
 
 ## Run
 
-Build `cargo build -p pu-supervisor -p pu-shards`. Use the [local worker environment](pu-ipc.md#4-quick-start-and-real-usage) with a CUDA-enabled PyTorch wheel for GPU execution. Install the NVIDIA driver and create its device nodes **before** launching the supervisor. Use a Linux kernel with Landlock ABI 5 or newer for GPU access.
+Build `cargo build -p pu-supervisor -p pu-shards`. Use the [local worker environment](pu-ipc.md#4-quick-start-and-real-usage) with a CUDA-enabled PyTorch wheel for GPU execution. Install the NVIDIA driver and create its device nodes **before** launching the supervisor. GPU access requires Landlock ABI 5 or newer and a delegated cgroup v2 subtree with the memory controller enabled. The launcher must be able to create worker subgroups, set `memory.max` and `memory.oom.group`, and join `cgroup.procs`. It does not change the parent limits or enable controllers.
 
 ```python
 from python.pu_worker import SplitModel
@@ -27,8 +27,9 @@ pu-supervisor MANIFEST CONFIG CUT PYTHON WORKER_PACKAGE SITE_PACKAGES \
 
 - `N` is a decimal index from 0 through 63. The Python API also accepts `cuda` for `cuda:0`.
 - CUDA requires a per-worker limit from 67,108,864 bytes through the device's total VRAM. CPU rejects any explicit VRAM argument. Missing nodes, invalid limits, unsupported flags, driver errors and mismatched worker profiles produce no readiness line. There is no CPU retry.
-- `GpuPolicy::Disabled` grants no GPU access. `GpuPolicy::Nvidia` checks device types before spawning and rechecks pinned inodes and device numbers when constructing Landlock rules. Only the selected card, control node and present UVM/tools/modeset devices get device I/O. Capability files, driver parameters and CUDA libraries are read-only. The GPU filter admits NVIDIA RM/UVM ioctls and event notification, not networking, post-launch execution or unrestricted `ioctl`. See [donor isolation](../../SECURITY.md#3-donor-host-isolation-inv-7).
-- The launcher replaces the environment, masks CUDA to the selected ordinal and passes logical `cuda:0`. GPU workers use `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and no disk shader cache. GPU virtual address space is capped at 64 TiB for unbacked CUDA reservations. The 4 GiB data and monitored aggregate RSS limits, CPU and wall deadlines remain unchanged.
+- `GpuPolicy::Disabled` grants no GPU access. `GpuPolicy::Nvidia` checks device types before spawning and rechecks pinned inodes and device numbers when constructing Landlock rules. Only the selected card, control node and present UVM/tools/modeset devices get device I/O. UVM and UVM tools must use minors 0 and 1 of the same `nvidia-uvm` character major from host procfs `/proc/devices`. A missing or ambiguous registration rejects present UVM nodes. Capability files, driver parameters and CUDA libraries are read-only. The GPU filter admits NVIDIA RM/UVM ioctls and event notification, not networking, post-launch execution or unrestricted `ioctl`. See [donor isolation](../../SECURITY.md#3-donor-host-isolation-inv-7).
+- The launcher replaces the environment, masks CUDA to the selected ordinal and passes logical `cuda:0`. GPU workers use `CUBLAS_WORKSPACE_CONFIG=:4096:8`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and no disk shader cache. GPU launch requires a finite kernel `memory.max` readback of at most 4 GiB per worker. The child joins that group before receiving a 64 TiB address-space limit for unbacked CUDA reservations. The 4 GiB data and monitored aggregate RSS limits, CPU and wall deadlines remain unchanged. CPU keeps its 4 GiB address-space limit with or without delegation.
+- Before either stage starts, the supervisor runs a [shard-free probe](../../python/pu_worker/probe.py) with the same sandbox, interpreter, CUDA mask, dtype and allocator cap. It has 30 CPU seconds and a 30-second wall deadline. It must initialize PyTorch, run and synchronize a matrix product on the selected GPU, return a class-bound `Hello` and exit successfully. The supervisor reaps the probe before launching stage A. Both stages repeat runtime admission and must match the probed class.
 
 ## Arithmetic and resource contract
 
@@ -45,4 +46,10 @@ cargo test -p pu-sandbox -p pu-supervisor
 pytest -q -rs python/pu_worker/tests/test_gpu_and_dtype.py
 ```
 
-The CPU suite runs all three dtypes against a local FP32 HF checkpoint. It measures absolute, relative L2, cosine and same-rank top-32 errors, requires identical greedy IDs and checks bit-exact replay. CUDA hosts also run BF16 and FP16 two-process inference against a CUDA reference and check actual allocator usage after free and cancellation. CPU-only hosts report the hardware tests as skipped.
+The CPU suite runs all three dtypes against a local FP32 HF checkpoint. CUDA hosts run BF16 and FP16 two-process inference against a CUDA FP32 reference. The tests inspect both workers' kernel limits, require identical greedy IDs at every position and check bit-exact rewind. A separate CUDA worker test measures allocator usage after free and cancellation. CPU-only hosts report the hardware tests as skipped.
+
+### Reproduce the precision pins
+
+The command above builds the [offline verifier bridge](../../crates/pu-supervisor/examples/precision.rs). The [calibration fixture](../../python/pu_worker/tests/precision.py) uses `llama_store` (seed 1729, cut 2), four 14-token sequences from CPU `torch.randint` (seed 2601), six-token prefills and eight teacher-forced steps per sequence. It pairs the split pre-norm boundary and dense logits with full-prefix HF results. `pu-verify` projects the FP32 boundaries and fits `CalibEntryV1` on those 36 pairs with a 1.5 safety margin, including rank loss. Split and HF kernels use distinct ABI IDs 1 and 2. CUDA classes use `Custom(0x8000 | sm)` and flag 1 for deterministic split execution.
+
+Each run freezes the class-pair entry before launching fresh workers for the held-out greedy prompt. `ToleranceVerifier` checks absolute error, relative L2, cosine loss, same-rank top-32 overlap and JL error. CPU results must also pass the [checked-in pins](../../python/pu_worker/tests/precision_pins.json) generated by `calibrate` with PyTorch 2.16.0+cpu and Transformers 5.27.1. The five limits follow `CalibEntryV1` field order. The entry hash binds all five to both classes. No test profile changes production verifier defaults.

@@ -175,9 +175,7 @@ impl SandboxConfig {
                 target_arch = "riscv64"
             )
         ))]
-        validate_gpu_policy_and_paths(self.gpu_policy, |path| {
-            path.symlink_metadata().map(|m| m.file_type())
-        })?;
+        platform::pin_devices(self.gpu_policy)?;
         let runtime_dirs = self
             .python
             .iter()

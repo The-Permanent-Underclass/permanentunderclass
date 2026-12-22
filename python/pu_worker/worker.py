@@ -12,11 +12,11 @@ if __name__ == '__main__':
     sys.path.extend((str(Path(__file__).parent), sys.argv[1]))
     import wire as w
     from model import DecoderStage
-    from execution import Execution
+    from execution import Execution, parse_execution
 else:
     from . import wire as w
     from .model import DecoderStage
-    from .execution import Execution
+    from .execution import Execution, parse_execution
 
 from blake3 import blake3
 import torch
@@ -152,24 +152,6 @@ def serve(root, execution):
         return
     finally:
         worker.release()
-
-
-def parse_execution(args):
-    values = {}
-    for i in range(0, len(args), 2):
-        flag = args[i]
-        if flag not in ('--device', '--dtype', '--vram-limit-bytes') or i + 1 == len(args):
-            raise ValueError
-        key = flag[2:].replace('-', '_')
-        value = args[i + 1]
-        if key in values:
-            raise ValueError
-        if key == 'vram_limit_bytes':
-            if not value.isascii() or not value.isdecimal():
-                raise ValueError
-            value = int(value)
-        values[key] = value
-    return Execution(**values)
 
 
 if __name__ == '__main__':

@@ -95,8 +95,8 @@ fn unavailable_card_never_starts_a_worker() {
 }
 
 // Run in a separate test process. No synthetic devices or validation bypass
-// exist in the production launcher. Apply the actual GPU filter on top of
-// the baseline Landlock rules, with no device grants on a CPU host.
+// exist in the production launcher. Exercise the GPU Landlock grants and
+// seccomp together with a harmless character inode standing in for the card.
 #[test]
 fn gpu_filter_probe() {
     let exe = std::env::current_exe().unwrap();
@@ -115,10 +115,17 @@ fn gpu_filter_probe() {
         return;
     };
     let root = PathBuf::from(root);
-    let cfg = SandboxConfig::new(exe, root.join("scratch"));
+    let mut cfg = SandboxConfig::new(exe, root.join("scratch"));
+    cfg.gpu_policy = GPU;
     let scratch = Scratch::create(&cfg.scratch_dir).unwrap();
-    let landlock = Landlock::prepare(&cfg, &pin(&cfg.worker_bin).unwrap(), &scratch.root).unwrap();
-    let code = build_seccomp_policy(100, 101, 5, true, GPU);
+    let landlock = Landlock::with_pins(
+        &cfg,
+        &pin(&cfg.worker_bin).unwrap(),
+        &scratch.root,
+        vec![pin(Path::new("/dev/zero")).unwrap()],
+    )
+    .unwrap();
+    let code = build_seccomp_policy(100, 101, landlock.abi, true, GPU);
     let program = libc::sock_fprog {
         len: code.len() as u16,
         filter: code.as_ptr().cast_mut(),
@@ -178,6 +185,11 @@ fn gpu_filter_probe() {
         .write(true)
         .open(root.join("outside"))
         .is_err());
+    assert!(fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/zero")
+        .is_ok());
     assert!(fs::File::open("/dev/null").is_err());
     // The parent owns cleanup; this process cannot remove directories.
     std::mem::forget(scratch);

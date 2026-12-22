@@ -4,6 +4,7 @@ use crate::SandboxConfig;
 use std::{
     fs::{self, File},
     io,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -52,6 +53,22 @@ impl Cgroup {
             fs::write(group.0.join("pids.max"), cfg.max_procs.to_string())?;
         }
         Ok(Some(group))
+    }
+
+    /// A write alone is not evidence of a finite cgroup v2 charge limit.
+    /// Read the kernel value back before allowing CUDA address reservations.
+    pub fn memory_limit(&self) -> io::Result<u64> {
+        let file = File::open(self.0.join("memory.max"))?;
+        // SAFETY: fstatfs initializes stat on success; file remains open.
+        let mut stat = unsafe { std::mem::zeroed() };
+        super::sys(unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) }.into())?;
+        if stat.f_type != libc::CGROUP2_SUPER_MAGIC {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        io::read_to_string(file)?
+            .trim()
+            .parse()
+            .map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
     pub fn membership(&self) -> io::Result<File> {

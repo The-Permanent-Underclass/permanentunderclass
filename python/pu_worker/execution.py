@@ -16,6 +16,24 @@ def vram_fraction(limit, total):
     return limit / total
 
 
+def parse_execution(args):
+    values = {}
+    for i in range(0, len(args), 2):
+        flag = args[i]
+        if flag not in ('--device', '--dtype', '--vram-limit-bytes') or i + 1 == len(args):
+            raise ValueError
+        key = flag[2:].replace('-', '_')
+        value = args[i + 1]
+        if key in values:
+            raise ValueError
+        if key == 'vram_limit_bytes':
+            if not value.isascii() or not value.isdecimal():
+                raise ValueError
+            value = int(value)
+        values[key] = value
+    return Execution(**values)
+
+
 @dataclass(frozen=True)
 class Execution:
     device: str = 'cpu'

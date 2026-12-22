@@ -11,6 +11,7 @@ mod launch;
 mod monitor;
 
 use crate::*;
+pub(crate) use filesystem::pin_devices;
 pub use filesystem::validate_gpu_policy_and_paths;
 pub use filter::build_seccomp_policy;
 use pu_proto::{Frame, ProtoError, ReceivedFrame, SessionQuota};
@@ -58,6 +59,25 @@ impl Supervisor {
     }
 
     pub fn spawn(&self, config: SandboxConfig) -> Result<SandboxedWorker> {
+        self.start(config, launch::Program::Worker)
+    }
+
+    /// Only the installed runtime and device policy enter this short-lived
+    /// process. It has no stage, model paths or permission to run tensor RPCs.
+    pub fn spawn_cuda_probe(&self, mut config: SandboxConfig) -> Result<SandboxedWorker> {
+        if config.python.is_none()
+            || config.gpu_policy == GpuPolicy::Disabled
+            || !config.ro_shard_dirs.is_empty()
+        {
+            return Err(SandboxError::InvalidPolicy);
+        }
+        config.max_wall_ms = config.max_wall_ms.min(30_000);
+        config.max_cpu_secs = config.max_cpu_secs.min(30);
+        config.allowed_opcodes = ClosedOpSet::NONE.with(Opcode::Hello);
+        self.start(config, launch::Program::CudaProbe)
+    }
+
+    fn start(&self, config: SandboxConfig, program: launch::Program) -> Result<SandboxedWorker> {
         config.validate()?;
         let (tx, rx) = mpsc::sync_channel(1);
         let state = Arc::new(State {
@@ -71,7 +91,7 @@ impl Supervisor {
         // alive even when the client moves the handle to another executor.
         let thread = thread::Builder::new()
             .name("pu-watch".into())
-            .spawn(move || monitor::run(config, shared, tx))?;
+            .spawn(move || monitor::run(config, program, shared, tx))?;
         let Ok((pid, status, started)) = rx.recv() else {
             return Err(thread
                 .join()
