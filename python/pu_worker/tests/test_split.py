@@ -7,6 +7,8 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
+import sysconfig
 import time
 
 import pytest
@@ -23,19 +25,23 @@ PROMPT = torch.tensor([[1, 103, 29, 87, 2, 61]])
 
 
 @pytest.fixture(scope='module')
-def store(tmp_path_factory):
+def binaries():
     subprocess.run(['cargo', 'build', '-p', 'pu-shards', '-p', 'pu-supervisor'], cwd=ROOT, check=True)
     metadata = subprocess.check_output(['cargo', 'metadata', '--format-version=1', '--no-deps'], cwd=ROOT)
-    bins = Path(json.loads(metadata)['target_directory']) / 'debug'
-    work = tmp_path_factory.mktemp('hf')
+    return Path(json.loads(metadata)['target_directory']) / 'debug'
+
+
+def llama_store(bins, work, *, is_causal):
     src, store = work / 'hf', work / 'split'
     torch.set_num_threads(1)
     torch.manual_seed(1729)
     cfg = LlamaConfig(hidden_size=64, intermediate_size=128, num_hidden_layers=4,
                       num_attention_heads=4, num_key_value_heads=2, vocab_size=256,
-                      max_position_embeddings=128, rms_norm_eps=1e-6, tie_word_embeddings=False)
+                      max_position_embeddings=128, rms_norm_eps=1e-6, tie_word_embeddings=False,
+                      is_causal=is_causal)
     ref = LlamaForCausalLM(cfg).eval()
     ref.save_pretrained(src)
+    assert json.loads((src / 'config.json').read_bytes())['is_causal'] is is_causal
     manifest = store / 'manifest.json'
     subprocess.run([bins / 'pu-shards', 'split', '--input', src, '--output', store,
                     '--ranges', '0-2,2-4'], check=True)
@@ -43,6 +49,22 @@ def store(tmp_path_factory):
     assert len(json.loads(manifest.read_bytes())['shards']) == 5
     return ref, dict(manifest=manifest, config=src / 'config.json', split=2,
                      supervisor=bins / 'pu-supervisor')
+
+
+@pytest.fixture(scope='module')
+def store(binaries, tmp_path_factory):
+    return llama_store(binaries, tmp_path_factory.mktemp('hf'), is_causal=True)
+
+
+def test_verified_noncausal_checkpoint_never_becomes_ready(binaries, tmp_path):
+    _, args = llama_store(binaries, tmp_path, is_causal=False)
+    result = subprocess.run(
+        [args['supervisor'], args['manifest'], args['config'], str(args['split']),
+         sys.executable, ROOT / 'python/pu_worker', sysconfig.get_path('purelib')],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    assert result.returncode == 1
+    assert result.stdout == b''  # No readiness line, even for a valid verified store.
+    assert result.stderr == b'ERR_SUPERVISOR\n'
 
 
 @pytest.fixture
@@ -75,6 +97,21 @@ def test_prefill_and_eight_cached_decode_steps(client, store):
     assert err.value.code == w.ERR_CAP
     client.free()
     assert (client.active_sessions, client.free_acks) == (0, 3)
+
+
+@torch.inference_mode()
+def test_client_projection_stays_fp32_under_cpu_autocast(client, store):
+    expected = store[0](PROMPT, use_cache=False).logits
+    client.reserve(12)
+    baseline = client.forward(PROMPT)
+    client.rewind(0)
+    with torch.autocast('cpu', dtype=torch.bfloat16):
+        actual = client.forward(PROMPT)
+        assert torch.is_autocast_enabled('cpu')
+    assert actual.dtype == torch.float32
+    assert torch.equal(actual, baseline)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)
+    client.free()
 
 
 def test_batch_rewind_mid_chunk_matches_no_speculation_bit_exact(client):
@@ -197,6 +234,61 @@ def test_prefill_limits_are_checked_before_embedding_or_dispatch(client, monkeyp
     assert client.pos == 0
     client.forward(PROMPT)
     assert client.pos == 6
+
+
+def assert_assignment_closed(client):
+    assert client.session is None and not client.anchors
+    assert client.active_sessions == client.reservations == 0
+    assert client.process.returncode == 0
+    assert all(not Path(f'/proc/{pid}').exists() for pid in client.pids)
+    with pytest.raises(AttemptFailed):
+        client.reserve(16)
+
+
+@pytest.mark.parametrize('operation', [w.RESERVE, w.REWIND, w.FREE])
+def test_control_ack_failure_closes_assignment(client, monkeypatch, operation):
+    if operation != w.RESERVE:
+        client.reserve(16)
+        client.forward(PROMPT)
+    rpc = client._rpc
+    acknowledgements = []
+
+    def fail_after_ack(op, frame):
+        rpc(op, frame)
+        acknowledgements.append((op, client.last_receipt))
+        raise MemoryError
+
+    monkeypatch.setattr(client, '_rpc', fail_after_ack)
+    with pytest.raises(AttemptFailed) as err:
+        if operation == w.RESERVE:
+            client.reserve(16)
+        elif operation == w.REWIND:
+            client.rewind(2)
+        else:
+            client.free()
+    receipt = bytes([0, 3, 2]) if operation == w.FREE else bytes([1, 0, 2])
+    assert acknowledgements == [(operation, receipt)]
+    assert err.value.code == w.ERR_ATTEMPT
+    assert_assignment_closed(client)
+
+
+@pytest.mark.parametrize('target', ['python.pu_worker.client.pack', 'torch.nn.functional.linear'])
+def test_local_failure_after_forward_ack_reaps_assignment(client, monkeypatch, target):
+    client.reserve(16)
+    client.forward(PROMPT)
+    client.last_receipt = None
+    reached = []
+
+    def fail(*args):
+        reached.append(client.last_receipt)
+        raise RuntimeError('local computation failed')
+
+    monkeypatch.setattr(target, fail)
+    with pytest.raises(AttemptFailed) as err:
+        client.forward(torch.tensor([[13]]))
+    assert reached == [bytes([1, 0, 2])]  # Rust had acknowledged the append.
+    assert err.value.code == w.ERR_ATTEMPT
+    assert_assignment_closed(client)
 
 
 @pytest.mark.parametrize('fault', [signal.SIGKILL, signal.SIGSTOP])

@@ -191,7 +191,8 @@ class DecoderStage:
         theta = rope.get('rope_theta', cfg.get('rope_theta', 10000.))
         # Never treat a new state transition or residual mixer as vanilla GQA.
         types = plan['layer_types'] or ()
-        if (cfg['model_type'] not in ('llama', 'qwen2') or self.width != cfg['hidden_size']
+        if (cfg.get('is_causal', True) is not True
+                or cfg['model_type'] not in ('llama', 'qwen2') or self.width != cfg['hidden_size']
                 or any(t not in ('full_attention', 'attention', 'gqa', 'mha') for t in types)
                 or plan['recurrent_bytes'] or plan['has_mla'] or plan['attn_res_blocks']
                 or plan['csa_window_size'] or plan['engram_bytes']

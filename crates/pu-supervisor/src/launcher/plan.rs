@@ -22,6 +22,10 @@ const HISTORY_ROW: u64 = 64;
 #[derive(Deserialize, Serialize)]
 struct DecoderConfig {
     model_type: String,
+    #[serde(default = "default_causal")]
+    is_causal: bool,
+    #[serde(skip_serializing)]
+    text_config: Option<TextConfig>,
     hidden_size: u32,
     intermediate_size: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,6 +39,28 @@ struct DecoderConfig {
     rope_theta: Option<f64>,
     rope_parameters: Option<Rope>,
     rope_scaling: Option<Rope>,
+}
+
+fn default_causal() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct TextConfig {
+    #[serde(default = "default_causal")]
+    is_causal: bool,
+}
+
+impl DecoderConfig {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let cfg: Self = serde_json::from_slice(bytes)?;
+        // Cached prefix rows are immutable. Neither the wrapper nor the text
+        // decoder may require attention to future positions.
+        if !cfg.is_causal || cfg.text_config.as_ref().is_some_and(|t| !t.is_causal) {
+            return Err("noncausal attention".into());
+        }
+        Ok(cfg)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,7 +159,7 @@ fn config(path: &Path, manifest: &ModelManifest) -> Result<(HfModelConfig, Decod
     {
         return Err("layout".into());
     }
-    Ok((hf, serde_json::from_slice(&bytes)?))
+    Ok((hf, DecoderConfig::parse(&bytes)?))
 }
 
 impl Plan {
@@ -243,6 +269,26 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn causal_default_applies_only_to_omitted_flags() {
+        let mut cfg = json!({
+            "model_type": "llama", "hidden_size": 64, "intermediate_size": 128,
+            "max_position_embeddings": 128, "rms_norm_eps": 1e-6,
+        });
+        let parse = |value: &Value| DecoderConfig::parse(&serde_json::to_vec(value).unwrap());
+        assert!(parse(&cfg).unwrap().is_causal);
+        cfg["is_causal"] = json!(true);
+        assert!(parse(&cfg).is_ok());
+        for bad in [json!(false), json!(null), json!(0), json!("true")] {
+            cfg["text_config"] = json!({"is_causal": bad});
+            assert!(parse(&cfg).is_err());
+            cfg["text_config"] = json!({"is_causal": true});
+            cfg["is_causal"] = bad;
+            assert!(parse(&cfg).is_err());
+            cfg["is_causal"] = json!(true);
+        }
+    }
 
     #[test]
     fn hybrid_cache_charges_fixed_and_growing_bytes_for_every_batch_item() {

@@ -4,9 +4,20 @@ from io import BytesIO
 import pytest
 import torch
 
-from python.pu_worker import wire as w
+from python.pu_worker import Rejected, SplitModel, wire as w
 from python.pu_worker.model import RoutedMLP, StateLayout, expand_mx
 from python.pu_worker.worker import Worker
+
+
+@pytest.mark.parametrize('split', ['2', 2.0, True, None, -1, 0, 2**32])
+def test_invalid_split_rejected_before_spawn(split, monkeypatch):
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail('launched supervisor for invalid split')
+
+    monkeypatch.setattr('subprocess.Popen', unexpected_launch)
+    with pytest.raises(Rejected) as err:
+        SplitModel('manifest.json', 'config.json', split)
+    assert err.value.code == w.ERR_INVALID
 
 
 def cut():

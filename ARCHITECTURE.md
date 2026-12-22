@@ -63,7 +63,7 @@ with SplitModel("store/manifest.json", "hf/config.json", k,
     completion = model.generate(text, local_tokenizer, count=8)
 ```
 
-`reserve(max_tokens, batch_size)`, `forward(token_ids)`, `rewind(new_pos)` and `free()` expose the single-flight API. `Rejected` leaves the current cursor unchanged. `AttemptFailed` closes the assignment. See the [local wire contract](docs/PROTOCOL.md#6-local-supervisor--ml-worker-ipc-inv-7).
+`k` must be a positive Python `int` naming a legal cut. `reserve(max_tokens, batch_size)`, `forward(token_ids)`, `rewind(new_pos)` and `free()` expose the single-flight API. `forward` returns FP32 logits even under CPU autocast. `Rejected` leaves the current cursor unchanged. `AttemptFailed` closes the assignment, including when local processing fails after a worker acknowledgement. See the [local wire contract](docs/PROTOCOL.md#6-local-supervisor--ml-worker-ipc-inv-7).
 
 ## Core data flows
 

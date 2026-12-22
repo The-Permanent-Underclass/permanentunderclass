@@ -1,6 +1,6 @@
 """Local client boundary. Only embeddings, positions and anchors leave this process."""
 
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 import json
 from pathlib import Path
 import secrets
@@ -33,12 +33,14 @@ class SplitModel(AbstractContextManager):
     """Single-flight API for a local, trusted caller. Use as a context manager."""
 
     def __init__(self, manifest, config, split, *, supervisor='pu-supervisor', timeout_ms=10000):
+        if type(split) is not int or not 0 < split < 2**32:
+            raise Rejected(w.ERR_INVALID)
         self.timeout_ms = timeout_ms
         self.active_sessions = self.free_acks = self.reservations = 0
         self.session = None
         self.split = split
         self.process = subprocess.Popen(
-            [supervisor, Path(manifest).absolute(), Path(config).absolute(), str(split),
+            [supervisor, Path(manifest).absolute(), Path(config).absolute(), str(self.split),
              sys.executable, Path(__file__).parent.resolve(), sysconfig.get_path('purelib')],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
@@ -60,28 +62,41 @@ class SplitModel(AbstractContextManager):
             self.close()
             raise AttemptFailed(w.ERR_ATTEMPT) from None
 
+    @contextmanager
+    def _transition(self, op, frame):
+        """Keep dispatch and the local cursor update in one failure boundary."""
+        acknowledged = False
+        try:
+            reply = self._rpc(op, frame)
+            acknowledged = True
+            yield reply
+        except BaseException as error:
+            # Only an explicit nonterminal rejection guarantees no remote mutation.
+            if not acknowledged and type(error) is Rejected:
+                raise
+            self.close()
+            if not isinstance(error, Exception):
+                raise  # Preserve process exits and interrupts after cleanup.
+            raise AttemptFailed(w.ERR_ATTEMPT) from None
+
     def _rpc(self, op, frame):
         if self.process.stdin.closed:
             raise AttemptFailed(w.ERR_ATTEMPT)
         request = w.OP.pack(w.OPSET_VERSION, op) + w.encode(frame)
-        try:
-            self.process.stdin.write(request)
-            self.process.stdin.flush()
-            reply = w.receive(self.process.stdout, expected=frame)
-            self.last_receipt = w.read_exact(self.process.stdout, 3)
-            self.active_sessions, self.free_acks, self.reservations = self.last_receipt
-            if reply.kind == w.ERROR:
-                if reply.value == w.ERR_ATTEMPT:
-                    raise AttemptFailed(reply.value)
+        self.process.stdin.write(request)
+        self.process.stdin.flush()
+        reply = w.receive(self.process.stdout, expected=frame)
+        self.last_receipt = w.read_exact(self.process.stdout, 3)
+        self.active_sessions, self.free_acks, self.reservations = self.last_receipt
+        if reply.kind == w.ERROR:
+            if reply.value in (w.ERR_UNSUPPORTED_OP, w.ERR_INVALID, w.ERR_STALE, w.ERR_CAP):
                 raise Rejected(reply.value)
-            if (reply.kind != (w.RESPONSE if op == w.FORWARD else frame.kind)
-                    or reply.meta != frame.meta or reply.value != frame.value
-                    or w.now_ms() >= frame.meta.deadline_ms):
-                raise w.InvalidFrame
-            return reply
-        except (OSError, EOFError, w.InvalidFrame, AttemptFailed):
-            self.close()
-            raise AttemptFailed(w.ERR_ATTEMPT) from None
+            raise AttemptFailed(w.ERR_ATTEMPT)
+        if (reply.kind != (w.RESPONSE if op == w.FORWARD else frame.kind)
+                or reply.meta != frame.meta or reply.value != frame.value
+                or w.now_ms() >= frame.meta.deadline_ms):
+            raise w.InvalidFrame
+        return reply
 
     def _meta(self):
         if self.session is None:
@@ -98,21 +113,21 @@ class SplitModel(AbstractContextManager):
             raise Rejected(w.ERR_INVALID)
         identity = (secrets.token_bytes(16) if nonce is None else nonce, attempt_id, generation)
         meta = w.Meta(*identity, 0, batch_size, w.now_ms() + self.timeout_ms)
-        self._rpc(w.RESERVE, w.Frame(w.KV, meta, max_tokens))
-        self.session, self.pos, self.batch = identity, 0, batch_size
-        self.anchors = [bytes(32)] * (max_tokens + 1)
+        with self._transition(w.RESERVE, w.Frame(w.KV, meta, max_tokens)):
+            self.anchors = [bytes(32)] * (max_tokens + 1)
+            self.session, self.pos, self.batch = identity, 0, batch_size
 
     def rewind(self, new_pos):
         if type(new_pos) is not int or not 0 <= new_pos < 2**32:
             raise Rejected(w.ERR_INVALID)
         meta = self._meta()
-        self._rpc(w.REWIND, w.Frame(w.KV, meta, new_pos))
-        self.session = (meta.nonce, meta.attempt_id, meta.generation + 1)
-        self.pos = new_pos
+        with self._transition(w.REWIND, w.Frame(w.KV, meta, new_pos)):
+            self.session = (meta.nonce, meta.attempt_id, meta.generation + 1)
+            self.pos = new_pos
 
     def free(self):
-        self._rpc(w.FREE, w.Frame(w.CANCEL, self._meta()))
-        self.session, self.anchors = None, []
+        with self._transition(w.FREE, w.Frame(w.CANCEL, self._meta())):
+            self.session, self.anchors = None, []
 
     @torch.inference_mode()
     def forward(self, token_ids):
@@ -137,21 +152,20 @@ class SplitModel(AbstractContextManager):
         hidden = F.embedding(token_ids, self.embed)
         positions = torch.arange(self.pos, end, dtype=torch.int32).expand(batch, -1)
         anchor = self.anchors[self.pos]
-        reply = self._rpc(w.FORWARD, w.Frame(w.REQUEST, meta, hidden=hidden,
-                                             positions=positions, anchor=anchor))
-        for pos in range(self.pos, end):
-            anchor = blake3(anchor + pack('<III', pos, self.split, self.layers)).digest()
-            self.anchors[pos + 1] = anchor
-        if (reply.anchor != anchor or not torch.equal(positions, reply.positions)
-                or reply.hidden.shape != hidden.shape):
-            self.close()
-            raise AttemptFailed(w.ERR_ATTEMPT)
-        logits = F.linear(rms(reply.hidden, self.norm, self.eps), self.head)
-        if not torch.isfinite(logits).all():
-            self.close()
-            raise AttemptFailed(w.ERR_ATTEMPT)
-        self.pos = end
-        return logits
+        frame = w.Frame(w.REQUEST, meta, hidden=hidden, positions=positions, anchor=anchor)
+        with self._transition(w.FORWARD, frame) as reply:
+            for pos in range(self.pos, end):
+                anchor = blake3(anchor + pack('<III', pos, self.split, self.layers)).digest()
+                self.anchors[pos + 1] = anchor
+            if (reply.anchor != anchor or not torch.equal(positions, reply.positions)
+                    or reply.hidden.shape != hidden.shape):
+                raise w.InvalidFrame
+            with torch.autocast('cpu', enabled=False):
+                logits = F.linear(rms(reply.hidden, self.norm, self.eps), self.head)
+            if not torch.isfinite(logits).all():
+                raise w.InvalidFrame
+            self.pos = end
+            return logits
 
     def generate(self, text, tokenizer, count, *, seed=None):
         """Use a local tokenizer. Greedy by default, categorical if seeded."""
