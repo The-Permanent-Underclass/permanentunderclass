@@ -44,6 +44,9 @@ impl Proxy {
     pub fn endpoints(&self) -> (LoopbackProxyAddr, LoopbackProxyAddr) {
         (endpoint(&self.socks), endpoint(&self.control))
     }
+    pub fn socks_port(&self) -> u16 {
+        self.socks.local_addr().unwrap().port()
+    }
     pub fn control_port(&self) -> u16 {
         self.control.local_addr().unwrap().port()
     }

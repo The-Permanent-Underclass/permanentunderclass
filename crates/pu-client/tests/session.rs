@@ -20,7 +20,11 @@ struct Run {
 
 fn run(mut farm: Farm, fault: &str) -> Run {
     let plan = farm.plan();
-    let failed = plan.stages[1].primary.peer_id();
+    let failed = if fault == "replace_audit" {
+        plan.stages[1].verifier.peer_id()
+    } else {
+        plan.stages[1].primary.peer_id()
+    };
     let path = farm.journal();
     let mut session = plan.start(&path, PROMPT, SEED).unwrap();
     let initial = session.snapshot().attempt_id;
@@ -50,7 +54,10 @@ fn run(mut farm: Farm, fault: &str) -> Run {
                     drop(session);
                     let before = fs::read(&path).unwrap();
                     let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
-                    f.write_all(&before[..25]).unwrap();
+                    // Tear a token delta after its header, tag and token,
+                    // not a second genesis record (which is never valid).
+                    let last = offsets[i - 1] as usize;
+                    f.write_all(&before[last..last + 17]).unwrap();
                     f.sync_all().unwrap();
                     drop(f);
                     let journal = CommitJournal::recover(&path).unwrap();
@@ -170,12 +177,58 @@ fn one_bit_activation_fault() {
     assert!(run(Farm::new("tamper", "", false), "tamper") == *control());
 }
 #[test]
+fn malformed_audit_replaces_the_verifier_not_the_primary() {
+    assert!(run(Farm::new("", "replace_audit", false), "replace_audit") == *control());
+}
+#[test]
 fn stale_after_eviction() {
     assert!(run(Farm::new("kill", "late", false), "late") == *control());
 }
 #[test]
 fn torn_restart() {
     assert!(run(Farm::new("", "", false), "restart") == *control());
+}
+
+#[test]
+fn client_killed_with_provisional_row_in_flight() {
+    if let Some(dir) = env::var_os("PU_CLIENT_CHILD") {
+        let dir = std::path::Path::new(&dir);
+        let mut session = child_plan(dir)
+            .start(dir.join("journal"), PROMPT, SEED)
+            .unwrap();
+        for _ in PROMPT.len()..=FAULT_POSITION as usize {
+            session.reveal_token().unwrap();
+        }
+        panic!("held response unexpectedly committed");
+    }
+    let farm = Farm::new("crash_client", "", false);
+    let mut child = farm.spawn_client("client_killed_with_provisional_row_in_flight");
+    let start = Instant::now();
+    while !farm.trace(MIDDLE).contains("held\n") {
+        assert!(child.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        CommitJournal::recover(farm.journal()),
+        Err(ClientError::JournalIo)
+    ));
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+    let journal = CommitJournal::recover(farm.journal()).unwrap();
+    let count = FAULT_POSITION as usize - PROMPT.len();
+    let baseline = control();
+    let snapshot = journal.snapshot();
+    assert!(snapshot.generated_tokens() == &baseline.ids[..count]);
+    assert!(snapshot.kv_anchors == baseline.anchors[count - 1]);
+    assert_eq!(snapshot.sampler_state.draws, count as u64);
+    let mut session = farm.plan().resume(journal).unwrap();
+    for i in count..STEPS {
+        assert!(session.reveal_token().unwrap() == baseline.ids[i]);
+        assert!(session.snapshot().kv_anchors == baseline.anchors[i]);
+    }
+    assert_eq!(session.snapshot().generation, 1);
+    assert!(session.snapshot().generated_tokens() == baseline.ids);
+    assert!(!farm.trace(FINAL).contains("cancel 0"));
 }
 
 #[test]
@@ -265,6 +318,36 @@ fn restart_after_eviction_catches_up_an_unacknowledged_commit() {
     assert!(delivered == baseline.ids);
     assert!(c.snapshot().kv_anchors == *baseline.anchors.last().unwrap());
     assert!(farm.trace(SPARE).contains("reserve 2\nrow 2 0"));
+}
+
+#[test]
+fn rotated_journal_aborts_before_reveal_and_resumes_at_last_commit() {
+    let farm = Farm::new("", "", false);
+    let path = farm.journal();
+    let saved = path.with_extension("saved");
+    let mut session = farm.plan().start(&path, PROMPT, SEED).unwrap();
+    let mut ids = vec![session.reveal_token().unwrap()];
+    let anchors = session.snapshot().kv_anchors.clone();
+    let sampler = session.snapshot().sampler_state;
+    // Both inodes are 0600, same owner, same size and contents; fsync on
+    // either would succeed. Only one is reachable at the recovery path.
+    fs::rename(&path, &saved).unwrap();
+    fs::copy(&saved, &path).unwrap();
+    assert_eq!(session.reveal_token(), Err(ClientError::JournalIo));
+    assert_eq!(session.state(), SessionState::Aborted);
+    assert!(session.snapshot().generated_tokens() == ids);
+    assert!(
+        session.snapshot().kv_anchors == anchors && session.snapshot().sampler_state == sampler
+    );
+    drop(session);
+    assert!(fs::read(&saved).unwrap() == fs::read(&path).unwrap());
+    let journal = CommitJournal::recover(&path).unwrap();
+    let mut session = farm.plan().resume(journal).unwrap();
+    while ids.len() < STEPS {
+        ids.push(session.reveal_token().unwrap());
+    }
+    assert!(ids == control().ids);
+    assert!(farm.trace(FINAL).contains("cancel 0"));
 }
 
 #[test]

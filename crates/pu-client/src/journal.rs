@@ -4,11 +4,11 @@
 //! token or one generation, so storage is linear even for long contexts.
 use crate::{random, ClientError, Result, SamplerState};
 use pu_net::PeerId;
-use rustix::fs::{open, openat, Mode, OFlags};
+use rustix::fs::{fstat, open, openat, statat, AtFlags, FileType, Mode, OFlags, Stat};
 use std::{
+    ffi::OsString,
     fs::File,
     io::{BufReader, Read, Write},
-    os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
 
@@ -17,6 +17,7 @@ mod tests;
 
 const MAGIC: &[u8; 4] = b"PUJ1";
 const GENESIS_FIXED: usize = 16 + 32 + 8 + 32 + 2;
+const DELTA_FIXED: usize = 1 + 4 + 8; // tag, token/generation, draws/attempt
 const MAX_BODY: usize = 64 << 20;
 const HEADER: usize = 12;
 const TRAILER: usize = 4 + 32;
@@ -39,14 +40,41 @@ pub struct Snapshot {
 /// tail repair, resumption and subsequent commits.
 pub struct CommitJournal {
     file: File,
+    binding: Binding,
     chain: [u8; 32],
     state: Snapshot,
     poisoned: bool,
 }
 
+// An exclusive advisory lock alone cannot detect unlink, rotation or a
+// non-cooperating writer. A successful fsync on an orphaned inode is not a
+// recoverable commit. Pin the directory entry and check the append offset.
+struct Binding {
+    directory: File,
+    name: OsString,
+    opened: Stat,
+    offset: u64,
+}
+
+impl Binding {
+    fn check(&self) -> Result<()> {
+        let m = statat(&self.directory, &self.name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| IO)?;
+        if m.st_dev != self.opened.st_dev
+            || m.st_ino != self.opened.st_ino
+            || m.st_nlink != 1
+            || m.st_uid != rustix::process::geteuid().as_raw()
+            || m.st_mode & 0o7777 != 0o600
+            || m.st_size as u64 != self.offset
+        {
+            return Err(IO);
+        }
+        Ok(())
+    }
+}
+
 // Walk by directory descriptor so even a concurrent parent rename cannot
 // redirect an open through a symlink. Sync the *same* directory on creation.
-fn secure_open(path: &Path, create: bool) -> Result<File> {
+fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let directory = flags | OFlags::DIRECTORY | OFlags::RDONLY;
     let mut dir = open(
@@ -68,28 +96,26 @@ fn secure_open(path: &Path, create: bool) -> Result<File> {
     if create {
         flags |= OFlags::CREATE | OFlags::EXCL;
     }
-    let file = File::from(
-        openat(
-            &dir,
-            path.file_name().ok_or(IO)?,
-            flags,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|_| IO)?,
-    );
-    let m = file.metadata().map_err(|_| IO)?;
-    if !m.is_file()
-        || m.mode() & 0o7777 != 0o600
-        || m.uid() != rustix::process::geteuid().as_raw()
-        || m.nlink() != 1
+    let name = path.file_name().ok_or(IO)?;
+    let file = File::from(openat(&dir, name, flags, Mode::from_raw_mode(0o600)).map_err(|_| IO)?);
+    file.try_lock().map_err(|_| IO)?;
+    let opened = fstat(&file).map_err(|_| IO)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || (create && opened.st_size != 0)
     {
         return Err(IO);
     }
-    file.try_lock().map_err(|_| IO)?;
+    let binding = Binding {
+        directory: File::from(dir),
+        name: name.to_owned(),
+        offset: u64::try_from(opened.st_size).map_err(|_| IO)?,
+        opened,
+    };
+    binding.check()?;
     if create {
-        File::from(dir).sync_all().map_err(|_| IO)?;
+        binding.directory.sync_all().map_err(|_| IO)?;
     }
-    Ok(file)
+    Ok((file, binding))
 }
 
 fn digest(previous: &[u8; 32], record: &[u8]) -> [u8; 32] {
@@ -203,8 +229,10 @@ impl CommitJournal {
         data.extend(layers.to_le_bytes());
         data.extend(prompt.iter().flat_map(|x| x.to_le_bytes()));
         let state = Snapshot::genesis(&data)?;
+        let (file, binding) = secure_open(path, true)?;
         let mut journal = Self {
-            file: secure_open(path, true)?,
+            file,
+            binding,
             chain: [0; 32],
             state,
             poisoned: false,
@@ -214,9 +242,9 @@ impl CommitJournal {
     }
 
     pub fn recover(path: impl AsRef<Path>) -> Result<Self> {
-        let file = secure_open(path.as_ref(), false)?;
+        let (file, mut binding) = secure_open(path.as_ref(), false)?;
         let mut reader = BufReader::new(&file);
-        let size = file.metadata().map_err(|_| IO)?.len();
+        let size = binding.offset;
         let mut offset = 0;
         let mut chain = [0; 32];
         let mut state: Option<Snapshot> = None;
@@ -232,10 +260,30 @@ impl CommitJournal {
             {
                 return Err(CORRUPT);
             }
-            let end = HEADER + len as usize;
+            let len = len as usize;
+            let end = HEADER + len;
             let total = end + TRAILER;
-            if size - offset < total as u64 {
-                break;
+            // Reject impossible delta lengths before allocation or tail
+            // repair. A damaged length and complement must not turn intact
+            // commits into a supposedly torn tail.
+            if let Some(prior) = &state {
+                let commit = len == DELTA_FIXED + 32 * prior.kv_anchors.len();
+                let rotation = len == DELTA_FIXED || len == DELTA_FIXED + 32;
+                if !commit && !rotation {
+                    return Err(CORRUPT);
+                }
+                if size - offset < total as u64 {
+                    if size - offset > HEADER as u64 {
+                        let mut tag = [0];
+                        reader.read_exact(&mut tag).map_err(|_| IO)?;
+                        if !(commit && tag == [1] || rotation && tag == [2]) {
+                            return Err(CORRUPT);
+                        }
+                    }
+                    break;
+                }
+            } else if size < total as u64 {
+                return Err(CORRUPT);
             }
             let mut record = vec![0; total];
             record[..HEADER].copy_from_slice(&header);
@@ -255,13 +303,17 @@ impl CommitJournal {
             offset += total as u64;
         }
         let state = state.ok_or(CORRUPT)?;
+        binding.check()?;
         if offset < size {
             file.set_len(offset).map_err(|_| IO)?;
+            binding.offset = offset;
         }
         // Also seal a complete record left in the page cache by a crashed writer.
         file.sync_all().map_err(|_| IO)?;
+        binding.check()?;
         Ok(Self {
             file,
+            binding,
             chain,
             state,
             poisoned: false,
@@ -282,10 +334,13 @@ impl CommitJournal {
         let next = digest(&self.chain, &record);
         record.extend(next);
         self.poisoned = true;
+        self.binding.check()?;
         self.file
             .write_all(&record)
             .and_then(|_| self.file.sync_all())
             .map_err(|_| IO)?;
+        self.binding.offset += record.len() as u64;
+        self.binding.check()?;
         self.chain = next;
         self.poisoned = false;
         Ok(())

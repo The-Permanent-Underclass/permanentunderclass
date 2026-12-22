@@ -36,7 +36,7 @@ fn now_ms() -> u64 {
 fn bounded<T>(
     handles: Vec<CancelHandle>,
     budget: Duration,
-    work: impl FnOnce() -> Rpc<T>,
+    work: impl FnOnce(Instant) -> Rpc<T>,
 ) -> Rpc<T> {
     let end = Instant::now() + budget;
     thread::scope(|scope| {
@@ -52,7 +52,7 @@ fn bounded<T>(
                 }
             })
             .map_err(|_| ClientError::Runtime)?;
-        let result = work();
+        let result = work(end);
         drop(done);
         result
     })
@@ -68,6 +68,20 @@ pub(super) fn current(actual: &SessionMeta, expected: &SessionMeta, now: u64) ->
                 now,
             )
             .is_ok()
+}
+
+// Keep the local monotonic limit independent of both the peer's timestamp
+// and the scheduling of the cancellation thread.
+#[derive(Clone, Copy)]
+struct Expected {
+    meta: SessionMeta,
+    end: Instant,
+}
+
+impl Expected {
+    fn expired(self) -> bool {
+        Instant::now() >= self.end || now_ms() >= self.meta.deadline_ms
+    }
 }
 
 struct Link {
@@ -93,17 +107,20 @@ impl Link {
     fn receive<T>(
         &mut self,
         kind: MsgType,
-        expected: &SessionMeta,
+        expected: Expected,
         consume: impl FnOnce(&Frame) -> Rpc<T>,
     ) -> Rpc<T> {
         let failed = || Fault::Peer(self.peer);
         loop {
-            if now_ms() >= expected.deadline_ms {
+            if expected.expired() {
                 return Err(failed());
             }
             let reply = self.stream.read_frame().map_err(|_| failed())?;
             let meta = reply.session_meta().ok_or_else(failed)?;
-            if !current(meta, expected, now_ms()) {
+            if Instant::now() >= expected.end {
+                return Err(failed());
+            }
+            if !current(meta, &expected.meta, now_ms()) {
                 continue;
             }
             if reply.msg_type() != kind {
@@ -116,7 +133,7 @@ impl Link {
     fn evidence<T>(
         &mut self,
         kind: MsgType,
-        expected: &SessionMeta,
+        expected: Expected,
         consume: impl FnOnce(StepEvidence<'_>) -> Rpc<T>,
     ) -> Rpc<T> {
         let (peer, class) = (self.peer, self.class);
@@ -128,7 +145,7 @@ impl Link {
     }
 
     fn reserve(&mut self, max_tokens: u32, timeout: Duration) -> Rpc<()> {
-        bounded(vec![self.handle()?], timeout, || {
+        bounded(vec![self.handle()?], timeout, |end| {
             let meta = SessionMeta {
                 deadline_ms: now_ms().saturating_add(timeout.as_millis() as u64),
                 ..self.assignment
@@ -136,7 +153,7 @@ impl Link {
             let request = Frame::ReserveKv { meta, max_tokens };
             self.send(&request)?;
             let peer = self.peer;
-            self.receive(MsgType::ReserveKv, &meta, |reply| {
+            self.receive(MsgType::ReserveKv, Expected { meta, end }, |reply| {
                 if *reply != request {
                     return Err(Fault::Peer(peer));
                 }
@@ -151,19 +168,24 @@ impl Link {
 fn verified_layer(
     primary: &mut Link,
     audit: &mut Link,
-    expected: SessionMeta,
+    expected: Expected,
     boundary: Boundary,
     replay_anchor: Option<[u8; 32]>,
     accept: impl FnOnce(&Cut),
 ) -> Rpc<()> {
-    primary.evidence(MsgType::ForwardResp, &expected, |left| {
-        audit.evidence(MsgType::VerifyResp, &expected, |right| {
-            if now_ms() >= expected.deadline_ms {
+    primary.evidence(MsgType::ForwardResp, expected, |left| {
+        if !boundary.accepts(left.cut, expected.meta.seq_pos) {
+            return Err(Fault::Peer(left.peer));
+        }
+        audit.evidence(MsgType::VerifyResp, expected, |right| {
+            // A malformed audit response implicates its own authenticated
+            // stream, not the primary. Do not exhaust honest primaries on it.
+            if !boundary.accepts(right.cut, expected.meta.seq_pos) || expected.expired() {
                 return Err(Fault::Peer(right.peer));
             }
-            if !boundary.accepts(left.cut, expected.seq_pos)
-                || ExactVerifier::verify(&left, &right) != Ok(VerifyVerdict::Match)
+            if ExactVerifier::verify(&left, &right) != Ok(VerifyVerdict::Match)
                 || replay_anchor.is_some_and(|anchor| anchor != left.cut.kv_anchor)
+                || expected.expired()
             {
                 return Err(Fault::Peer(left.peer));
             }
@@ -262,7 +284,7 @@ impl Route {
         let timeout = self.timeout.min(Duration::from_secs(1));
         let deadline_ms = now_ms().saturating_add(timeout.as_millis() as u64);
         let handles = links.iter().filter_map(|l| l.handle().ok()).collect();
-        let _ = bounded(handles, timeout, || {
+        let _ = bounded(handles, timeout, |_| {
             for link in links.iter_mut().rev() {
                 let meta = SessionMeta {
                     seq_pos: position,
@@ -300,7 +322,7 @@ impl Route {
             input = bounded(
                 vec![primary.handle()?, audit.handle()?],
                 self.timeout,
-                || {
+                |end| {
                     let request = Frame::ForwardReq { meta, cut: input };
                     primary.send(&request)?;
                     let Frame::ForwardReq { cut, .. } = request else {
@@ -310,9 +332,12 @@ impl Route {
                     let mut output = None;
                     for layer in pool.layers.clone() {
                         let i = layer as usize;
-                        let expected = SessionMeta {
-                            stage_id: layer,
-                            ..meta
+                        let expected = Expected {
+                            meta: SessionMeta {
+                                stage_id: layer,
+                                ..meta
+                            },
+                            end,
                         };
                         verified_layer(
                             primary,

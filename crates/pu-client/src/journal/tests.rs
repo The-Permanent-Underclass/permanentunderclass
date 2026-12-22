@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
 };
 
 fn create(path: &Path) -> CommitJournal {
@@ -35,6 +35,51 @@ fn private_exclusive_regular_file_only() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
     assert!(CommitJournal::recover(&path).is_err());
     assert!(CommitJournal::recover(dir.path()).is_err());
+}
+
+#[test]
+fn active_writer_rejects_external_append_truncation_link_or_mode_change() {
+    for fault in ["append", "truncate", "link", "chmod"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut journal = create(&path);
+        match fault {
+            "append" => fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"PUJ")
+                .unwrap(),
+            "truncate" => drop(File::create(&path).unwrap()),
+            "link" => fs::hard_link(&path, dir.path().join("alias")).unwrap(),
+            _ => fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap(),
+        }
+        let before = fs::read(&path).unwrap();
+        assert_eq!(journal.commit(7, &[[1; 32]; 2]), Err(IO));
+        assert!(journal.snapshot().generated_tokens().is_empty());
+        assert!(fs::read(&path).unwrap() == before);
+    }
+}
+
+#[test]
+fn every_torn_ban_offset_preserves_the_prior_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut journal = create(&path);
+    journal.commit(7, &[[4; 32]; 2]).unwrap();
+    let old_attempt = journal.snapshot().attempt_id;
+    let prior = fs::read(&path).unwrap();
+    journal.rotate(Some([3; 32])).unwrap();
+    drop(journal);
+    let full = fs::read(&path).unwrap();
+    for end in prior.len()..full.len() {
+        fs::write(&path, &full[..end]).unwrap();
+        let journal = CommitJournal::recover(&path).unwrap();
+        let s = journal.snapshot();
+        assert!(s.generation == 0 && s.attempt_id == old_attempt);
+        assert!(s.banned_peers.is_empty() && s.generated_tokens() == [7]);
+        assert!(fs::read(&path).unwrap() == prior);
+    }
 }
 
 #[test]
@@ -107,6 +152,16 @@ fn bad_crc_bad_chain_corrupt_length_and_splice_are_not_torn_tails() {
         bad[pos] ^= 1;
         reject(&bad);
     }
+    // Neither a consistent but impossible size nor a rotation relabeled as
+    // a torn commit may cause truncation of an intact record.
+    let mut bad = bytes.clone();
+    let len = MAX_BODY as u32;
+    bad[genesis + 4..genesis + 8].copy_from_slice(&len.to_le_bytes());
+    bad[genesis + 8..genesis + HEADER].copy_from_slice(&(!len).to_le_bytes());
+    reject(&bad);
+    let mut bad = bytes[..first + HEADER + 1].to_vec();
+    bad[first + HEADER] = 2;
+    reject(&bad);
     // A valid chain with an invalid CRC still fails, and vice versa.
     let chain_start = bytes.len() - 32;
     let crc_start = chain_start - 4;

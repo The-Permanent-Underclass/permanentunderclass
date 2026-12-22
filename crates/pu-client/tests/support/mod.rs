@@ -97,11 +97,17 @@ pub fn worker() {
                             && active.stage_id == meta.stage_id
                     );
                     let audit = matches!(*frame, Frame::VerifyReq { .. });
-                    assert_eq!(audit, index % 2 == 1);
+                    assert_eq!(audit, index % 2 == 1 || fault == "replace_audit");
                     writeln!(trace, "row {} {}", meta.generation, meta.seq_pos).unwrap();
                     let inject = meta.generation == 0 && meta.seq_pos == FAULT_POSITION;
                     if inject && fault == "kill" {
                         std::process::exit(17);
+                    }
+                    if inject && fault == "crash_client" {
+                        // Hold the response until the parent kills the client.
+                        // Reading again observes EOF without a graceful Cancel.
+                        writeln!(trace, "held").unwrap();
+                        continue;
                     }
                     if inject && fault == "silent" {
                         thread::sleep(Duration::from_secs(20));
@@ -110,6 +116,9 @@ pub fn worker() {
                     let mut outputs = stage.forward(cut, meta.seq_pos);
                     if inject && fault == "tamper" {
                         outputs[0].hidden_states.data[0] ^= 1;
+                    }
+                    if inject && fault == "wrong_position" {
+                        outputs[0].position_ids.data[0] ^= 1;
                     }
                     if fault == "fork" && meta.generation == 1 && meta.seq_pos + 1 == FAULT_POSITION
                     {
@@ -120,16 +129,40 @@ pub fn worker() {
                         assert!(old != meta.attempt_id);
                         // Even rebinding a poisoned old response to the new
                         // authenticated stream must not reach verification.
-                        let mut stale = Stage::new(span.clone()).forward(cut, 0).remove(0);
-                        stale.hidden_states.data[0] ^= 1;
-                        replies.push(Frame::ForwardResp {
-                            meta: SessionMeta {
+                        for stale_meta in [
+                            SessionMeta {
                                 attempt_id: old,
                                 generation: 0,
                                 ..*meta
                             },
-                            cut: stale,
-                        });
+                            SessionMeta {
+                                attempt_id: old,
+                                ..*meta
+                            },
+                            SessionMeta {
+                                generation: 0,
+                                ..*meta
+                            },
+                            SessionMeta {
+                                deadline_ms: 1,
+                                ..*meta
+                            },
+                            SessionMeta {
+                                seq_pos: 1,
+                                ..*meta
+                            },
+                            SessionMeta {
+                                stage_id: span.end,
+                                ..*meta
+                            },
+                        ] {
+                            let mut stale = Stage::new(span.clone()).forward(cut, 0).remove(0);
+                            stale.hidden_states.data[0] ^= 1;
+                            replies.push(Frame::ForwardResp {
+                                meta: stale_meta,
+                                cut: stale,
+                            });
+                        }
                         writeln!(trace, "late").unwrap();
                     }
                     for (layer, cut) in span.clone().zip(outputs) {
@@ -214,6 +247,9 @@ impl Farm {
                             MIDDLE => middle,
                             SPARE => spare,
                             audit if audit == MIDDLE + 1 && spare == "fork" => "fork",
+                            audit if audit == MIDDLE + 1 && spare == "replace_audit" => {
+                                "wrong_position"
+                            }
                             _ => "",
                         },
                     )
@@ -288,40 +324,89 @@ impl Farm {
     pub fn journal(&self) -> PathBuf {
         self.dir.path().join("journal")
     }
-    pub fn plan(&self) -> Plan<ClientModel> {
-        let donor = |i: usize| Donor {
-            address: self.addresses[i].clone(),
-            class: ArithmeticClass {
-                backend_vendor: VendorId::CpuRef,
-                dtype: DType::FP32,
-                weight_quant: WeightQuant::None,
-                kernel_abi_version: 1,
-                deterministic_flags: 1,
-            },
-            storage_bytes: 1 << 20,
-            available_memory: 1 << 20,
-        };
-        let stages = SPANS
-            .into_iter()
-            .enumerate()
-            .map(|(i, layers)| StagePool {
-                layers,
-                primary: donor(2 * i),
-                verifier: donor(2 * i + 1),
-                standbys: if i == 1 { vec![donor(SPARE)] } else { vec![] },
-            })
-            .collect();
-        Plan {
-            model: ClientModel::new(),
-            stages,
-            tier: Tier::NetworkAnonymous,
-            dialer: TorDialer::new(self.backend.clone(), self.client.clone()),
-            rpc_timeout: if self.proxy.is_some() {
-                Duration::from_millis(900)
-            } else {
-                Duration::from_secs(30)
-            },
+    pub fn spawn_client(&self, test: &str) -> Process {
+        let proxy = self.proxy.as_ref().unwrap();
+        self.client.save(&self.dir.path().join("identity")).unwrap();
+        let mut child = Process(
+            Command::new(env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env("PU_CLIENT_CHILD", self.dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut pipe = child.0.stdin.take().unwrap();
+        pipe.write_all(&proxy.socks_port().to_le_bytes()).unwrap();
+        pipe.write_all(&proxy.control_port().to_le_bytes()).unwrap();
+        for addr in &self.addresses {
+            pipe.write_all(&addr.ed25519_pubkey()).unwrap();
         }
+        child
+    }
+
+    pub fn plan(&self) -> Plan<ClientModel> {
+        let dialer = TorDialer::new(self.backend.clone(), self.client.clone());
+        let timeout = if self.proxy.is_some() {
+            Duration::from_millis(900)
+        } else {
+            Duration::from_secs(30)
+        };
+        test_plan(&self.addresses, dialer, timeout)
+    }
+}
+
+pub fn child_plan(dir: &std::path::Path) -> Plan<ClientModel> {
+    let mut pipe = io::stdin().lock();
+    let mut endpoint = || LoopbackProxyAddr::new(u16::from_le_bytes(read(&mut pipe))).unwrap();
+    let cfg = TorConfig::new(endpoint(), endpoint(), GuardPolicy::PolicyA).unwrap();
+    let backend = CTorBackend::new(cfg, &[0; 32]);
+    let key = dir.join("identity");
+    let client = NodeIdentity::load(&key).unwrap();
+    fs::remove_file(key).unwrap();
+    let addresses = (0..=SPARE)
+        .map(|_| OnionV3Addr::from_public_key(read(&mut pipe), PORT).unwrap())
+        .collect::<Vec<_>>();
+    test_plan(
+        &addresses,
+        TorDialer::new(Arc::new(backend), client),
+        Duration::from_secs(30),
+    )
+}
+
+fn test_plan(
+    addresses: &[OnionV3Addr],
+    dialer: TorDialer,
+    rpc_timeout: Duration,
+) -> Plan<ClientModel> {
+    let donor = |i: usize| Donor {
+        address: addresses[i].clone(),
+        class: ArithmeticClass {
+            backend_vendor: VendorId::CpuRef,
+            dtype: DType::FP32,
+            weight_quant: WeightQuant::None,
+            kernel_abi_version: 1,
+            deterministic_flags: 1,
+        },
+        storage_bytes: 1 << 20,
+        available_memory: 1 << 20,
+    };
+    let stages = SPANS
+        .into_iter()
+        .enumerate()
+        .map(|(i, layers)| StagePool {
+            layers,
+            primary: donor(2 * i),
+            verifier: donor(2 * i + 1),
+            standbys: if i == 1 { vec![donor(SPARE)] } else { vec![] },
+        })
+        .collect();
+    Plan {
+        model: ClientModel::new(),
+        stages,
+        tier: Tier::NetworkAnonymous,
+        dialer,
+        rpc_timeout,
     }
 }
 
