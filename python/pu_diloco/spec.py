@@ -91,6 +91,14 @@ class ReplayAuditError(DiLoCoError):
     """Worker update failed deterministic replay audit beyond numerical tolerance (S9)."""
 
 
+class AuditConfigurationError(ValidationError):
+    """Verified parent model configuration is missing or inconsistent for replay audit."""
+
+
+class ResourceLimitError(ValidationError):
+    """Local host batch, token, memory, or step/time admission cap was exceeded (INV-7)."""
+
+
 class CheckpointIntegrityError(DiLoCoError):
     """Checkpoint failed BLAKE3 digest or manifest integrity verification (S2/INV-2)."""
 
@@ -126,6 +134,163 @@ def _require_finite_float(
             op = "<" if max_exclusive else "<="
             raise ValidationError(f"{name} must be {op} {max_value}, got {fval}")
     return fval
+
+
+@dataclass(frozen=True)
+class ExecutionLimits:
+    """Local host admission caps enforced before training, evaluation, or replay allocations (INV-7)."""
+
+    max_batch_size: int = 256
+    max_seq_len: int = 2048
+    max_tokens_per_step: int = 32_768
+    max_inner_steps_H: int = 1024
+    max_total_tokens_per_round: int = 4_194_304
+    max_attention_bytes: int = 128 * 1024 * 1024
+    max_activation_bytes: int = 256 * 1024 * 1024
+    max_shard_bytes: int = 64 * 1024 * 1024
+    max_wall_time_s: float = 300.0
+
+    def __post_init__(self) -> None:
+        _require_strict_int(self.max_batch_size, "max_batch_size", min_value=1)
+        _require_strict_int(self.max_seq_len, "max_seq_len", min_value=2)
+        _require_strict_int(self.max_tokens_per_step, "max_tokens_per_step", min_value=2)
+        _require_strict_int(self.max_inner_steps_H, "max_inner_steps_H", min_value=1)
+        _require_strict_int(
+            self.max_total_tokens_per_round, "max_total_tokens_per_round", min_value=2
+        )
+        _require_strict_int(self.max_attention_bytes, "max_attention_bytes", min_value=1)
+        _require_strict_int(self.max_activation_bytes, "max_activation_bytes", min_value=1)
+        _require_strict_int(self.max_shard_bytes, "max_shard_bytes", min_value=1)
+        _require_finite_float(
+            self.max_wall_time_s, "max_wall_time_s", min_value=0.0, min_exclusive=True
+        )
+
+
+DEFAULT_EXECUTION_LIMITS = ExecutionLimits()
+
+
+def validate_batch_limits(
+    *,
+    batch_size: int,
+    seq_len: int,
+    limits: ExecutionLimits | None = None,
+) -> None:
+    """Validate batch_size, seq_len, and per-step token/index budget before any allocation."""
+    lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
+    if not isinstance(lim, ExecutionLimits):
+        raise ValidationError("execution_limits must be an ExecutionLimits instance")
+    _require_strict_int(batch_size, "batch_size", min_value=1)
+    _require_strict_int(seq_len, "seq_len", min_value=2)
+
+    if batch_size > lim.max_batch_size:
+        raise ResourceLimitError(
+            f"batch_size ({batch_size}) exceeds local max_batch_size ({lim.max_batch_size})"
+        )
+    if seq_len > lim.max_seq_len:
+        raise ResourceLimitError(
+            f"seq_len ({seq_len}) exceeds local max_seq_len ({lim.max_seq_len})"
+        )
+    tokens_per_step = batch_size * seq_len
+    if tokens_per_step > lim.max_tokens_per_step:
+        raise ResourceLimitError(
+            f"tokens_per_step ({tokens_per_step}) exceeds local max_tokens_per_step "
+            f"({lim.max_tokens_per_step})"
+        )
+    # idx_x, idx_y, bx, by int64 buffers (4 * B * T * 8 bytes)
+    index_bytes = 4 * tokens_per_step * 8
+    if index_bytes > lim.max_activation_bytes:
+        raise ResourceLimitError(
+            f"batch index/token buffer bytes ({index_bytes}) exceed local "
+            f"max_activation_bytes ({lim.max_activation_bytes})"
+        )
+
+
+def validate_eval_limits(
+    *,
+    seq_len: int,
+    batch_size: int,
+    n_heads: int,
+    vocab_size: int,
+    max_model_seq_len: int,
+    limits: ExecutionLimits | None = None,
+) -> None:
+    """Validate local memory and token caps for evaluation before constructing models or batches."""
+    lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
+    validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=lim)
+    if seq_len > max_model_seq_len:
+        raise ValidationError(
+            f"seq_len ({seq_len}) exceeds model_config.max_seq_len ({max_model_seq_len})"
+        )
+    # Two [B, H, T, T] FP32 tensors (scores + softmax weights)
+    attn_bytes = 2 * batch_size * n_heads * seq_len * seq_len * 4
+    if attn_bytes > lim.max_attention_bytes:
+        raise ResourceLimitError(
+            f"attention memory ({attn_bytes} bytes) exceeds local max_attention_bytes "
+            f"({lim.max_attention_bytes} bytes)"
+        )
+    tokens_per_step = batch_size * seq_len
+    index_bytes = 4 * tokens_per_step * 8
+    logits_bytes = tokens_per_step * vocab_size * 4
+    total_act_bytes = index_bytes + attn_bytes + logits_bytes
+    if total_act_bytes > lim.max_activation_bytes:
+        raise ResourceLimitError(
+            f"estimated activation memory ({total_act_bytes} bytes) exceeds local "
+            f"max_activation_bytes ({lim.max_activation_bytes} bytes)"
+        )
+
+
+def validate_round_spec_limits(
+    round_spec: RoundSpec,
+    *,
+    limits: ExecutionLimits | None = None,
+    shard_len_bytes: int | None = None,
+) -> None:
+    """Validate model-independent local host caps on RoundSpec before checkpoint load or allocation."""
+    lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
+    inner_cfg = round_spec.inner_optimizer_config
+    batch_size = int(inner_cfg["batch_size"])
+    seq_len = int(inner_cfg["seq_len"])
+    steps_h = int(round_spec.inner_steps_H)
+
+    validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=lim)
+    if steps_h > lim.max_inner_steps_H:
+        raise ResourceLimitError(
+            f"inner_steps_H ({steps_h}) exceeds local max_inner_steps_H ({lim.max_inner_steps_H})"
+        )
+    total_tokens = batch_size * seq_len * steps_h
+    if total_tokens > lim.max_total_tokens_per_round:
+        raise ResourceLimitError(
+            f"total_tokens_per_round ({total_tokens}) exceeds local "
+            f"max_total_tokens_per_round ({lim.max_total_tokens_per_round})"
+        )
+    if shard_len_bytes is not None and shard_len_bytes > lim.max_shard_bytes:
+        raise ResourceLimitError(
+            f"shard_bytes length ({shard_len_bytes}) exceeds local max_shard_bytes "
+            f"({lim.max_shard_bytes})"
+        )
+
+
+def validate_execution_limits(
+    round_spec: RoundSpec,
+    *,
+    n_heads: int,
+    vocab_size: int,
+    max_model_seq_len: int,
+    limits: ExecutionLimits | None = None,
+    shard_len_bytes: int | None = None,
+) -> None:
+    """Validate full local host batch, token, attention-memory, and step caps before allocation."""
+    lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
+    validate_round_spec_limits(round_spec, limits=lim, shard_len_bytes=shard_len_bytes)
+    inner_cfg = round_spec.inner_optimizer_config
+    validate_eval_limits(
+        seq_len=int(inner_cfg["seq_len"]),
+        batch_size=int(inner_cfg["batch_size"]),
+        n_heads=n_heads,
+        vocab_size=vocab_size,
+        max_model_seq_len=max_model_seq_len,
+        limits=lim,
+    )
 
 
 def _freeze_config_value(value: Any, path: str) -> Any:
@@ -206,6 +371,51 @@ def default_outer_optimizer_config(
     }
 
 
+_MODEL_CONFIG_KEYS = frozenset(
+    {
+        "vocab_size",
+        "d_model",
+        "n_heads",
+        "n_layers",
+        "d_ff",
+        "max_seq_len",
+        "rope_theta",
+        "rms_norm_eps",
+    }
+)
+
+
+def _validate_and_freeze_model_config(raw_cfg: Mapping[str, Any]) -> Mapping[str, Any]:
+    if not isinstance(raw_cfg, Mapping):
+        raise ValidationError("RoundSpec.model_config must be a mapping")
+    frozen = _freeze_config_value(raw_cfg, "model_config")
+    keys = set(frozen.keys())
+    if keys != _MODEL_CONFIG_KEYS:
+        missing = sorted(_MODEL_CONFIG_KEYS - keys)
+        extra = sorted(keys - _MODEL_CONFIG_KEYS)
+        raise ValidationError(
+            f"RoundSpec.model_config keys mismatch: missing={missing}, extra={extra}"
+        )
+    vocab_size = _require_strict_int(frozen["vocab_size"], "model_config.vocab_size", min_value=2)
+    d_model = _require_strict_int(frozen["d_model"], "model_config.d_model", min_value=8)
+    n_heads = _require_strict_int(frozen["n_heads"], "model_config.n_heads", min_value=1)
+    _require_strict_int(frozen["n_layers"], "model_config.n_layers", min_value=1)
+    _require_strict_int(frozen["d_ff"], "model_config.d_ff", min_value=8)
+    _require_strict_int(frozen["max_seq_len"], "model_config.max_seq_len", min_value=4)
+    if d_model % n_heads != 0:
+        raise ValidationError("model_config.d_model must be divisible by n_heads")
+    if (d_model // n_heads) % 2 != 0:
+        raise ValidationError("model_config head_dim (d_model // n_heads) must be even for RoPE")
+    _require_finite_float(
+        frozen["rope_theta"], "model_config.rope_theta", min_value=0.0, min_exclusive=True
+    )
+    _require_finite_float(
+        frozen["rms_norm_eps"], "model_config.rms_norm_eps", min_value=0.0, min_exclusive=True
+    )
+    _ = vocab_size
+    return frozen
+
+
 @dataclass(frozen=True)
 class RoundSpec:
     """Cryptographically pinned, deeply immutable specification for one DiLoCo outer round (INV-6)."""
@@ -221,6 +431,7 @@ class RoundSpec:
     eval_shard_digest: str
     deadline_epoch_ms: int
     worker_roster: tuple[str, ...] = ()
+    model_config: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id:
@@ -360,8 +571,12 @@ class RoundSpec:
             raise ValidationError("norm_high_mult must be > norm_low_mult")
         object.__setattr__(self, "outer_optimizer_config", frozen_outer)
 
+        if self.model_config is not None:
+            frozen_mc = _validate_and_freeze_model_config(self.model_config)
+            object.__setattr__(self, "model_config", frozen_mc)
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "run_id": self.run_id,
             "round_id": self.round_id,
             "parent_checkpoint_digest": self.parent_checkpoint_digest,
@@ -374,6 +589,9 @@ class RoundSpec:
             "deadline_epoch_ms": self.deadline_epoch_ms,
             "worker_roster": list(self.worker_roster),
         }
+        if self.model_config is not None:
+            out["model_config"] = _thaw_config_value(self.model_config)
+        return out
 
     def to_canonical_bytes(self) -> bytes:
         return canonical_json_bytes(self.to_dict())
@@ -418,6 +636,7 @@ class RoundSpec:
             eval_shard_digest=data["eval_shard_digest"],
             deadline_epoch_ms=data["deadline_epoch_ms"],
             worker_roster=tuple(roster_raw),
+            model_config=data.get("model_config"),
         )
 
     @classmethod
@@ -430,17 +649,18 @@ class RoundSpec:
 
     def hyperparams_hash(self) -> bytes:
         """32-byte BLAKE3 hash over all round hyperparameters, roster, and pinned eval/seed config."""
-        payload = canonical_json_bytes(
-            {
-                "run_id": self.run_id,
-                "shard_assignment_seed": self.shard_assignment_seed.hex(),
-                "inner_steps_H": self.inner_steps_H,
-                "inner_optimizer_config": _thaw_config_value(self.inner_optimizer_config),
-                "outer_optimizer_config": _thaw_config_value(self.outer_optimizer_config),
-                "eval_shard_digest": self.eval_shard_digest,
-                "worker_roster": list(self.worker_roster),
-            }
-        )
+        hp: dict[str, Any] = {
+            "run_id": self.run_id,
+            "shard_assignment_seed": self.shard_assignment_seed.hex(),
+            "inner_steps_H": self.inner_steps_H,
+            "inner_optimizer_config": _thaw_config_value(self.inner_optimizer_config),
+            "outer_optimizer_config": _thaw_config_value(self.outer_optimizer_config),
+            "eval_shard_digest": self.eval_shard_digest,
+            "worker_roster": list(self.worker_roster),
+        }
+        if self.model_config is not None:
+            hp["model_config"] = _thaw_config_value(self.model_config)
+        payload = canonical_json_bytes(hp)
         return blake3_digest(payload)
 
     def lineage_hash(self) -> str:

@@ -11,7 +11,17 @@ from pu_diloco.checkpoint import CheckpointStore
 from pu_diloco.compression import CompressedDelta, compress_delta
 from pu_diloco.corpus import PublicCorpus
 from pu_diloco.model import ModelConfig, TinyCausalLM, load_parameter_state
-from pu_diloco.spec import Commitment, RoundSpec, ValidationError
+from pu_diloco.spec import (
+    DEFAULT_EXECUTION_LIMITS,
+    Commitment,
+    ExecutionLimits,
+    ResourceLimitError,
+    RoundSpec,
+    ValidationError,
+    validate_batch_limits,
+    validate_execution_limits,
+    validate_round_spec_limits,
+)
 
 
 def sample_deterministic_batch(
@@ -20,8 +30,14 @@ def sample_deterministic_batch(
     batch_size: int,
     seq_len: int,
     generator: torch.Generator,
+    execution_limits: ExecutionLimits | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample a deterministic (input_ids, targets) mini-batch from a 1D byte tensor."""
+    validate_batch_limits(
+        batch_size=batch_size,
+        seq_len=seq_len,
+        limits=execution_limits,
+    )
     max_start = shard_tensor.numel() - seq_len - 1
     if max_start < 0:
         raise ValidationError(
@@ -42,12 +58,23 @@ def run_local_inner_steps(
     shard_bytes: bytes,
     worker_seed: int,
     device: str | torch.device = "cpu",
+    execution_limits: ExecutionLimits | None = None,
 ) -> tuple[dict[str, torch.Tensor], float]:
     """Execute ``H`` deterministic local AdamW steps from ``theta_parent`` -> ``theta_local``.
 
     Returns:
         ``(delta, mean_local_loss)`` where ``delta[k] = theta_parent[k] - theta_local[k]``.
     """
+    limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    validate_execution_limits(
+        round_spec,
+        n_heads=model_config.n_heads,
+        vocab_size=model_config.vocab_size,
+        max_model_seq_len=model_config.max_seq_len,
+        limits=limits,
+        shard_len_bytes=len(shard_bytes),
+    )
+
     inner_cfg = round_spec.inner_optimizer_config
     lr = float(inner_cfg["lr"])
     weight_decay = float(inner_cfg["weight_decay"])
@@ -61,6 +88,7 @@ def run_local_inner_steps(
             f"Worker slice too short ({len(shard_bytes)} bytes) for seq_len={seq_len}"
         )
 
+    t_start = time.monotonic()
     model = TinyCausalLM(model_config).to(device)
     load_parameter_state(model, parent_weights, device=device)
     model.train()
@@ -76,12 +104,19 @@ def run_local_inner_steps(
     generator.manual_seed(int(worker_seed))
 
     total_loss = 0.0
-    for _ in range(steps_h):
+    for step_idx in range(steps_h):
+        elapsed = time.monotonic() - t_start
+        if elapsed > limits.max_wall_time_s:
+            raise ResourceLimitError(
+                f"Local training exceeded max_wall_time_s ({elapsed:.3f}s > "
+                f"{limits.max_wall_time_s:.3f}s) at step {step_idx}/{steps_h}"
+            )
         bx, by = sample_deterministic_batch(
             shard_tensor,
             batch_size=batch_size,
             seq_len=seq_len,
             generator=generator,
+            execution_limits=limits,
         )
         bx = bx.to(device)
         by = by.to(device)
@@ -125,13 +160,19 @@ class DiLoCoWorker:
         corpus: PublicCorpus,
         *,
         device: str | torch.device = "cpu",
+        execution_limits: ExecutionLimits | None = None,
     ) -> None:
         if not worker_id:
             raise ValidationError("worker_id must be non-empty")
+        if execution_limits is not None and not isinstance(execution_limits, ExecutionLimits):
+            raise ValidationError("execution_limits must be an ExecutionLimits instance")
         self.worker_id = worker_id
         self.checkpoint_store = checkpoint_store
         self.corpus = corpus
         self.device = device
+        self.execution_limits = (
+            execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+        )
 
     def compute_round_update(
         self,
@@ -140,7 +181,13 @@ class DiLoCoWorker:
         *,
         worker_seed: int | None = None,
     ) -> WorkerPreparedRound:
-        """Verify pinned manifests/assignment/checkpoint, run H inner steps, compress delta, and commit."""
+        """Verify local limits, pinned manifests/assignment/checkpoint, run H inner steps, and commit."""
+        # Enforce local admission limits BEFORE loading parent checkpoint or allocating tensors.
+        validate_round_spec_limits(
+            round_spec,
+            limits=self.execution_limits,
+            shard_len_bytes=(len(assigned_slice) if assigned_slice is not None else None),
+        )
         assignment = self.corpus.verify_worker_assignment(
             round_spec,
             self.worker_id,
@@ -156,6 +203,21 @@ class DiLoCoWorker:
                 f"parent checkpoint round_id ({parent_ckpt.manifest.round_id})"
             )
         model_config = ModelConfig.from_dict(parent_ckpt.manifest.model_config)
+        if round_spec.model_config is not None:
+            spec_cfg = ModelConfig.from_dict(dict(round_spec.model_config))
+            if spec_cfg != model_config:
+                raise ValidationError(
+                    f"RoundSpec.model_config ({spec_cfg}) does not match parent checkpoint "
+                    f"model_config ({model_config})"
+                )
+        validate_execution_limits(
+            round_spec,
+            n_heads=model_config.n_heads,
+            vocab_size=model_config.vocab_size,
+            max_model_seq_len=model_config.max_seq_len,
+            limits=self.execution_limits,
+            shard_len_bytes=len(assignment.slice_bytes),
+        )
 
         delta, local_loss = run_local_inner_steps(
             round_spec=round_spec,
@@ -164,6 +226,7 @@ class DiLoCoWorker:
             shard_bytes=assignment.slice_bytes,
             worker_seed=assignment.worker_seed,
             device=self.device,
+            execution_limits=self.execution_limits,
         )
 
         codec = str(round_spec.outer_optimizer_config["compression"])

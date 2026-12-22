@@ -10,6 +10,7 @@ import secrets
 import shutil
 import stat
 import struct
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from pu_diloco.hash_utils import (
     canonical_json_bytes,
     validate_hex_digest,
 )
-from pu_diloco.model import ModelConfig
+from pu_diloco.model import ModelConfig, ModelStateDict
 from pu_diloco.spec import (
     GENESIS_DIGEST,
     CheckpointIntegrityError,
@@ -226,15 +227,65 @@ def safe_unlink_direct_child(parent_dir: Path, child_name: str) -> None:
         os.close(dir_fd)
 
 
-def _fsync_dir(path: Path) -> None:
+_VERIFIED_CONFIG_LOCK = threading.Lock()
+_VERIFIED_CONFIG_MAX_ENTRIES = 1024
+_VERIFIED_CHECKPOINT_CONFIGS: dict[str, tuple[str, str, ModelConfig]] = {}
+
+
+def register_verified_checkpoint_config(
+    checkpoint_digest: str,
+    weights_digest: str,
+    weights_format: str,
+    model_config: ModelConfig,
+) -> None:
+    """Record a cryptographically verified (checkpoint_digest -> weights_digest, fmt, ModelConfig) entry."""
+    with _VERIFIED_CONFIG_LOCK:
+        if (
+            len(_VERIFIED_CHECKPOINT_CONFIGS) >= _VERIFIED_CONFIG_MAX_ENTRIES
+            and checkpoint_digest not in _VERIFIED_CHECKPOINT_CONFIGS
+        ):
+            oldest = next(iter(_VERIFIED_CHECKPOINT_CONFIGS))
+            del _VERIFIED_CHECKPOINT_CONFIGS[oldest]
+        _VERIFIED_CHECKPOINT_CONFIGS[checkpoint_digest] = (
+            weights_digest,
+            weights_format,
+            model_config,
+        )
+
+
+def lookup_verified_checkpoint_config(
+    checkpoint_digest: str,
+    parent_state: dict[str, torch.Tensor],
+) -> ModelConfig | None:
+    """Resolve verified ModelConfig by content-addressed checkpoint digest + weights digest check."""
+    with _VERIFIED_CONFIG_LOCK:
+        entry = _VERIFIED_CHECKPOINT_CONFIGS.get(checkpoint_digest)
+    if entry is None:
+        return None
+    weights_digest, weights_format, cfg = entry
+    expected_shapes = cfg.expected_parameter_shapes()
+    if set(parent_state.keys()) != set(expected_shapes.keys()):
+        return None
+    for name, exp_shape in expected_shapes.items():
+        if tuple(int(d) for d in parent_state[name].shape) != exp_shape:
+            return None
     try:
-        fd = os.open(str(path), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-    except OSError:
-        return
+        raw, _ = serialize_tensors(
+            parent_state,
+            use_safetensors=(weights_format == "safetensors"),
+        )
+    except Exception:
+        return None
+    if blake3_hex(raw) != weights_digest:
+        return None
+    return cfg
+
+
+def _fsync_dir(path: Path) -> None:
+    """Durably sync a store directory descriptor, propagating any OS/I/O durability error."""
+    fd = os.open(str(path), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
     try:
         os.fsync(fd)
-    except OSError:
-        pass
     finally:
         os.close(fd)
 
@@ -341,6 +392,50 @@ def _normalize_finite_loss(val_loss: Any, label: str = "val_loss") -> float:
     return 0.0 if fval == 0.0 else fval
 
 
+def _normalize_optional_eval_context(
+    *,
+    parent_val_loss: Any = None,
+    eval_shard_digest: Any = None,
+    eval_seq_len: Any = None,
+    eval_batch_size: Any = None,
+    error_cls: type[Exception] = ValidationError,
+) -> tuple[float | None, str | None, int | None, int | None]:
+    norm_parent_loss: float | None = None
+    if parent_val_loss is not None:
+        try:
+            norm_parent_loss = _normalize_finite_loss(parent_val_loss, "parent_val_loss")
+        except ValidationError as exc:
+            raise error_cls(str(exc)) from exc
+
+    norm_eval_digest: str | None = None
+    if eval_shard_digest is not None:
+        if not isinstance(eval_shard_digest, str):
+            raise error_cls(f"eval_shard_digest must be a string, got {eval_shard_digest!r}")
+        try:
+            validate_hex_digest(eval_shard_digest, "eval_shard_digest")
+        except ValueError as exc:
+            raise error_cls(str(exc)) from exc
+        norm_eval_digest = eval_shard_digest
+
+    norm_seq_len: int | None = None
+    if eval_seq_len is not None:
+        if isinstance(eval_seq_len, bool) or not isinstance(eval_seq_len, int) or eval_seq_len < 2:
+            raise error_cls(f"eval_seq_len must be an integer >= 2, got {eval_seq_len!r}")
+        norm_seq_len = eval_seq_len
+
+    norm_batch_size: int | None = None
+    if eval_batch_size is not None:
+        if (
+            isinstance(eval_batch_size, bool)
+            or not isinstance(eval_batch_size, int)
+            or eval_batch_size < 1
+        ):
+            raise error_cls(f"eval_batch_size must be an integer >= 1, got {eval_batch_size!r}")
+        norm_batch_size = eval_batch_size
+
+    return norm_parent_loss, norm_eval_digest, norm_seq_len, norm_batch_size
+
+
 def compute_checkpoint_digest(
     weights_bytes: bytes,
     outer_state_bytes: bytes,
@@ -350,8 +445,12 @@ def compute_checkpoint_digest(
     parent_checkpoint_digest: str = GENESIS_DIGEST,
     lineage_hash: str = GENESIS_DIGEST,
     val_loss: float = 0.0,
+    parent_val_loss: float | None = None,
+    eval_shard_digest: str | None = None,
+    eval_seq_len: int | None = None,
+    eval_batch_size: int | None = None,
 ) -> str:
-    """Compute content-addressed 32-byte BLAKE3 checkpoint digest bound to lineage & val_loss."""
+    """Compute content-addressed 32-byte BLAKE3 checkpoint digest bound to lineage & eval context."""
     if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
         raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
     try:
@@ -360,9 +459,28 @@ def compute_checkpoint_digest(
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     val_f = _normalize_finite_loss(val_loss, "val_loss")
+    norm_parent_loss, norm_eval_digest, norm_seq_len, norm_batch_size = (
+        _normalize_optional_eval_context(
+            parent_val_loss=parent_val_loss,
+            eval_shard_digest=eval_shard_digest,
+            eval_seq_len=eval_seq_len,
+            eval_batch_size=eval_batch_size,
+            error_cls=ValidationError,
+        )
+    )
     w_hash = blake3_digest(weights_bytes)
     o_hash = blake3_digest(outer_state_bytes)
     cfg_hash = blake3_digest(canonical_json_bytes(model_config.to_dict()))
+    eval_ctx_hash = blake3_digest(
+        canonical_json_bytes(
+            {
+                "parent_val_loss": norm_parent_loss,
+                "eval_shard_digest": norm_eval_digest,
+                "eval_seq_len": norm_seq_len,
+                "eval_batch_size": norm_batch_size,
+            }
+        )
+    )
     return blake3_hex(
         CHECKPOINT_DOMAIN
         + w_hash
@@ -371,6 +489,7 @@ def compute_checkpoint_digest(
         + struct.pack("<Qd", round_id, val_f)
         + parent_bytes
         + lineage_bytes
+        + eval_ctx_hash
     )
 
 
@@ -389,9 +508,17 @@ class CheckpointManifest:
     outer_state_digest: str
     model_config: dict[str, Any]
     val_loss: float
+    parent_val_loss: float | None = None
+    eval_shard_digest: str | None = None
+    eval_seq_len: int | None = None
+    eval_batch_size: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        raw = asdict(self)
+        for opt_key in ("parent_val_loss", "eval_shard_digest", "eval_seq_len", "eval_batch_size"):
+            if raw[opt_key] is None:
+                del raw[opt_key]
+        return raw
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CheckpointManifest:
@@ -422,6 +549,16 @@ class CheckpointManifest:
             if not isinstance(raw_cfg, dict):
                 raise ValueError("Invalid manifest model_config: expected object")
 
+            norm_parent_loss, norm_eval_digest, norm_seq_len, norm_batch_size = (
+                _normalize_optional_eval_context(
+                    parent_val_loss=data.get("parent_val_loss"),
+                    eval_shard_digest=data.get("eval_shard_digest"),
+                    eval_seq_len=data.get("eval_seq_len"),
+                    eval_batch_size=data.get("eval_batch_size"),
+                    error_cls=ValueError,
+                )
+            )
+
             manifest = cls(
                 format_version=raw_ver,
                 weights_format=weights_fmt,
@@ -434,6 +571,10 @@ class CheckpointManifest:
                 outer_state_digest=str(data["outer_state_digest"]),
                 model_config=dict(raw_cfg),
                 val_loss=val_loss,
+                parent_val_loss=norm_parent_loss,
+                eval_shard_digest=norm_eval_digest,
+                eval_seq_len=norm_seq_len,
+                eval_batch_size=norm_batch_size,
             )
             validate_hex_digest(manifest.parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(manifest.child_checkpoint_digest, "child_checkpoint_digest")
@@ -456,9 +597,17 @@ class LineageEdge:
     lineage_hash: str
     spec_digest: str
     val_loss: float
+    parent_val_loss: float | None = None
+    eval_shard_digest: str | None = None
+    eval_seq_len: int | None = None
+    eval_batch_size: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        raw = asdict(self)
+        for opt_key in ("parent_val_loss", "eval_shard_digest", "eval_seq_len", "eval_batch_size"):
+            if raw[opt_key] is None:
+                del raw[opt_key]
+        return raw
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LineageEdge:
@@ -480,6 +629,16 @@ class LineageEdge:
             if val_loss == 0.0:
                 val_loss = 0.0
 
+            norm_parent_loss, norm_eval_digest, norm_seq_len, norm_batch_size = (
+                _normalize_optional_eval_context(
+                    parent_val_loss=data.get("parent_val_loss"),
+                    eval_shard_digest=data.get("eval_shard_digest"),
+                    eval_seq_len=data.get("eval_seq_len"),
+                    eval_batch_size=data.get("eval_batch_size"),
+                    error_cls=ValueError,
+                )
+            )
+
             edge = cls(
                 format_version=raw_ver,
                 parent_checkpoint_digest=str(data["parent_checkpoint_digest"]),
@@ -488,6 +647,10 @@ class LineageEdge:
                 lineage_hash=str(data["lineage_hash"]),
                 spec_digest=str(data["spec_digest"]),
                 val_loss=val_loss,
+                parent_val_loss=norm_parent_loss,
+                eval_shard_digest=norm_eval_digest,
+                eval_seq_len=norm_seq_len,
+                eval_batch_size=norm_batch_size,
             )
             validate_hex_digest(edge.parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(edge.child_checkpoint_digest, "child_checkpoint_digest")
@@ -636,6 +799,10 @@ class CheckpointStore:
         parent_checkpoint_digest: str,
         lineage_hash: str,
         val_loss: float,
+        parent_val_loss: float | None = None,
+        eval_shard_digest: str | None = None,
+        eval_seq_len: int | None = None,
+        eval_batch_size: int | None = None,
     ) -> tuple[CheckpointManifest, Path]:
         """Serialize and fsync a candidate checkpoint into a hidden staging directory."""
         if not weights:
@@ -643,6 +810,15 @@ class CheckpointStore:
         if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
             raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
         val_f = _normalize_finite_loss(val_loss, "val_loss")
+        norm_parent_loss, norm_eval_digest, norm_seq_len, norm_batch_size = (
+            _normalize_optional_eval_context(
+                parent_val_loss=parent_val_loss,
+                eval_shard_digest=eval_shard_digest,
+                eval_seq_len=eval_seq_len,
+                eval_batch_size=eval_batch_size,
+                error_cls=ValidationError,
+            )
+        )
         try:
             validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(lineage_hash, "lineage_hash")
@@ -667,12 +843,17 @@ class CheckpointStore:
             parent_checkpoint_digest=parent_checkpoint_digest,
             lineage_hash=lineage_hash,
             val_loss=val_f,
+            parent_val_loss=norm_parent_loss,
+            eval_shard_digest=norm_eval_digest,
+            eval_seq_len=norm_seq_len,
+            eval_batch_size=norm_batch_size,
         )
         if round_id >= 1 and child_digest == parent_checkpoint_digest:
             raise CheckpointIntegrityError(
                 f"Invalid self-referential checkpoint digest {child_digest} for round {round_id}"
             )
 
+        weights_digest = blake3_hex(weights_bytes)
         manifest = CheckpointManifest(
             format_version=1,
             weights_format=weights_fmt,
@@ -681,10 +862,14 @@ class CheckpointStore:
             parent_checkpoint_digest=parent_checkpoint_digest,
             child_checkpoint_digest=child_digest,
             lineage_hash=lineage_hash,
-            weights_digest=blake3_hex(weights_bytes),
+            weights_digest=weights_digest,
             outer_state_digest=blake3_hex(outer_bytes),
             model_config=model_config.to_dict(),
             val_loss=val_f,
+            parent_val_loss=norm_parent_loss,
+            eval_shard_digest=norm_eval_digest,
+            eval_seq_len=norm_seq_len,
+            eval_batch_size=norm_batch_size,
         )
         manifest_raw = canonical_json_bytes(manifest.to_dict())
         if len(manifest_raw) > self.max_metadata_bytes:
@@ -709,8 +894,12 @@ class CheckpointStore:
             _write_and_fsync(tmp_dir / "manifest.json", manifest_raw)
             _fsync_dir(tmp_dir)
         except Exception:
-            safe_rmtree_direct_child(self.checkpoints_dir, staging_name)
+            try:
+                safe_rmtree_direct_child(self.checkpoints_dir, staging_name)
+            except (CheckpointIntegrityError, OSError):
+                pass
             raise
+        register_verified_checkpoint_config(child_digest, weights_digest, weights_fmt, model_config)
         return manifest, tmp_dir
 
     def publish_staged_checkpoint(
@@ -768,7 +957,7 @@ class CheckpointStore:
         except Exception:
             try:
                 safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)
-            except CheckpointIntegrityError:
+            except (CheckpointIntegrityError, OSError):
                 pass
             raise
 
@@ -782,6 +971,10 @@ class CheckpointStore:
         parent_checkpoint_digest: str,
         lineage_hash: str,
         val_loss: float,
+        parent_val_loss: float | None = None,
+        eval_shard_digest: str | None = None,
+        eval_seq_len: int | None = None,
+        eval_batch_size: int | None = None,
     ) -> CheckpointManifest:
         """Atomically persist an immutable BLAKE3-addressed checkpoint."""
         manifest, tmp_dir = self.stage_checkpoint(
@@ -792,6 +985,10 @@ class CheckpointStore:
             parent_checkpoint_digest=parent_checkpoint_digest,
             lineage_hash=lineage_hash,
             val_loss=val_loss,
+            parent_val_loss=parent_val_loss,
+            eval_shard_digest=eval_shard_digest,
+            eval_seq_len=eval_seq_len,
+            eval_batch_size=eval_batch_size,
         )
         self.publish_staged_checkpoint(manifest, tmp_dir)
         return manifest
@@ -846,12 +1043,18 @@ class CheckpointStore:
                     )
                 return False
             finally:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             _fsync_dir(self.edges_dir)
             return True
         except Exception:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
 
     def load_lineage_edge(self, parent_checkpoint_digest: str, round_id: int) -> LineageEdge:
@@ -930,17 +1133,64 @@ class CheckpointStore:
         if child.manifest.model_config != parent.manifest.model_config:
             raise CheckpointIntegrityError("Persisted child model_config differs from parent")
 
-        # Validate finite and consistent validation loss across parent, child manifest, edge, and gate result
+        # Validate integrity-bound evaluation context & same-shard parent baseline across manifest, edge & spec
+        expected_eval_digest = round_spec.eval_shard_digest
+        expected_seq_len = int(round_spec.inner_optimizer_config["seq_len"])
+        expected_batch_size = int(round_spec.inner_optimizer_config["batch_size"])
+
+        if (
+            edge.parent_val_loss is None
+            or child.manifest.parent_val_loss is None
+            or edge.eval_shard_digest is None
+            or child.manifest.eval_shard_digest is None
+            or edge.eval_seq_len is None
+            or child.manifest.eval_seq_len is None
+            or edge.eval_batch_size is None
+            or child.manifest.eval_batch_size is None
+        ):
+            raise CheckpointIntegrityError(
+                "Persisted child manifest and lineage edge must integrity-bind "
+                "parent_val_loss and evaluation context (eval_shard_digest, eval_seq_len, eval_batch_size)"
+            )
+        if (
+            edge.eval_shard_digest != expected_eval_digest
+            or child.manifest.eval_shard_digest != expected_eval_digest
+        ):
+            raise CheckpointIntegrityError(
+                f"Persisted evaluation shard mismatch: manifest={child.manifest.eval_shard_digest}, "
+                f"edge={edge.eval_shard_digest}, spec={expected_eval_digest}"
+            )
+        if (
+            edge.eval_seq_len != expected_seq_len
+            or child.manifest.eval_seq_len != expected_seq_len
+            or edge.eval_batch_size != expected_batch_size
+            or child.manifest.eval_batch_size != expected_batch_size
+        ):
+            raise CheckpointIntegrityError(
+                f"Persisted evaluation geometry mismatch: "
+                f"manifest=({child.manifest.eval_seq_len},{child.manifest.eval_batch_size}), "
+                f"edge=({edge.eval_seq_len},{edge.eval_batch_size}), "
+                f"spec=({expected_seq_len},{expected_batch_size})"
+            )
+
+        # Validate finite and consistent validation loss across parent baseline, child manifest, edge, and gate result
         if (
             not math.isfinite(parent.manifest.val_loss)
             or not math.isfinite(child.manifest.val_loss)
             or not math.isfinite(edge.val_loss)
+            or not math.isfinite(child.manifest.parent_val_loss)
+            or not math.isfinite(edge.parent_val_loss)
         ):
             raise CheckpointIntegrityError("Non-finite val_loss in persisted checkpoint or lineage edge")
         if child.manifest.val_loss != edge.val_loss:
             raise CheckpointIntegrityError(
                 f"Persisted child manifest val_loss ({child.manifest.val_loss}) != "
                 f"lineage edge val_loss ({edge.val_loss})"
+            )
+        if child.manifest.parent_val_loss != edge.parent_val_loss:
+            raise CheckpointIntegrityError(
+                f"Persisted child manifest parent_val_loss ({child.manifest.parent_val_loss}) != "
+                f"lineage edge parent_val_loss ({edge.parent_val_loss})"
             )
 
         max_val_regression = float(round_spec.outer_optimizer_config.get("max_val_regression", 0.05))
@@ -953,15 +1203,28 @@ class CheckpointStore:
                 )
         if expected_parent_val_loss is not None:
             exp_parent = _normalize_finite_loss(expected_parent_val_loss, "expected_parent_val_loss")
-            if child.manifest.val_loss > exp_parent + max_val_regression:
+            if child.manifest.parent_val_loss != exp_parent or edge.parent_val_loss != exp_parent:
                 raise CheckpointIntegrityError(
-                    f"Persisted child val_loss ({child.manifest.val_loss}) exceeds gate bound "
-                    f"({exp_parent} + {max_val_regression})"
+                    f"Persisted parent_val_loss (manifest={child.manifest.parent_val_loss}, "
+                    f"edge={edge.parent_val_loss}) does not match validation gate parent baseline ({exp_parent})"
                 )
-        elif child.manifest.val_loss > parent.manifest.val_loss + max_val_regression:
+
+        # When parent manifest shares the exact same evaluation context, cross-check same-shard baseline consistency
+        if (
+            parent.manifest.eval_shard_digest == edge.eval_shard_digest
+            and parent.manifest.eval_seq_len == edge.eval_seq_len
+            and parent.manifest.eval_batch_size == edge.eval_batch_size
+            and abs(edge.parent_val_loss - parent.manifest.val_loss) > 1e-5
+        ):
             raise CheckpointIntegrityError(
-                f"Persisted child val_loss ({child.manifest.val_loss}) exceeds parent val_loss "
-                f"({parent.manifest.val_loss}) + max_val_regression ({max_val_regression})"
+                f"Persisted same-shard parent_val_loss ({edge.parent_val_loss}) diverges from "
+                f"parent manifest val_loss ({parent.manifest.val_loss})"
+            )
+
+        if child.manifest.val_loss > edge.parent_val_loss + max_val_regression:
+            raise CheckpointIntegrityError(
+                f"Persisted child val_loss ({child.manifest.val_loss}) exceeds same-shard parent "
+                f"val_loss ({edge.parent_val_loss}) + max_val_regression ({max_val_regression})"
             )
 
         return edge
@@ -972,6 +1235,9 @@ class CheckpointStore:
         weights: dict[str, torch.Tensor],
         model_config: ModelConfig,
         val_loss: float,
+        eval_shard_digest: str | None = None,
+        eval_seq_len: int | None = None,
+        eval_batch_size: int | None = None,
     ) -> CheckpointManifest:
         """Persist round-0 genesis checkpoint."""
         return self.save_checkpoint(
@@ -982,6 +1248,9 @@ class CheckpointStore:
             parent_checkpoint_digest=GENESIS_DIGEST,
             lineage_hash=GENESIS_DIGEST,
             val_loss=val_loss,
+            eval_shard_digest=eval_shard_digest,
+            eval_seq_len=eval_seq_len,
+            eval_batch_size=eval_batch_size,
         )
 
     def load_checkpoint(self, digest: str) -> CheckpointRecord:
@@ -1055,14 +1324,24 @@ class CheckpointStore:
             parent_checkpoint_digest=manifest.parent_checkpoint_digest,
             lineage_hash=manifest.lineage_hash,
             val_loss=manifest.val_loss,
+            parent_val_loss=manifest.parent_val_loss,
+            eval_shard_digest=manifest.eval_shard_digest,
+            eval_seq_len=manifest.eval_seq_len,
+            eval_batch_size=manifest.eval_batch_size,
         )
         if recomputed != digest:
             raise CheckpointIntegrityError(
                 f"Recomputed checkpoint digest {recomputed} != expected {digest}"
             )
 
-        weights = deserialize_tensors(weights_bytes, manifest.weights_format)
+        weights = ModelStateDict(
+            deserialize_tensors(weights_bytes, manifest.weights_format),
+            model_config=cfg,
+        )
         outer_state = deserialize_tensors(outer_bytes, manifest.outer_state_format)
+        register_verified_checkpoint_config(
+            digest, manifest.weights_digest, manifest.weights_format, cfg
+        )
         return CheckpointRecord(manifest=manifest, weights=weights, outer_state=outer_state)
 
     def verify_lineage_chain(

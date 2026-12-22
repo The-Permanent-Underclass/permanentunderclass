@@ -39,6 +39,7 @@ from pu_diloco.checkpoint import (
     _O_NOFOLLOW,
     _fsync_dir,
     _open_store_dir_fd,
+    lookup_verified_checkpoint_config,
     read_store_file_bounded,
     safe_rmtree_direct_child,
     safe_unlink_direct_child,
@@ -68,18 +69,22 @@ from pu_diloco.hash_utils import (
 )
 from pu_diloco.model import (
     ModelConfig,
+    ModelStateDict,
     TinyCausalLM,
     evaluate_loss,
     load_parameter_state,
 )
 from pu_diloco.spec import (
+    DEFAULT_EXECUTION_LIMITS,
     GENESIS_DIGEST,
+    AuditConfigurationError,
     AuditResult,
     CheckpointIntegrityError,
     Commitment,
     CommitmentMismatchError,
     DuplicateRoundError,
     DuplicateSubmissionError,
+    ExecutionLimits,
     InsufficientQuorumError,
     MalformedDeltaError,
     RoundExpiredError,
@@ -88,6 +93,8 @@ from pu_diloco.spec import (
     UncommittedWorkerError,
     ValidationError,
     ValidationGateError,
+    validate_eval_limits,
+    validate_execution_limits,
 )
 from pu_diloco.worker import run_local_inner_steps
 
@@ -144,26 +151,81 @@ def _unflatten_state(
     return out
 
 
-def _infer_model_config(parent_state: dict[str, torch.Tensor]) -> ModelConfig:
-    """Infer TinyCausalLM ModelConfig from state dict shapes when not passed explicitly."""
-    if "token_emb.weight" not in parent_state:
-        return ModelConfig()
-    vocab_size, d_model = parent_state["token_emb.weight"].shape
-    n_layers = sum(1 for k in parent_state if k.endswith(".attn.qkv.weight"))
-    d_ff = (
-        int(parent_state["blocks.0.mlp.w_gate.weight"].shape[0])
-        if "blocks.0.mlp.w_gate.weight" in parent_state
-        else ModelConfig().d_ff
-    )
-    default_heads = ModelConfig().n_heads
-    n_heads = default_heads if d_model % default_heads == 0 else 2
-    return ModelConfig(
-        vocab_size=int(vocab_size),
-        d_model=int(d_model),
-        n_heads=int(n_heads),
-        n_layers=max(1, int(n_layers)),
-        d_ff=int(d_ff),
-    )
+def _resolve_verified_audit_model_config(
+    round_spec: RoundSpec,
+    parent_state: dict[str, torch.Tensor] | CheckpointRecord,
+    explicit_config: ModelConfig | None,
+) -> tuple[dict[str, torch.Tensor], ModelConfig]:
+    """Resolve verified parent ModelConfig without guessing; raise AuditConfigurationError if absent."""
+    candidates: list[tuple[str, ModelConfig]] = []
+    if explicit_config is not None:
+        if not isinstance(explicit_config, ModelConfig):
+            raise AuditConfigurationError("model_config must be a ModelConfig instance")
+        candidates.append(("model_config", explicit_config))
+
+    if round_spec.model_config is not None:
+        try:
+            spec_cfg = ModelConfig.from_dict(dict(round_spec.model_config))
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise AuditConfigurationError(f"Invalid RoundSpec.model_config: {exc}") from exc
+        candidates.append(("round_spec.model_config", spec_cfg))
+
+    if isinstance(parent_state, CheckpointRecord):
+        weights: dict[str, torch.Tensor] = parent_state.weights
+        try:
+            ckpt_cfg = ModelConfig.from_dict(parent_state.manifest.model_config)
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise AuditConfigurationError(
+                f"Invalid CheckpointRecord manifest model_config: {exc}"
+            ) from exc
+        candidates.append(("parent_state.manifest.model_config", ckpt_cfg))
+    elif isinstance(parent_state, dict):
+        weights = parent_state
+        if isinstance(parent_state, ModelStateDict):
+            candidates.append(("parent_state.model_config", parent_state.model_config))
+    else:
+        raise AuditConfigurationError(
+            "parent_state must be a parameter state dict or CheckpointRecord"
+        )
+
+    if not candidates:
+        verified_cfg = lookup_verified_checkpoint_config(
+            round_spec.parent_checkpoint_digest, weights
+        )
+        if verified_cfg is not None:
+            candidates.append(("verified_checkpoint_registry", verified_cfg))
+
+    if not candidates:
+        raise AuditConfigurationError(
+            "Verified parent ModelConfig is unavailable for deterministic replay audit; "
+            "pass model_config=..., pin RoundSpec.model_config, or pass parent weights from "
+            "TinyCausalLM.parameter_state_dict() / CheckpointStore.load_checkpoint()"
+        )
+
+    base_source, resolved_cfg = candidates[0]
+    for source, cfg in candidates[1:]:
+        if cfg != resolved_cfg:
+            raise AuditConfigurationError(
+                f"Conflicting parent ModelConfig between {base_source} ({resolved_cfg}) "
+                f"and {source} ({cfg})"
+            )
+
+    expected_shapes = resolved_cfg.expected_parameter_shapes()
+    if set(weights.keys()) != set(expected_shapes.keys()):
+        missing = sorted(set(expected_shapes.keys()) - set(weights.keys()))
+        extra = sorted(set(weights.keys()) - set(expected_shapes.keys()))
+        raise AuditConfigurationError(
+            f"parent_state parameter keys do not match resolved ModelConfig: "
+            f"missing={missing}, extra={extra}"
+        )
+    for name, exp_shape in expected_shapes.items():
+        actual_shape = tuple(int(d) for d in weights[name].shape)
+        if actual_shape != exp_shape:
+            raise AuditConfigurationError(
+                f"parent_state shape mismatch for {name!r}: expected {exp_shape}, got {actual_shape}"
+            )
+
+    return weights, resolved_cfg
 
 
 def _cosine_similarity_1d(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -348,7 +410,8 @@ class _ActiveRoundState:
     max_participants: int
     max_round_bytes: int
     evicted_workers: frozenset[str] = frozenset()
-    phase: str = "commit"  # "commit" | "reveal"
+    phase: str = "commit"  # "commit" | "reveal" | "finalizing"
+    finalizer_owner: str | None = None
     commitments: dict[str, Commitment] = field(default_factory=dict)
     reveals: dict[str, CompressedDelta] = field(default_factory=dict)
     rejected_workers: dict[str, str] = field(default_factory=dict)
@@ -383,6 +446,7 @@ class ByzantineResilientAggregator:
         clock_ms: Callable[[], int] | None = None,
         max_participants: int = DEFAULT_MAX_PARTICIPANTS,
         max_round_bytes: int | None = None,
+        execution_limits: ExecutionLimits | None = None,
     ) -> None:
         if isinstance(max_participants, bool) or not isinstance(max_participants, int) or max_participants < 1:
             raise ValidationError(f"max_participants must be >= 1, got {max_participants!r}")
@@ -390,6 +454,8 @@ class ByzantineResilientAggregator:
             isinstance(max_round_bytes, bool) or not isinstance(max_round_bytes, int) or max_round_bytes < 1
         ):
             raise ValidationError(f"max_round_bytes must be >= 1, got {max_round_bytes!r}")
+        if execution_limits is not None and not isinstance(execution_limits, ExecutionLimits):
+            raise ValidationError("execution_limits must be an ExecutionLimits instance")
 
         self.checkpoint_store = checkpoint_store
         self.model_config = model_config
@@ -398,6 +464,9 @@ class ByzantineResilientAggregator:
         self._clock_ms: Callable[[], int] = clock_ms or (lambda: int(time.time() * 1000))
         self.max_participants = max_participants
         self.max_round_bytes = max_round_bytes
+        self.execution_limits = (
+            execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+        )
 
         self._ledger_path = self.checkpoint_store.root_dir / "applied_rounds.json"
         self._evictions_path = self.checkpoint_store.root_dir / "evicted_workers.json"
@@ -683,11 +752,11 @@ class ByzantineResilientAggregator:
                     f"Inconsistent .pending_commit.json for committed round {key}: "
                     f"lineage edge does not match pending record"
                 )
-            # Ledger commit succeeded before crash: remove only validated store-local staging & journal.
+            # Ledger commit succeeded before crash: sync staging removal BEFORE removing journal.
             if staging_name is not None:
                 safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, staging_name)
+                _fsync_dir(self.checkpoint_store.checkpoints_dir)
             safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
-            _fsync_dir(self.checkpoint_store.checkpoints_dir)
             _fsync_dir(self.checkpoint_store.root_dir)
             return
 
@@ -763,16 +832,16 @@ class ByzantineResilientAggregator:
                         f"lineage={existing_ckpt.manifest.lineage_hash})"
                     )
 
-        # Perform validated, store-local rollback cleanup.
+        # Perform validated, store-local rollback cleanup, syncing dirs BEFORE removing journal.
         if not edge_existed_before:
             safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_name)
         if not ckpt_existed_before:
             safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, child_digest)
         if staging_name is not None:
             safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, staging_name)
-        safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
         _fsync_dir(self.checkpoint_store.edges_dir)
         _fsync_dir(self.checkpoint_store.checkpoints_dir)
+        safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
         _fsync_dir(self.checkpoint_store.root_dir)
 
     def _load_ledger_locked(self) -> dict[tuple[str, int], str]:
@@ -853,6 +922,34 @@ class ByzantineResilientAggregator:
                     f"model_config.max_seq_len ({self.model_config.max_seq_len})"
                 )
 
+            # Enforce local host admission caps BEFORE loading checkpoints or admitting the round (INV-7)
+            validate_execution_limits(
+                pinned_spec,
+                n_heads=self.model_config.n_heads,
+                vocab_size=self.model_config.vocab_size,
+                max_model_seq_len=self.model_config.max_seq_len,
+                limits=self.execution_limits,
+            )
+
+            if pinned_spec.model_config is not None:
+                spec_model_cfg = ModelConfig.from_dict(dict(pinned_spec.model_config))
+                if spec_model_cfg != self.model_config:
+                    raise ValidationError(
+                        f"RoundSpec.model_config ({spec_model_cfg}) does not match aggregator "
+                        f"model_config ({self.model_config})"
+                    )
+
+            # Reject overlapping train/eval examples for the pinned seq_len before admitting the round
+            if self.corpus is not None:
+                self.corpus.validate_round_disjoint(pinned_spec)
+            else:
+                default_corpus = _get_default_corpus()
+                if (
+                    default_corpus.dataset_manifest_digest == pinned_spec.dataset_manifest_digest
+                    and default_corpus.eval_shard_digest == pinned_spec.eval_shard_digest
+                ):
+                    default_corpus.validate_round_disjoint(pinned_spec)
+
             key = (pinned_spec.parent_checkpoint_digest, pinned_spec.round_id)
             with self._store_lock():
                 ledger = self._load_ledger_locked()
@@ -927,6 +1024,10 @@ class ByzantineResilientAggregator:
         with self._round_lock:
             if self._active is None:
                 raise ValidationError("No active round open")
+            if self._active.phase == "finalizing":
+                raise ValidationError(
+                    f"Round {self._active.spec.round_id} finalization is already in progress"
+                )
             self._check_deadline(self._active.spec)
             if self._active.phase != "commit":
                 raise ValidationError("Commit window is already closed")
@@ -962,6 +1063,10 @@ class ByzantineResilientAggregator:
         with self._round_lock:
             if self._active is None or self._active.spec.round_id != round_id:
                 raise ValidationError(f"Round {round_id} is not the active round")
+            if self._active.phase == "finalizing":
+                raise ValidationError(
+                    f"Round {self._active.spec.round_id} finalization is already in progress"
+                )
             self._check_deadline(self._active.spec)
             if self._active.phase != "commit":
                 raise ValidationError(f"Round {round_id} commit window is already closed")
@@ -978,6 +1083,10 @@ class ByzantineResilientAggregator:
         with self._round_lock:
             if self._active is None or self._active.spec.round_id != round_id:
                 raise ValidationError(f"Round {round_id} is not the active round")
+            if self._active.phase == "finalizing":
+                raise ValidationError(
+                    f"Round {self._active.spec.round_id} finalization is already in progress"
+                )
             self._check_deadline(self._active.spec)
             if self._active.phase != "reveal":
                 raise ValidationError("Cannot reveal before commit window closes")
@@ -1107,6 +1216,20 @@ class ByzantineResilientAggregator:
         inner_cfg = round_spec.inner_optimizer_config
         seq_len = int(inner_cfg["seq_len"])
         batch_size = int(inner_cfg["batch_size"])
+        validate_eval_limits(
+            seq_len=seq_len,
+            batch_size=batch_size,
+            n_heads=self.model_config.n_heads,
+            vocab_size=self.model_config.vocab_size,
+            max_model_seq_len=self.model_config.max_seq_len,
+            limits=self.execution_limits,
+        )
+        if (
+            self.corpus is not None
+            and self.corpus.dataset_manifest_digest == round_spec.dataset_manifest_digest
+            and self.corpus.eval_shard_digest == round_spec.eval_shard_digest
+        ):
+            self.corpus.validate_round_disjoint(round_spec)
         raw_reg = round_spec.outer_optimizer_config.get("max_val_regression", 0.05)
         if isinstance(raw_reg, bool) or not isinstance(raw_reg, (int, float)):
             raise ValidationError(f"max_val_regression must be a finite number, got {raw_reg!r}")
@@ -1119,13 +1242,23 @@ class ByzantineResilientAggregator:
         parent_model = TinyCausalLM(self.model_config).to(self.device)
         load_parameter_state(parent_model, parent_weights, device=self.device)
         parent_val = evaluate_loss(
-            parent_model, eval_bytes, seq_len=seq_len, batch_size=batch_size, device=self.device
+            parent_model,
+            eval_bytes,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            device=self.device,
+            execution_limits=self.execution_limits,
         )
 
         child_model = TinyCausalLM(self.model_config).to(self.device)
         load_parameter_state(child_model, candidate_weights, device=self.device)
         child_val = evaluate_loss(
-            child_model, eval_bytes, seq_len=seq_len, batch_size=batch_size, device=self.device
+            child_model,
+            eval_bytes,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            device=self.device,
+            execution_limits=self.execution_limits,
         )
 
         if (
@@ -1244,6 +1377,8 @@ class ByzantineResilientAggregator:
         contributor_tuple = tuple(contributors)
 
         with self._store_lock():
+            # Enforce one consistent deadline policy at conditional commit BEFORE staging/writing
+            self._check_deadline(spec)
             ledger = self._load_ledger_locked()
             if key in ledger:
                 raise DuplicateRoundError(
@@ -1268,6 +1403,8 @@ class ByzantineResilientAggregator:
             if stale_evicted:
                 raise _StaleEvictionConflict(stale_evicted)
 
+            eval_seq_len = int(spec.inner_optimizer_config["seq_len"])
+            eval_batch_size = int(spec.inner_optimizer_config["batch_size"])
             manifest, tmp_dir = self.checkpoint_store.stage_checkpoint(
                 weights=candidate_weights,
                 outer_state=new_outer_state,
@@ -1276,6 +1413,10 @@ class ByzantineResilientAggregator:
                 parent_checkpoint_digest=spec.parent_checkpoint_digest,
                 lineage_hash=lineage_hash,
                 val_loss=child_val_loss,
+                parent_val_loss=parent_val_loss,
+                eval_shard_digest=spec.eval_shard_digest,
+                eval_seq_len=eval_seq_len,
+                eval_batch_size=eval_batch_size,
             )
             child_digest = manifest.child_checkpoint_digest
             target_dir = self.checkpoint_store.checkpoint_path(child_digest)
@@ -1300,6 +1441,10 @@ class ByzantineResilientAggregator:
                 lineage_hash=lineage_hash,
                 spec_digest=spec_digest,
                 val_loss=float(child_val_loss),
+                parent_val_loss=float(parent_val_loss),
+                eval_shard_digest=spec.eval_shard_digest,
+                eval_seq_len=eval_seq_len,
+                eval_batch_size=eval_batch_size,
             )
             next_ledger = dict(ledger)
             next_ledger[key] = child_digest
@@ -1326,8 +1471,11 @@ class ByzantineResilientAggregator:
                         f"exceeds max_metadata_bytes ({max_meta} bytes)"
                     )
             except Exception:
-                safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
-                _fsync_dir(self.checkpoint_store.checkpoints_dir)
+                try:
+                    safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
+                    _fsync_dir(self.checkpoint_store.checkpoints_dir)
+                except (CheckpointIntegrityError, OSError):
+                    pass
                 raise
 
             _atomic_write_json(self._pending_path, pending_record, max_bytes=max_meta)
@@ -1346,44 +1494,62 @@ class ByzantineResilientAggregator:
                     expected_child_val_loss=child_val_loss,
                 )
 
+                # Re-check deadline immediately before the irrevocable ledger commit
+                self._check_deadline(spec)
                 self._write_ledger_locked(next_ledger)
                 safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
                 _fsync_dir(self.checkpoint_store.root_dir)
                 return child_digest
             except Exception:
-                # Roll back if the ledger was not durably updated
-                current_ledger = self._read_ledger_file_locked()
+                # Roll back only if the ledger was not durably updated. If rollback or
+                # directory sync fails, retain .pending_commit.json for restart recovery.
+                try:
+                    current_ledger = self._read_ledger_file_locked()
+                except Exception:
+                    raise
                 referenced = set(current_ledger.values()) | {
                     parent_d for parent_d, _ in current_ledger.keys()
                 }
                 if key not in current_ledger or current_ledger[key] != child_digest:
+                    rollback_clean = True
                     if not edge_existed_before:
                         try:
                             safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_path.name)
-                        except CheckpointIntegrityError:
-                            pass
+                        except (CheckpointIntegrityError, OSError):
+                            rollback_clean = False
                     if not ckpt_existed_before and child_digest not in referenced:
                         try:
-                            existing = self.checkpoint_store.load_checkpoint(child_digest)
-                            if (
-                                existing.manifest.round_id == spec.round_id
-                                and existing.manifest.parent_checkpoint_digest == spec.parent_checkpoint_digest
-                                and existing.manifest.lineage_hash == lineage_hash
-                            ):
-                                safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, child_digest)
-                        except CheckpointIntegrityError:
-                            pass
+                            if self.checkpoint_store.exists(child_digest):
+                                existing = self.checkpoint_store.load_checkpoint(child_digest)
+                                if (
+                                    existing.manifest.round_id == spec.round_id
+                                    and existing.manifest.parent_checkpoint_digest
+                                    == spec.parent_checkpoint_digest
+                                    and existing.manifest.lineage_hash == lineage_hash
+                                ):
+                                    safe_rmtree_direct_child(
+                                        self.checkpoint_store.checkpoints_dir, child_digest
+                                    )
+                        except (CheckpointIntegrityError, OSError):
+                            rollback_clean = False
                     try:
                         safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
-                    except CheckpointIntegrityError:
-                        pass
-                    try:
-                        safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
-                    except CheckpointIntegrityError:
-                        pass
-                    _fsync_dir(self.checkpoint_store.edges_dir)
-                    _fsync_dir(self.checkpoint_store.checkpoints_dir)
-                    _fsync_dir(self.checkpoint_store.root_dir)
+                    except (CheckpointIntegrityError, OSError):
+                        rollback_clean = False
+                    if rollback_clean:
+                        try:
+                            _fsync_dir(self.checkpoint_store.edges_dir)
+                            _fsync_dir(self.checkpoint_store.checkpoints_dir)
+                        except OSError:
+                            rollback_clean = False
+                    if rollback_clean:
+                        try:
+                            safe_unlink_direct_child(
+                                self.checkpoint_store.root_dir, self._pending_path.name
+                            )
+                            _fsync_dir(self.checkpoint_store.root_dir)
+                        except (CheckpointIntegrityError, OSError):
+                            pass
                 raise
 
     def finalize_round(
@@ -1393,11 +1559,17 @@ class ByzantineResilientAggregator:
         corpus: PublicCorpus | None = None,
     ) -> RoundResult:
         """All-gather, filter, replay-audit, aggregate, validate, and atomically commit the round."""
+        owner_token = secrets.token_hex(16)
         with self._round_lock:
             if self._active is None:
                 raise ValidationError("No active round to finalize")
             active = self._active
             spec = active.spec
+
+            # Check finalization ownership BEFORE any expiry cleanup so a second caller
+            # can never clear or interfere with an in-flight owning finalizer.
+            if active.phase == "finalizing":
+                raise ValidationError(f"Round {spec.round_id} finalization is already in progress")
 
             try:
                 self._check_deadline(spec)
@@ -1405,15 +1577,14 @@ class ByzantineResilientAggregator:
                 self._active = None
                 raise
 
-            if active.phase == "finalizing":
-                raise ValidationError(f"Round {spec.round_id} finalization is already in progress")
             if active.phase != "reveal":
                 raise ValidationError("Must close commit window before finalizing round")
             if blake3_hex(eval_bytes) != spec.eval_shard_digest:
                 raise ValidationError("eval_bytes digest does not match RoundSpec.eval_shard_digest")
 
-            # Freeze active round against concurrent submit_commitment/submit_reveal/abort_round
+            # Freeze active round and take sole ownership of finalization & release
             active.phase = "finalizing"
+            active.finalizer_owner = owner_token
             commitments_snap = dict(active.commitments)
             reveals_snap = dict(active.reveals)
             rejected_snap = dict(active.rejected_workers)
@@ -1423,12 +1594,32 @@ class ByzantineResilientAggregator:
         try:
             key = (spec.parent_checkpoint_digest, spec.round_id)
             with self._store_lock():
+                self._check_deadline(spec)
                 ledger = self._load_ledger_locked()
                 if key in ledger:
                     raise DuplicateRoundError(
                         f"Round ({spec.parent_checkpoint_digest[:12]}..., round_id={spec.round_id}) already applied"
                     )
                 persisted_evicted = self._read_evictions_locked().get(spec.run_id, {})
+
+            # Validate train/eval disjointness for the round's configured seq_len before auditing or gating
+            audit_corpus: PublicCorpus | None = None
+            outer_cfg = spec.outer_optimizer_config
+            audit_sample_count = int(outer_cfg.get("audit_sample_count", 1))
+            if audit_sample_count > 0:
+                audit_corpus = self._resolve_audit_corpus(spec, corpus)
+                audit_corpus.validate_round_disjoint(spec)
+            else:
+                candidate_corpus = corpus if corpus is not None else self.corpus
+                if candidate_corpus is not None:
+                    candidate_corpus.validate_round_disjoint(spec)
+                else:
+                    default_corpus = _get_default_corpus()
+                    if (
+                        default_corpus.dataset_manifest_digest == spec.dataset_manifest_digest
+                        and default_corpus.eval_shard_digest == spec.eval_shard_digest
+                    ):
+                        default_corpus.validate_round_disjoint(spec)
 
             parent_weights = active.parent_ckpt.weights
             parent_outer = active.parent_ckpt.outer_state
@@ -1508,9 +1699,6 @@ class ByzantineResilientAggregator:
             pool: list[tuple[str, torch.Tensor]] = list(valid_vectors)
             audited_workers: list[str] = []
             audited_passed: set[str] = set()
-            audit_corpus: PublicCorpus | None = None
-            if audit_sample_count > 0:
-                audit_corpus = self._resolve_audit_corpus(spec, corpus)
 
             # Outer retry loop handles concurrent run evictions detected under the final store lock.
             while True:
@@ -1567,6 +1755,7 @@ class ByzantineResilientAggregator:
                             model_config=self.model_config,
                             min_cosine=audit_min_cosine,
                             device=self.device,
+                            execution_limits=self.execution_limits,
                         )
                         if audit_res.passed:
                             audited_passed.add(wid)
@@ -1668,13 +1857,13 @@ class ByzantineResilientAggregator:
             )
         finally:
             with self._round_lock:
-                if self._active is active:
+                if self._active is active and active.finalizer_owner == owner_token:
                     self._active = None
 
 
 def audit_worker_update(
     round_spec: RoundSpec,
-    parent_state: dict[str, torch.Tensor],
+    parent_state: dict[str, torch.Tensor] | CheckpointRecord,
     worker_slice: bytes,
     worker_seed: int,
     opened_delta: CompressedDelta | bytes | bytearray | memoryview,
@@ -1684,21 +1873,34 @@ def audit_worker_update(
     model_config: ModelConfig | None = None,
     min_cosine: float = 0.99,
     device: str | torch.device = "cpu",
+    execution_limits: ExecutionLimits | None = None,
 ) -> AuditResult:
     """Deterministically replay a worker's H inner steps and compare against ``opened_delta`` (R05).
 
     Replays local AdamW from ``(parent_state, worker_slice, worker_seed)``, applies the
     exact same pinned compression codec, and verifies bounded numerical tolerance
     (``max_abs_diff <= tol``, ``l2_rel_diff <= tol``, ``cosine_sim >= min_cosine``).
+    Requires a verified parent ``ModelConfig`` (never guesses from tensor shapes) and
+    enforces local ``ExecutionLimits`` before any tensor or model allocation.
     """
-    cfg = model_config or _infer_model_config(parent_state)
+    limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    weights, cfg = _resolve_verified_audit_model_config(round_spec, parent_state, model_config)
+    validate_execution_limits(
+        round_spec,
+        n_heads=cfg.n_heads,
+        vocab_size=cfg.vocab_size,
+        max_model_seq_len=cfg.max_seq_len,
+        limits=limits,
+        shard_len_bytes=len(worker_slice),
+    )
+
     codec = str(round_spec.outer_optimizer_config["compression"])
-    sorted_names = sorted(parent_state.keys())
+    sorted_names = sorted(weights.keys())
     expected_shapes = {
-        name: tuple(int(d) for d in parent_state[name].shape) for name in sorted_names
+        name: tuple(int(d) for d in weights[name].shape) for name in sorted_names
     }
     expected_wire_bytes = compute_expected_wire_bytes(expected_shapes, codec)
-    expected_decoded_bytes = sum(parent_state[name].numel() * 4 for name in sorted_names)
+    expected_decoded_bytes = sum(weights[name].numel() * 4 for name in sorted_names)
 
     try:
         snapshot, _wire_codec, _num_tensors, _digest = _snapshot_untrusted_delta(
@@ -1738,11 +1940,12 @@ def audit_worker_update(
 
     expected_raw, _ = run_local_inner_steps(
         round_spec=round_spec,
-        parent_weights=parent_state,
+        parent_weights=weights,
         model_config=cfg,
         shard_bytes=worker_slice,
         worker_seed=worker_seed,
         device=device,
+        execution_limits=limits,
     )
     expected_compressed = compress_delta(expected_raw, codec=codec)
     expected_tensors = decompress_delta(

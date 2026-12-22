@@ -7,6 +7,7 @@ shard are strictly disjoint and content-addressed with BLAKE3-256 digests.
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pu_diloco.hash_utils import (
@@ -245,7 +246,49 @@ class WorkerAssignment:
 
 
 _DISJOINT_WINDOW_BYTES = 64
-_DISJOINT_INDEX_STRIDE = 32
+
+
+def _has_chunk_join_overlap(
+    chunks: tuple[DatasetChunk, ...],
+    windows: list[bytes],
+    window_len: int,
+) -> bool:
+    """Return True if any ``window_len``-byte window occurs across any distinct chunk join (a != b)."""
+    if window_len < 2 or not windows or len(chunks) < 2:
+        return False
+    min_chunk_len = min(len(c.data) for c in chunks)
+    if window_len > min_chunk_len:
+        return False
+
+    suffix_map: list[dict[bytes, set[int]]] = [{} for _ in range(window_len)]
+    prefix_map: list[dict[bytes, set[int]]] = [{} for _ in range(window_len)]
+    for ch in chunks:
+        data = ch.data
+        cid = ch.chunk_id
+        for s in range(1, window_len):
+            suffix_map[s].setdefault(data[-s:], set()).add(cid)
+            prefix_map[s].setdefault(data[:s], set()).add(cid)
+
+    mid = window_len // 2
+    for w in windows:
+        for s in range(1, window_len):
+            if s >= mid:
+                a_set = suffix_map[s].get(w[:s])
+                if a_set is None:
+                    continue
+                b_set = prefix_map[window_len - s].get(w[s:])
+                if b_set is None:
+                    continue
+            else:
+                b_set = prefix_map[window_len - s].get(w[s:])
+                if b_set is None:
+                    continue
+                a_set = suffix_map[s].get(w[:s])
+                if a_set is None:
+                    continue
+            if len(a_set) > 1 or len(b_set) > 1 or a_set != b_set:
+                return True
+    return False
 
 
 def _validate_train_eval_disjoint(
@@ -254,7 +297,7 @@ def _validate_train_eval_disjoint(
     eval_bytes: bytes,
     eval_digest: str,
 ) -> None:
-    """Enforce strict disjointness between training data/chunks and the held-out eval shard."""
+    """Enforce strict stride-1 and cross-chunk-join disjointness between train and eval shards."""
     chunk_digests = {c.digest for c in chunks}
     if eval_digest in chunk_digests:
         raise ValidationError("Held-out eval shard digest matches a training chunk")
@@ -271,20 +314,24 @@ def _validate_train_eval_disjoint(
 
     window = min(_DISJOINT_WINDOW_BYTES, len(eval_bytes))
     if window >= _DISJOINT_WINDOW_BYTES and len(raw_train) >= window:
-        # Indexing W-byte windows every W//2 bytes guarantees detection of any verbatim
-        # overlap of length >= 3*W//2 - 1 (95 bytes) across chunk boundaries.
-        stride = min(_DISJOINT_INDEX_STRIDE, window)
+        # Index every training offset (stride 1) so no non-stride-aligned overlap can slip through.
         train_windows = {
             raw_train[i : i + window]
-            for i in range(0, len(raw_train) - window + 1, stride)
+            for i in range(0, len(raw_train) - window + 1)
         }
-        if len(raw_train) >= window:
-            train_windows.add(raw_train[len(raw_train) - window :])
-        for offset in range(0, len(eval_bytes) - window + 1):
-            if eval_bytes[offset : offset + window] in train_windows:
+        eval_windows = [
+            eval_bytes[offset : offset + window]
+            for offset in range(0, len(eval_bytes) - window + 1)
+        ]
+        for ew in eval_windows:
+            if ew in train_windows:
                 raise ValidationError(
                     "Held-out eval shard shares verbatim byte overlap with training corpus"
                 )
+        if _has_chunk_join_overlap(chunks, eval_windows, window):
+            raise ValidationError(
+                "Held-out eval shard shares verbatim byte overlap across shuffled training chunk joins"
+            )
 
 
 class PublicCorpus:
@@ -325,6 +372,7 @@ class PublicCorpus:
         eval_digest = blake3_hex(raw_eval)
         _validate_train_eval_disjoint(chunks_tuple, raw_train, raw_eval, eval_digest)
 
+        self._raw_train: bytes = raw_train
         self._chunks: tuple[DatasetChunk, ...] = chunks_tuple
         self._eval_bytes: bytes = raw_eval
         self._eval_shard_digest: str = eval_digest
@@ -449,6 +497,71 @@ class PublicCorpus:
         # Positive 63-bit seed compatible with torch.Generator.manual_seed
         return int.from_bytes(digest[:8], "little") & 0x7FFFFFFFFFFFFFFF
 
+    def validate_round_disjoint(
+        self,
+        round_spec: RoundSpec,
+        *,
+        extra_slices: Iterable[bytes] = (),
+    ) -> None:
+        """Reject any complete next-token eval example overlapping training offsets or shuffled joins."""
+        if self._dataset_manifest_digest != round_spec.dataset_manifest_digest:
+            raise ValidationError(
+                f"Corpus dataset_manifest_digest mismatch: "
+                f"{self._dataset_manifest_digest} != {round_spec.dataset_manifest_digest}"
+            )
+        if self._eval_shard_digest != round_spec.eval_shard_digest:
+            raise ValidationError(
+                f"Corpus eval_shard_digest mismatch: "
+                f"{self._eval_shard_digest} != {round_spec.eval_shard_digest}"
+            )
+        seq_len = int(round_spec.inner_optimizer_config["seq_len"])
+        example_len = seq_len + 1
+        num_windows = (len(self._eval_bytes) - 1) // seq_len
+        if num_windows < 1:
+            raise ValidationError(
+                f"Eval shard length ({len(self._eval_bytes)}) is too short for seq_len={seq_len}"
+            )
+        eval_examples = [
+            self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
+            for i in range(num_windows)
+        ]
+
+        # 1. Check every training byte offset in the raw corpus
+        for ex in eval_examples:
+            if ex in self._raw_train:
+                raise ValidationError(
+                    f"Held-out eval shard next-token example (len={example_len}) overlaps training corpus"
+                )
+
+        # 2. Check across any distinct chunk join (a != b)
+        if _has_chunk_join_overlap(self._chunks, eval_examples, example_len):
+            raise ValidationError(
+                f"Held-out eval shard next-token example (len={example_len}) overlaps shuffled chunk join"
+            )
+
+        # 3. Check every worker's actual concatenated shuffled slice for this round
+        if round_spec.worker_roster:
+            worker_slices = self.assign_disjoint_slices(
+                round_id=round_spec.round_id,
+                shard_assignment_seed=round_spec.shard_assignment_seed,
+                worker_ids=round_spec.worker_roster,
+            )
+            for wid, sl in worker_slices.items():
+                for ex in eval_examples:
+                    if ex in sl:
+                        raise ValidationError(
+                            f"Held-out eval shard next-token example (len={example_len}) overlaps "
+                            f"worker {wid!r} assigned training slice"
+                        )
+
+        # 4. Check any caller-supplied slices
+        for sl in extra_slices:
+            for ex in eval_examples:
+                if ex in sl:
+                    raise ValidationError(
+                        f"Held-out eval shard next-token example (len={example_len}) overlaps supplied slice"
+                    )
+
     def derive_worker_assignment(
         self,
         round_spec: RoundSpec,
@@ -473,6 +586,7 @@ class PublicCorpus:
             raise ValidationError(
                 f"Worker {worker_id!r} is not in pinned RoundSpec.worker_roster"
             )
+        self.validate_round_disjoint(round_spec)
 
         chunk_map = self.assign_disjoint_chunk_ids(
             round_id=round_spec.round_id,
@@ -524,6 +638,7 @@ class PublicCorpus:
             if not isinstance(assigned_slice, (bytes, bytearray)):
                 raise ValidationError("assigned_slice must be bytes")
             provided = bytes(assigned_slice)
+            self.validate_round_disjoint(round_spec, extra_slices=(provided,))
             provided_digest = blake3_hex(provided)
             if (
                 provided_digest == round_spec.eval_shard_digest

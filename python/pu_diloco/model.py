@@ -10,7 +10,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from pu_diloco.spec import ValidationError
+from pu_diloco.spec import (
+    DEFAULT_EXECUTION_LIMITS,
+    ExecutionLimits,
+    ValidationError,
+    validate_eval_limits,
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +56,45 @@ class ModelConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelConfig:
         return cls(**data)
+
+    def expected_parameter_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the exact canonical parameter name -> shape mapping without allocating tensors."""
+        shapes: dict[str, tuple[int, ...]] = {
+            "token_emb.weight": (self.vocab_size, self.d_model),
+            "final_norm.weight": (self.d_model,),
+            "lm_head.weight": (self.vocab_size, self.d_model),
+        }
+        for i in range(self.n_layers):
+            shapes[f"blocks.{i}.attn_norm.weight"] = (self.d_model,)
+            shapes[f"blocks.{i}.attn.qkv.weight"] = (3 * self.d_model, self.d_model)
+            shapes[f"blocks.{i}.attn.out_proj.weight"] = (self.d_model, self.d_model)
+            shapes[f"blocks.{i}.mlp_norm.weight"] = (self.d_model,)
+            shapes[f"blocks.{i}.mlp.w_gate.weight"] = (self.d_ff, self.d_model)
+            shapes[f"blocks.{i}.mlp.w_up.weight"] = (self.d_ff, self.d_model)
+            shapes[f"blocks.{i}.mlp.w_down.weight"] = (self.d_model, self.d_ff)
+        return dict(sorted(shapes.items()))
+
+
+class ModelStateDict(dict[str, torch.Tensor]):
+    """Parameter state dict carrying the verified immutable ModelConfig that produced it."""
+
+    def __init__(
+        self,
+        items: dict[str, torch.Tensor] | list[tuple[str, torch.Tensor]] = (),
+        *,
+        model_config: ModelConfig,
+    ) -> None:
+        super().__init__(items)
+        if not isinstance(model_config, ModelConfig):
+            raise ValidationError("model_config must be a ModelConfig instance")
+        self._model_config = model_config
+
+    @property
+    def model_config(self) -> ModelConfig:
+        return self._model_config
+
+    def copy(self) -> ModelStateDict:
+        return ModelStateDict(super().copy(), model_config=self._model_config)
 
 
 class RMSNorm(nn.Module):
@@ -231,12 +275,15 @@ class TinyCausalLM(nn.Module):
             )
         return logits, loss
 
-    def parameter_state_dict(self) -> dict[str, torch.Tensor]:
+    def parameter_state_dict(self) -> ModelStateDict:
         """Return a canonical sorted dictionary of detached FP32 CPU parameter tensors."""
-        return {
-            name: param.detach().cpu().to(torch.float32).contiguous().clone()
-            for name, param in sorted(self.named_parameters(), key=lambda kv: kv[0])
-        }
+        return ModelStateDict(
+            {
+                name: param.detach().cpu().to(torch.float32).contiguous().clone()
+                for name, param in sorted(self.named_parameters(), key=lambda kv: kv[0])
+            },
+            model_config=self.config,
+        )
 
 
 def create_model(
@@ -307,8 +354,18 @@ def evaluate_loss(
     seq_len: int = 64,
     batch_size: int = 8,
     device: str | torch.device = "cpu",
+    execution_limits: ExecutionLimits | None = None,
 ) -> float:
     """Compute deterministic mean cross-entropy loss on held-out ``eval_bytes``."""
+    limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    validate_eval_limits(
+        seq_len=seq_len,
+        batch_size=batch_size,
+        n_heads=model.config.n_heads,
+        vocab_size=model.config.vocab_size,
+        max_model_seq_len=model.config.max_seq_len,
+        limits=limits,
+    )
     was_training = model.training
     model.eval()
     try:

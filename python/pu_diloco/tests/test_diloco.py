@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import struct
@@ -56,13 +57,16 @@ from pu_diloco.hash_utils import (
 from pu_diloco.model import ModelConfig, create_model, evaluate_loss
 from pu_diloco.runner import run_diloco_training
 from pu_diloco.spec import (
+    AuditConfigurationError,
     CheckpointIntegrityError,
     Commitment,
     CommitmentMismatchError,
     DuplicateRoundError,
     DuplicateSubmissionError,
+    ExecutionLimits,
     InsufficientQuorumError,
     MalformedDeltaError,
+    ResourceLimitError,
     RoundExpiredError,
     RoundSpec,
     UncommittedWorkerError,
@@ -71,7 +75,12 @@ from pu_diloco.spec import (
     default_inner_optimizer_config,
     default_outer_optimizer_config,
 )
-from pu_diloco.worker import DiLoCoWorker, WorkerPreparedRound
+from pu_diloco.worker import (
+    DiLoCoWorker,
+    WorkerPreparedRound,
+    run_local_inner_steps,
+    sample_deterministic_batch,
+)
 
 
 def _fast_inner_cfg() -> dict:
@@ -3009,6 +3018,102 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertEqual(set(finalize_result[0].accepted_workers), {"a", "b", "c"})
             self.assertEqual(finalize_result[0].rejected_workers.get("d"), "unrevealed")
 
+        # 4. Deadline-boundary ownership & consistent conditional-commit policy (Finding 4):
+        #    Launch first finalize_round at clock=99 (deadline=100) while store lock is held,
+        #    wait for phase=='finalizing', advance clock to 101, invoke a second finalize_round.
+        #    The second call MUST NOT clear _active, open_round MUST still be rejected, and once
+        #    the store lock releases, the owning finalizer MUST fail with RoundExpiredError without
+        #    committing child/edge/ledger and then release _active cleanly.
+        with tempfile.TemporaryDirectory() as td_dl:
+            store_dl, cfg_dl, corpus_dl, genesis_dl = self._setup_genesis(td_dl)
+            clock_now = [50]
+            spec_dl = self._make_spec(
+                genesis_dl,
+                corpus_dl,
+                workers,
+                deadline_epoch_ms=100,
+                seed_label=b"deadline-owner",
+            )
+            preps_dl = {
+                wid: DiLoCoWorker(wid, store_dl, corpus_dl).compute_round_update(spec_dl)
+                for wid in workers
+            }
+            agg_dl = ByzantineResilientAggregator(
+                store_dl,
+                cfg_dl,
+                corpus=corpus_dl,
+                clock_ms=lambda: clock_now[0],
+            )
+            agg_dl.open_round(spec_dl)
+            for wid in workers:
+                agg_dl.submit_commitment(1, preps_dl[wid].commitment)
+            agg_dl.close_commit_window(1)
+            for wid in workers:
+                agg_dl.submit_reveal(1, wid, preps_dl[wid].compressed_delta)
+
+            first_errors: list[BaseException] = []
+            first_results: list[object] = []
+
+            def _first_finalize() -> None:
+                try:
+                    first_results.append(agg_dl.finalize_round(corpus_dl.eval_bytes))
+                except BaseException as exc:
+                    first_errors.append(exc)
+
+            # Hold the store lock from this thread while launching the owning finalizer at clock=99
+            with agg_dl._store_lock():
+                clock_now[0] = 99
+                t1 = threading.Thread(target=_first_finalize)
+                t1.start()
+
+                # Wait until owning finalizer transitions phase -> 'finalizing'
+                deadline_wait = time.monotonic() + 5.0
+                while time.monotonic() < deadline_wait:
+                    with agg_dl._round_lock:
+                        if agg_dl._active is not None and agg_dl._active.phase == "finalizing":
+                            break
+                    time.sleep(0.005)
+                with agg_dl._round_lock:
+                    self.assertIsNotNone(agg_dl._active)
+                    self.assertEqual(agg_dl._active.phase, "finalizing")
+
+                # Advance clock past deadline_epoch_ms=100 while first finalizer owns the round
+                clock_now[0] = 101
+
+                # Second finalize_round MUST see in-flight finalization and MUST NOT clear _active
+                with self.assertRaises(ValidationError) as second_ctx:
+                    agg_dl.finalize_round(corpus_dl.eval_bytes)
+                self.assertNotIsInstance(second_ctx.exception, RoundExpiredError)
+                with agg_dl._round_lock:
+                    self.assertIsNotNone(agg_dl._active)
+                    self.assertEqual(agg_dl._active.phase, "finalizing")
+
+                # Coordinator cannot admit another round while the owning finalizer is in flight
+                spec_other = self._make_spec(
+                    genesis_dl,
+                    corpus_dl,
+                    workers,
+                    deadline_epoch_ms=200,
+                    seed_label=b"other-round",
+                )
+                with self.assertRaises(ValidationError):
+                    agg_dl.open_round(spec_other)
+
+            # Release store lock: owning finalizer sees clock=101 > deadline=100, aborts with
+            # RoundExpiredError without publishing child/edge/ledger, and releases _active.
+            t1.join(timeout=15.0)
+            self.assertFalse(t1.is_alive())
+            self.assertEqual(first_results, [])
+            self.assertEqual(len(first_errors), 1)
+            self.assertIsInstance(first_errors[0], RoundExpiredError)
+            self.assertIsNone(agg_dl._active)
+            self.assertEqual(agg_dl.applied_rounds, {})
+            self.assertEqual(list(store_dl.edges_dir.iterdir()), [])
+            self.assertEqual(
+                [p.name for p in store_dl.checkpoints_dir.iterdir() if not p.name.startswith(".")],
+                [genesis_dl],
+            )
+
     def test_s2_store_lock_rejects_dangling_and_existing_external_symlinks(self) -> None:
         """Cycle-3 Blocker 4: .commit.lock refuses symlinks (including dangling) with zero external file creation."""
         with tempfile.TemporaryDirectory() as store_td, tempfile.TemporaryDirectory() as ext_td:
@@ -3081,7 +3186,85 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 corpus.verify_worker_assignment(spec, "a", assigned_slice=poisoned_slice)
 
-        # 6. Genuinely disjoint custom train_text and eval_text succeeds cleanly
+        # 6. Exact Reviewer Finding 1 repro: non-stride-aligned 65-byte next-token examples
+        #    sampled from worker 'a''s shuffled slice MUST be rejected before training or gating.
+        roster5 = ("a", "b", "c", "d", "e")
+        slice_a = base.assign_disjoint_slices(
+            round_id=1, shard_assignment_seed=b"x" * 32, worker_ids=roster5
+        )["a"]
+        non_stride_eval = (
+            slice_a[585:650] + slice_a[517:581] + slice_a[757:821] + slice_a[904:968]
+        ).decode("utf-8")
+        with self.assertRaises(ValidationError):
+            PublicCorpus(eval_text=non_stride_eval)
+
+        # 7. Overlap spanning a shuffled chunk join (two non-adjacent chunks concatenated in worker 'a')
+        chunk_ids_a = base.assign_disjoint_chunk_ids(
+            round_id=1, shard_assignment_seed=b"x" * 32, worker_ids=roster5
+        )["a"]
+        self.assertGreaterEqual(len(chunk_ids_a), 2)
+        join_boundary_eval = (
+            slice_a[base.chunk_size - 32 : base.chunk_size + 33].decode("utf-8")
+            + " Completely independent coastal barometer telemetry passage." * 6
+        )
+        with self.assertRaises(ValidationError):
+            PublicCorpus(eval_text=join_boundary_eval)
+
+        # 8. Shorter configured seq_len (seq_len=32 -> 33-byte next-token example < 64B init window):
+        #    even if PublicCorpus() succeeds, round admission / assignment / worker / gating MUST
+        #    reject complete overlapping 33-byte next-token examples (including across shuffled joins)
+        #    BEFORE training or gating.
+        short_example = slice_a[base.chunk_size - 16 : base.chunk_size + 17].decode("utf-8")
+        self.assertEqual(len(short_example.encode("utf-8")), 33)
+        short_eval = (
+            short_example
+            + "Distinct maritime observatory sentence with zero overlap. " * 6
+        )
+        short_corpus = PublicCorpus(eval_text=short_eval)
+        with tempfile.TemporaryDirectory() as td_short:
+            store_s = CheckpointStore(td_short)
+            cfg_s = _fast_model_cfg()
+            model_s = create_model(cfg_s, seed=42)
+            gen_s = store_s.save_genesis(
+                weights=model_s.parameter_state_dict(),
+                model_config=cfg_s,
+                val_loss=4.0,
+            ).child_checkpoint_digest
+            short_inner = default_inner_optimizer_config(batch_size=4, seq_len=32)
+            short_spec = RoundSpec(
+                run_id="short-seq-disjoint",
+                round_id=1,
+                parent_checkpoint_digest=gen_s,
+                dataset_manifest_digest=short_corpus.dataset_manifest_digest,
+                shard_assignment_seed=b"x" * 32,
+                inner_steps_H=2,
+                inner_optimizer_config=short_inner,
+                outer_optimizer_config=default_outer_optimizer_config(compression="fp16"),
+                eval_shard_digest=short_corpus.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=roster5,
+            )
+            agg_s = ByzantineResilientAggregator(store_s, cfg_s, corpus=short_corpus)
+            with mock.patch(
+                "pu_diloco.worker.run_local_inner_steps",
+                side_effect=AssertionError("must reject overlapping eval example before training"),
+            ), mock.patch(
+                "pu_diloco.aggregator.evaluate_loss",
+                side_effect=AssertionError("must reject overlapping eval example before gating"),
+            ):
+                with self.assertRaises(ValidationError):
+                    agg_s.open_round(short_spec)
+                with self.assertRaises(ValidationError):
+                    DiLoCoWorker("a", store_s, short_corpus).compute_round_update(short_spec)
+                with self.assertRaises(ValidationError):
+                    agg_s.evaluate_validation_gate(
+                        parent_weights=model_s.parameter_state_dict(),
+                        candidate_weights=model_s.parameter_state_dict(),
+                        eval_bytes=short_corpus.eval_bytes,
+                        round_spec=short_spec,
+                    )
+
+        # 9. Genuinely disjoint custom train_text and eval_text succeeds cleanly
         custom_train = "".join(
             f"Training chronicle record {i:04d} from workshop ledger alpha.\n" for i in range(80)
         )
@@ -3211,6 +3394,508 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                     )
                 )
             self.assertEqual(list(tiny_store.edges_dir.iterdir()), [])
+
+    def test_s9_two_round_eval_shard_rotation_persists_and_verifies_after_reopen(self) -> None:
+        """Finding 2: Two-round chain with changed eval shard persists & integrity-binds parent baseline."""
+        roster = ("a", "b", "c", "d", "e")
+        cfg = ModelConfig()
+        inner_cfg = default_inner_optimizer_config()
+        outer_cfg = default_outer_optimizer_config(compression="fp16")
+        corpus_r1 = PublicCorpus()
+        corpus_r2 = PublicCorpus(
+            eval_text=(
+                "An entirely different passage for testing held-out loss. " * 15 + "Q" * 160
+            )
+        )
+        self.assertEqual(corpus_r1.dataset_manifest_digest, corpus_r2.dataset_manifest_digest)
+        self.assertNotEqual(corpus_r1.eval_shard_digest, corpus_r2.eval_shard_digest)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            gen_model = create_model(cfg, seed=42)
+            gen_loss = evaluate_loss(
+                gen_model,
+                corpus_r1.eval_bytes,
+                seq_len=int(inner_cfg["seq_len"]),
+                batch_size=int(inner_cfg["batch_size"]),
+            )
+            gen_digest = store.save_genesis(
+                weights=gen_model.parameter_state_dict(),
+                model_config=cfg,
+                val_loss=gen_loss,
+                eval_shard_digest=corpus_r1.eval_shard_digest,
+                eval_seq_len=int(inner_cfg["seq_len"]),
+                eval_batch_size=int(inner_cfg["batch_size"]),
+            ).child_checkpoint_digest
+
+            # Round 1 on built-in eval shard
+            spec1 = RoundSpec(
+                run_id="eval-rotation",
+                round_id=1,
+                parent_checkpoint_digest=gen_digest,
+                dataset_manifest_digest=corpus_r1.dataset_manifest_digest,
+                shard_assignment_seed=b"x" * 32,
+                inner_steps_H=8,
+                inner_optimizer_config=inner_cfg,
+                outer_optimizer_config=outer_cfg,
+                eval_shard_digest=corpus_r1.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=roster,
+            )
+            agg1 = ByzantineResilientAggregator(store, cfg, corpus=corpus_r1)
+            agg1.open_round(spec1)
+            preps1 = {
+                wid: DiLoCoWorker(wid, store, corpus_r1).compute_round_update(spec1)
+                for wid in roster
+            }
+            for wid in roster:
+                agg1.submit_commitment(1, preps1[wid].commitment)
+            agg1.close_commit_window(1)
+            for wid in roster:
+                agg1.submit_reveal(1, wid, preps1[wid].compressed_delta)
+            res1 = agg1.finalize_round(corpus_r1.eval_bytes, corpus=corpus_r1)
+
+            # Round 2 on completely different eval shard with same training corpus
+            spec2 = RoundSpec(
+                run_id="eval-rotation",
+                round_id=2,
+                parent_checkpoint_digest=res1.child_checkpoint_digest,
+                dataset_manifest_digest=corpus_r2.dataset_manifest_digest,
+                shard_assignment_seed=b"x" * 32,
+                inner_steps_H=8,
+                inner_optimizer_config=inner_cfg,
+                outer_optimizer_config=outer_cfg,
+                eval_shard_digest=corpus_r2.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=roster,
+            )
+            agg2 = ByzantineResilientAggregator(store, cfg, corpus=corpus_r2)
+            agg2.open_round(spec2)
+            preps2 = {
+                wid: DiLoCoWorker(wid, store, corpus_r2).compute_round_update(spec2)
+                for wid in roster
+            }
+            for wid in roster:
+                agg2.submit_commitment(2, preps2[wid].commitment)
+            agg2.close_commit_window(2)
+            for wid in roster:
+                agg2.submit_reveal(2, wid, preps2[wid].compressed_delta)
+            res2 = agg2.finalize_round(corpus_r2.eval_bytes, corpus=corpus_r2)
+
+            # Reopen fresh store from disk and verify full two-round lineage chain
+            reopened = CheckpointStore(td)
+            self.assertTrue(
+                reopened.verify_lineage_chain(
+                    [gen_digest, res1.child_checkpoint_digest, res2.child_checkpoint_digest],
+                    [spec1, spec2],
+                )
+            )
+            edge2 = reopened.load_lineage_edge(res1.child_checkpoint_digest, 2)
+            ckpt2 = reopened.load_checkpoint(res2.child_checkpoint_digest)
+            self.assertEqual(edge2.parent_val_loss, res2.parent_val_loss)
+            self.assertEqual(ckpt2.manifest.parent_val_loss, res2.parent_val_loss)
+            self.assertEqual(edge2.eval_shard_digest, corpus_r2.eval_shard_digest)
+            self.assertEqual(ckpt2.manifest.eval_shard_digest, corpus_r2.eval_shard_digest)
+
+            # Tampering with parent_val_loss in manifest.json breaks BLAKE3 checkpoint digest
+            m2_path = reopened.checkpoint_path(res2.child_checkpoint_digest) / "manifest.json"
+            orig_m2 = m2_path.read_text(encoding="utf-8")
+            tampered_m2 = json.loads(orig_m2)
+            tampered_m2["parent_val_loss"] = 99.0
+            m2_path.write_text(json.dumps(tampered_m2), encoding="utf-8")
+            with self.assertRaises(CheckpointIntegrityError):
+                reopened.load_checkpoint(res2.child_checkpoint_digest)
+            m2_path.write_text(orig_m2, encoding="utf-8")
+
+            # Tampering with parent_val_loss in edge JSON breaks verify_lineage_chain
+            e2_path = reopened.edge_path(res1.child_checkpoint_digest, 2)
+            orig_e2 = e2_path.read_text(encoding="utf-8")
+            tampered_e2 = json.loads(orig_e2)
+            tampered_e2["parent_val_loss"] = 99.0
+            e2_path.write_text(json.dumps(tampered_e2), encoding="utf-8")
+            with self.assertRaises(CheckpointIntegrityError):
+                reopened.verify_lineage_chain(
+                    [gen_digest, res1.child_checkpoint_digest, res2.child_checkpoint_digest],
+                    [spec1, spec2],
+                )
+            e2_path.write_text(orig_e2, encoding="utf-8")
+
+    def test_inv7_local_execution_limits_reject_before_allocation(self) -> None:
+        """Finding 3: Local host batch/token/attention/step/time limits fail before tensor allocation."""
+        workers = ("a", "b", "c", "d")
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            parent_weights = store.load_checkpoint(genesis_digest).weights
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            worker = DiLoCoWorker("a", store, corpus)
+
+            # 1. Exact Reviewer Finding 3 repro: batch_size=67_108_864, seq_len=64
+            huge_batch_spec = RoundSpec(
+                run_id="inv7-huge-batch",
+                round_id=1,
+                parent_checkpoint_digest=genesis_digest,
+                dataset_manifest_digest=corpus.dataset_manifest_digest,
+                shard_assignment_seed=b"z" * 32,
+                inner_steps_H=1,
+                inner_optimizer_config=default_inner_optimizer_config(
+                    batch_size=67_108_864, seq_len=64
+                ),
+                outer_optimizer_config=default_outer_optimizer_config(compression="fp16"),
+                eval_shard_digest=corpus.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=workers,
+            )
+
+            with mock.patch(
+                "pu_diloco.worker.TinyCausalLM",
+                side_effect=AssertionError("must not construct model when limits exceeded"),
+            ), mock.patch(
+                "pu_diloco.aggregator.TinyCausalLM",
+                side_effect=AssertionError("must not construct model when limits exceeded"),
+            ), mock.patch(
+                "pu_diloco.worker.torch.randint",
+                side_effect=AssertionError("must not call torch.randint when limits exceeded"),
+            ):
+                with self.assertRaises(ResourceLimitError):
+                    agg.open_round(huge_batch_spec)
+                with self.assertRaises(ResourceLimitError):
+                    worker.compute_round_update(huge_batch_spec)
+                with self.assertRaises(ResourceLimitError):
+                    run_local_inner_steps(
+                        round_spec=huge_batch_spec,
+                        parent_weights=parent_weights,
+                        model_config=cfg,
+                        shard_bytes=corpus.chunks[0].data,
+                        worker_seed=1,
+                    )
+                with self.assertRaises(ResourceLimitError):
+                    sample_deterministic_batch(
+                        torch.zeros(128, dtype=torch.long),
+                        batch_size=67_108_864,
+                        seq_len=64,
+                        generator=torch.Generator(device="cpu").manual_seed(1),
+                    )
+                with self.assertRaises(ResourceLimitError):
+                    audit_worker_update(
+                        huge_batch_spec,
+                        parent_weights,
+                        corpus.chunks[0].data,
+                        1,
+                        b"",
+                        1e-2,
+                        model_config=cfg,
+                    )
+                with self.assertRaises(ResourceLimitError):
+                    agg.evaluate_validation_gate(
+                        parent_weights=parent_weights,
+                        candidate_weights=parent_weights,
+                        eval_bytes=corpus.eval_bytes,
+                        round_spec=huge_batch_spec,
+                    )
+
+                # 2. Attention memory cap (small batch/seq that still exceeds tight attention limit)
+                tight_attn_limits = ExecutionLimits(max_attention_bytes=1024)
+                normal_spec = self._make_spec(genesis_digest, corpus, list(workers))
+                with self.assertRaises(ResourceLimitError):
+                    ByzantineResilientAggregator(
+                        store, cfg, corpus=corpus, execution_limits=tight_attn_limits
+                    ).open_round(normal_spec)
+                with self.assertRaises(ResourceLimitError):
+                    DiLoCoWorker(
+                        "a", store, corpus, execution_limits=tight_attn_limits
+                    ).compute_round_update(normal_spec)
+                with self.assertRaises(ResourceLimitError):
+                    audit_worker_update(
+                        normal_spec,
+                        parent_weights,
+                        corpus.chunks[0].data,
+                        1,
+                        b"",
+                        1e-2,
+                        model_config=cfg,
+                        execution_limits=tight_attn_limits,
+                    )
+
+                # 3. Step count cap (inner_steps_H > local max_inner_steps_H)
+                huge_h_spec = self._make_spec(
+                    genesis_digest, corpus, list(workers), inner_steps_H=5000
+                )
+                with self.assertRaises(ResourceLimitError):
+                    agg.open_round(huge_h_spec)
+                with self.assertRaises(ResourceLimitError):
+                    worker.compute_round_update(huge_h_spec)
+
+            # 4. Wall-clock step budget enforced inside run_local_inner_steps
+            ticks = iter([0.0, 0.5, 5.0])
+            tight_time = ExecutionLimits(max_wall_time_s=1.0)
+            with mock.patch("pu_diloco.worker.time.monotonic", side_effect=lambda: next(ticks)):
+                with self.assertRaises(ResourceLimitError):
+                    run_local_inner_steps(
+                        round_spec=normal_spec,
+                        parent_weights=parent_weights,
+                        model_config=cfg,
+                        shard_bytes=corpus.assign_disjoint_slices(
+                            round_id=1,
+                            shard_assignment_seed=normal_spec.shard_assignment_seed,
+                            worker_ids=workers,
+                        )["a"],
+                        worker_seed=1,
+                        execution_limits=tight_time,
+                    )
+
+    def test_s9_directory_fsync_failure_propagates_retains_recovery_and_recovers_on_restart(self) -> None:
+        """Finding 5: EIO on checkpoints/ and edges/ dir fsync fails publication, retains journal, and recovers."""
+        workers = ["a", "b", "c", "d"]
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            spec = self._make_spec(genesis_digest, corpus, workers, seed_label=b"dir-fsync-eio")
+            preps = {
+                wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec)
+                for wid in workers
+            }
+
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec)
+            for wid in workers:
+                agg.submit_commitment(1, preps[wid].commitment)
+            agg.close_commit_window(1)
+            for wid in workers:
+                agg.submit_reveal(1, wid, preps[wid].compressed_delta)
+
+            # Inject EIO ONLY when os.fsync is called on checkpoints/ or edges/ directory descriptors
+            ckpts_stat = os.stat(store.checkpoints_dir)
+            edges_stat = os.stat(store.edges_dir)
+            target_inodes = {
+                (ckpts_stat.st_dev, ckpts_stat.st_ino),
+                (edges_stat.st_dev, edges_stat.st_ino),
+            }
+            real_fsync = os.fsync
+            faulted_dirs: list[str] = []
+
+            def _faulting_fsync(fd: int) -> None:
+                st = os.fstat(fd)
+                key = (st.st_dev, st.st_ino)
+                if key in target_inodes:
+                    label = (
+                        "checkpoints"
+                        if key == (ckpts_stat.st_dev, ckpts_stat.st_ino)
+                        else "edges"
+                    )
+                    faulted_dirs.append(label)
+                    raise OSError(errno.EIO, f"injected dir fsync EIO on {label}")
+                return real_fsync(fd)
+
+            with mock.patch("os.fsync", side_effect=_faulting_fsync):
+                with self.assertRaises(OSError) as ctx:
+                    agg.finalize_round(corpus.eval_bytes)
+            self.assertEqual(ctx.exception.errno, errno.EIO)
+            self.assertIn("checkpoints", faulted_dirs)
+
+            # Round MUST NOT be in the ledger, and .pending_commit.json MUST be retained because
+            # rollback directory syncs also failed with EIO (uncertain durability outcome).
+            self.assertEqual(agg._read_ledger_file_locked(), {})
+            pending_path = store.root_dir / ".pending_commit.json"
+            self.assertTrue(pending_path.exists())
+
+            # Now clear the EIO fault and restart a fresh aggregator on the same store:
+            # startup recovery MUST reconcile .pending_commit.json cleanly and leave genesis intact.
+            restarted_store = CheckpointStore(td)
+            restarted_agg = ByzantineResilientAggregator(restarted_store, cfg, corpus=corpus)
+            self.assertFalse(pending_path.exists())
+            self.assertEqual(restarted_agg.applied_rounds, {})
+            self.assertEqual(list(restarted_store.edges_dir.iterdir()), [])
+            self.assertEqual(
+                [
+                    p.name
+                    for p in restarted_store.checkpoints_dir.iterdir()
+                    if not p.name.startswith(".")
+                ],
+                [genesis_digest],
+            )
+
+            # Also test EIO only on edges/ dir fsync (after checkpoints/ rename+sync succeeds)
+            restarted_agg.open_round(spec)
+            for wid in workers:
+                restarted_agg.submit_commitment(1, preps[wid].commitment)
+            restarted_agg.close_commit_window(1)
+            for wid in workers:
+                restarted_agg.submit_reveal(1, wid, preps[wid].compressed_delta)
+
+            edges_only_key = (edges_stat.st_dev, edges_stat.st_ino)
+            edges_fault_hits = []
+
+            def _fault_edges_only(fd: int) -> None:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) == edges_only_key:
+                    edges_fault_hits.append("edges")
+                    raise OSError(errno.EIO, "injected edges dir fsync EIO")
+                return real_fsync(fd)
+
+            with mock.patch("os.fsync", side_effect=_fault_edges_only):
+                with self.assertRaises(OSError) as ctx_edges:
+                    restarted_agg.finalize_round(corpus.eval_bytes)
+            self.assertEqual(ctx_edges.exception.errno, errno.EIO)
+            self.assertTrue(edges_fault_hits)
+            self.assertTrue(pending_path.exists())
+
+            # Final restart reconciles cleanly and retrying without fault commits and verifies
+            final_store = CheckpointStore(td)
+            final_agg = ByzantineResilientAggregator(final_store, cfg, corpus=corpus)
+            self.assertFalse(pending_path.exists())
+            self.assertEqual(final_agg.applied_rounds, {})
+            final_agg.open_round(spec)
+            for wid in workers:
+                final_agg.submit_commitment(1, preps[wid].commitment)
+            final_agg.close_commit_window(1)
+            for wid in workers:
+                final_agg.submit_reveal(1, wid, preps[wid].compressed_delta)
+            res = final_agg.finalize_round(corpus.eval_bytes)
+            self.assertTrue(
+                final_store.verify_lineage_chain(
+                    [genesis_digest, res.child_checkpoint_digest], [spec]
+                )
+            )
+
+    def test_s9_six_argument_replay_audit_non_default_heads_and_missing_config(self) -> None:
+        """Finding 6: Six-argument audit_worker_update accepts honest non-default heads and never guesses."""
+        cfg = ModelConfig(n_heads=2, rope_theta=50000.0, rms_norm_eps=1e-5)
+        corpus = PublicCorpus()
+        inner_cfg = _fast_inner_cfg()
+        roster = ("worker-0", "worker-1", "worker-2", "worker-3")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            model = create_model(cfg, seed=19)
+            weights = model.parameter_state_dict()
+            gen_loss = evaluate_loss(model, corpus.eval_bytes, seq_len=64, batch_size=4)
+            genesis = store.save_genesis(
+                weights=weights,
+                model_config=cfg,
+                val_loss=gen_loss,
+            )
+
+            spec = RoundSpec(
+                run_id="six-arg-nondefault",
+                round_id=1,
+                parent_checkpoint_digest=genesis.child_checkpoint_digest,
+                dataset_manifest_digest=corpus.dataset_manifest_digest,
+                shard_assignment_seed=blake3_digest(b"six-arg-seed"),
+                inner_steps_H=6,
+                inner_optimizer_config=inner_cfg,
+                outer_optimizer_config=default_outer_optimizer_config(compression="fp16"),
+                eval_shard_digest=corpus.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=roster,
+            )
+            slices = corpus.assign_disjoint_slices(
+                round_id=1,
+                shard_assignment_seed=spec.shard_assignment_seed,
+                worker_ids=roster,
+            )
+            prep = DiLoCoWorker("worker-0", store, corpus).compute_round_update(
+                spec, slices["worker-0"]
+            )
+
+            # 1. Exact six-argument public API with parameter_state_dict()
+            res_model_dict = audit_worker_update(
+                spec,
+                weights,
+                slices["worker-0"],
+                prep.worker_seed,
+                prep.compressed_delta,
+                1e-2,
+            )
+            self.assertTrue(res_model_dict.passed, res_model_dict)
+            self.assertEqual(res_model_dict.max_abs_diff, 0.0)
+            self.assertEqual(res_model_dict.reason, "ok")
+
+            # 2. Exact six-argument public API with CheckpointStore.load_checkpoint().weights
+            loaded_ckpt = store.load_checkpoint(genesis.child_checkpoint_digest)
+            res_loaded = audit_worker_update(
+                spec,
+                loaded_ckpt.weights,
+                slices["worker-0"],
+                prep.worker_seed,
+                prep.compressed_delta,
+                1e-2,
+            )
+            self.assertTrue(res_loaded.passed, res_loaded)
+            self.assertEqual(res_loaded.max_abs_diff, 0.0)
+
+            # 3. Exact six-argument public API with plain dict copy of verified checkpoint weights
+            plain_dict = {k: v.clone() for k, v in weights.items()}
+            res_plain = audit_worker_update(
+                spec,
+                plain_dict,
+                slices["worker-0"],
+                prep.worker_seed,
+                prep.compressed_delta,
+                1e-2,
+            )
+            self.assertTrue(res_plain.passed, res_plain)
+            self.assertEqual(res_plain.max_abs_diff, 0.0)
+
+            # 4. Exact six-argument public API with RoundSpec.model_config pinned (even for unregistered digest)
+            spec_with_cfg = RoundSpec(
+                run_id="six-arg-pinned-cfg",
+                round_id=1,
+                parent_checkpoint_digest=blake3_hex(b"unregistered-parent-with-cfg"),
+                dataset_manifest_digest=corpus.dataset_manifest_digest,
+                shard_assignment_seed=spec.shard_assignment_seed,
+                inner_steps_H=6,
+                inner_optimizer_config=inner_cfg,
+                outer_optimizer_config=default_outer_optimizer_config(compression="fp16"),
+                eval_shard_digest=corpus.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=roster,
+                model_config=cfg.to_dict(),
+            )
+            res_spec_cfg = audit_worker_update(
+                spec_with_cfg,
+                plain_dict,
+                slices["worker-0"],
+                prep.worker_seed,
+                prep.compressed_delta,
+                1e-2,
+            )
+            self.assertTrue(res_spec_cfg.passed, res_spec_cfg)
+            self.assertEqual(res_spec_cfg.max_abs_diff, 0.0)
+
+            # 5. Missing configuration MUST raise AuditConfigurationError, NOT return a cheating verdict
+            spec_no_cfg = RoundSpec(
+                run_id="six-arg-missing-cfg",
+                round_id=1,
+                parent_checkpoint_digest=blake3_hex(b"completely-unknown-parent"),
+                dataset_manifest_digest=corpus.dataset_manifest_digest,
+                shard_assignment_seed=spec.shard_assignment_seed,
+                inner_steps_H=6,
+                inner_optimizer_config=inner_cfg,
+                outer_optimizer_config=default_outer_optimizer_config(compression="fp16"),
+                eval_shard_digest=corpus.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=roster,
+            )
+            with self.assertRaises(AuditConfigurationError):
+                audit_worker_update(
+                    spec_no_cfg,
+                    plain_dict,
+                    slices["worker-0"],
+                    prep.worker_seed,
+                    prep.compressed_delta,
+                    1e-2,
+                )
+
+            # 6. Conflicting explicit model_config vs parent_state ModelConfig raises AuditConfigurationError
+            with self.assertRaises(AuditConfigurationError):
+                audit_worker_update(
+                    spec,
+                    weights,
+                    slices["worker-0"],
+                    prep.worker_seed,
+                    prep.compressed_delta,
+                    1e-2,
+                    model_config=ModelConfig(n_heads=4),
+                )
 
 
 if __name__ == "__main__":

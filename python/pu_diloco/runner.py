@@ -87,6 +87,9 @@ def run_diloco_training(
         weights=genesis_model.parameter_state_dict(),
         model_config=cfg,
         val_loss=genesis_val_loss,
+        eval_shard_digest=data.eval_shard_digest,
+        eval_seq_len=int(inner_cfg["seq_len"]),
+        eval_batch_size=int(inner_cfg["batch_size"]),
     )
 
     aggregator = ByzantineResilientAggregator(store, cfg, corpus=data, device=device)
@@ -125,6 +128,7 @@ def run_diloco_training(
             eval_shard_digest=data.eval_shard_digest,
             deadline_epoch_ms=int(time.time() * 1000) + 60_000,
             worker_roster=pinned_roster,
+            model_config=cfg.to_dict(),
         )
 
         slices = data.assign_disjoint_slices(
