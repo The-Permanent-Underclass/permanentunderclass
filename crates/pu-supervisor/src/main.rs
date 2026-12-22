@@ -15,7 +15,7 @@ use std::{
     process::ExitCode,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const OPS: ClosedOpSet = ClosedOpSet::NONE
@@ -35,17 +35,21 @@ fn exchange<'a>(
 ) -> Result<ReceivedFrame<'a>, u16> {
     let deadline = request
         .session_meta()
-        .map_or_else(|| now() + 30_000, |m| m.deadline_ms);
+        .map_or_else(|| now().saturating_add(30_000), |m| m.deadline_ms);
     let remaining = deadline.saturating_sub(now()).min(30_000);
     if remaining == 0 {
         return Err(ERR_ATTEMPT);
     }
+    let expires = Instant::now() + Duration::from_millis(remaining);
     let cancel = worker.cancellation();
     let (tx, rx) = mpsc::channel();
     let result = thread::scope(|scope| {
         let timer = thread::Builder::new()
             .spawn_scoped(scope, move || {
-                if rx.recv_timeout(Duration::from_millis(remaining)).is_err() {
+                if rx
+                    .recv_timeout(expires.saturating_duration_since(Instant::now()))
+                    .is_err()
+                {
                     cancel.cancel();
                 }
             })
@@ -55,7 +59,7 @@ fn exchange<'a>(
         timer.join().map_err(|_| ERR_ATTEMPT)?;
         result.map_err(|_| ERR_ATTEMPT)
     })?;
-    if now() >= deadline || matches!(*result, Frame::Error { .. }) {
+    if Instant::now() >= expires || now() >= deadline || matches!(*result, Frame::Error { .. }) {
         return Err(ERR_ATTEMPT);
     }
     Ok(result)

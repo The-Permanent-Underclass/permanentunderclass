@@ -82,9 +82,11 @@ Each request is `version:u16 = 1`, `opcode:u16`, then one `pu-proto` PU01 frame,
 | --- | --- |
 | 2 `LoadStage` | `Hello` echoes the first 16 bytes of BLAKE3 over `stage.json`. Rust creates this private manifest slice with model ID, stage ID, half-open layer range, verified read-only shard paths and execution parameters. Both snapshots and shared weights pass `pu-shards` before launch. |
 | 3 `ReserveKv` | `ReserveKv` echoes `max_tokens` and metadata. Before the cursor exists, `seq_pos` carries `batch_size`. One assignment has one live session, capped at 256 MiB of state per stage. |
-| 4 `Forward` | `ForwardReq` → `ForwardResp`. Zero optional flags. FP32 `[batch, tokens, boundary_width]` and consecutive int32 positions. `boundary_width = hidden_size * state_width_multiplier`. The CPU backend limits each call to 2²⁵ attention scores. |
-| 7 `RewindKv` | `ReserveKv` echoes current cursor in `seq_pos`, new cursor in `max_tokens`. Truncation changes only a logical cursor. |
+| 4 `Forward` | `ForwardReq` → `ForwardResp`. Zero optional flags. FP32 `[batch, tokens, boundary_width]` and consecutive int32 positions. `boundary_width = hidden_size * state_width_multiplier`. Before embedding lookup the client checks the 64 MiB PU01 payload limit, 2²⁵ attention scores and 256 MiB of local FP32 logits per call. |
+| 7 `RewindKv` | `ReserveKv` echoes current cursor in `seq_pos`, new cursor in `max_tokens`. After acknowledgement all endpoints use `generation + 1` and the new logical cursor. Reject generation overflow with code 4. |
 | 8 `FreeSession` | `Cancel` is echoed only after dropping session state. |
+
+A rewind never copies KV rows. Advancing the generation prevents replay at an identical cursor and anchor. After `FreeSession`, the supervisor and workers retain only a replay high-water mark per nonce for the channel lifetime. Reuse requires a strictly greater `(generation, attempt_id)` pair in lexicographic order. A channel accepts at most 4,096 distinct nonces; it rejects further ones with code 4 rather than evicting replay protection.
 
 Each stage starts with 32 zero bytes. For every appended zero-based position `p`, its next anchor is `BLAKE3(previous || p:u32 || layer_start:u32 || layer_end:u32)`. The supervisor tracks both chains and checks the full echoed metadata and Unix millisecond deadline. Rewind restores the anchor at the new cursor. The client checks the last stage's chain. Anchors bind position, not activation correctness.
 

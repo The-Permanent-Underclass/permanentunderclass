@@ -1,7 +1,8 @@
 use super::{exchange, Plan};
-use pu_proto::{Cut, DType, Frame, SessionMeta, SessionQuota, TensorCut, MAX_LOGICAL_FRAME_BYTES};
+use pu_proto::{registry::TensorDescV1, Cut, DType, Frame, SessionMeta, SessionQuota, TensorCut};
 use pu_sandbox::{Opcode, SandboxedWorker};
 use pu_shards::LayerRange;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ERR_UNSUPPORTED_OP: u16 = 1;
@@ -69,22 +70,18 @@ fn relay(cut: &Cut, kv_anchor: Anchor) -> Cut {
 }
 
 struct Reservation {
-    id: SessionMeta,
+    // Last acknowledged cursor per stage. They can differ during abort.
+    cursors: [SessionMeta; 2],
     batch: u32,
-    pos: u32,
     history: Vec<[Anchor; 2]>,
 }
 
 impl Reservation {
     fn validate(&self, m: &SessionMeta) -> Result<(), u16> {
-        m.validate_freshness(
-            &self.id.session_nonce,
-            self.id.attempt_id,
-            self.id.generation,
-            now(),
-        )
-        .map_err(|_| ERR_STALE)?;
-        if m.generation != self.id.generation || m.seq_pos != self.pos {
+        let id = self.cursors[0];
+        m.validate_freshness(&id.session_nonce, id.attempt_id, id.generation, now())
+            .map_err(|_| ERR_STALE)?;
+        if m.generation != id.generation || m.seq_pos != id.seq_pos {
             return Err(ERR_STALE);
         }
         Ok(())
@@ -98,7 +95,8 @@ impl Reservation {
         input: &Cut,
     ) -> Result<Frame, u16> {
         let length = input.hidden_states.shape[1]; // pu-proto checked rank and nonzero dimensions
-        let end = self.pos.checked_add(length).ok_or(ERR_CAP)?;
+        let pos = meta.seq_pos;
+        let end = pos.checked_add(length).ok_or(ERR_CAP)?;
         if end as usize >= self.history.len() {
             return Err(ERR_CAP);
         }
@@ -110,18 +108,26 @@ impl Reservation {
         if scores > 1 << 25 {
             return Err(ERR_CAP);
         }
-        let start = self.history[self.pos as usize];
+        let start = self.history[pos as usize];
         if input.kv_anchor != start[1] {
             return Err(ERR_STALE);
         }
-        if !valid_cut(input, self.batch, plan.width, self.pos, length) {
+        if !valid_cut(input, self.batch, plan.width, pos, length) {
             return Err(ERR_INVALID);
         }
         // The client sees only B's chain. Each stage receives its own prior anchor.
+        // No optional tensors are allowed. A reply cannot be larger than
+        // its request, even when the global frame cap would permit it.
+        let response_bytes = SessionMeta::SIZE
+            + 1
+            + start[0].len()
+            + 2 * TensorDescV1::SIZE
+            + input.hidden_states.data.len()
+            + input.position_ids.data.len();
         let mut cut = relay(input, start[0]);
         for (i, worker) in workers.iter_mut().enumerate() {
             let mut anchor = start[i];
-            for p in self.pos..end {
+            for p in pos..end {
                 anchor = advance(anchor, p, plan.stages[i].layers);
                 self.history[p as usize + 1][i] = anchor;
             }
@@ -133,28 +139,31 @@ impl Reservation {
                 },
                 cut,
             };
-            let quota = SessionQuota::new(MAX_LOGICAL_FRAME_BYTES);
+            let quota = SessionQuota::new(response_bytes);
             let reply = exchange(worker, Opcode::StageFwd, &request, &quota)?;
             let Frame::ForwardResp { cut: out, .. } = &*reply else {
                 return Err(ERR_ATTEMPT);
             };
-            if out.kv_anchor != anchor || !valid_cut(out, self.batch, plan.width, self.pos, length)
-            {
+            if out.kv_anchor != anchor || !valid_cut(out, self.batch, plan.width, pos, length) {
                 return Err(ERR_ATTEMPT);
             }
+            self.cursors[i].seq_pos = end;
             cut = relay(out, anchor);
         }
         if now() >= meta.deadline_ms {
             return Err(ERR_ATTEMPT);
         }
-        self.pos = end;
         Ok(Frame::ForwardResp { meta, cut })
     }
 }
 
+// Never evict a replay fence while its IPC channel is live.
+const MAX_NONCES: usize = 4096;
+
 #[derive(Default)]
 pub struct Attempt {
     session: Option<Reservation>,
+    retired: HashMap<[u8; 16], (u32, u64)>,
     pub free_acks: u8,
 }
 
@@ -196,8 +205,14 @@ impl Attempt {
             return Err(ERR_STALE);
         }
         if let (Opcode::ReserveKv, Frame::ReserveKv { max_tokens, .. }) = (op, req) {
-            if self.session.is_some() {
+            let previous = self.retired.get(&meta.session_nonce);
+            if self.session.is_some()
+                || previous.is_some_and(|&old| (meta.generation, meta.attempt_id) <= old)
+            {
                 return Err(ERR_STALE);
+            }
+            if previous.is_none() && self.retired.len() >= MAX_NONCES {
+                return Err(ERR_CAP);
             }
             let batch = meta.seq_pos;
             let n = *max_tokens;
@@ -214,9 +229,12 @@ impl Attempt {
             history.resize(n as usize + 1, [[0; 32]; 2]);
             self.free_acks = 0;
             self.session = Some(Reservation {
-                id: meta,
+                cursors: [0, 1].map(|stage_id| SessionMeta {
+                    stage_id,
+                    seq_pos: 0,
+                    ..meta
+                }),
                 batch,
-                pos: 0,
                 history,
             });
             for (i, worker) in workers.iter_mut().enumerate() {
@@ -242,9 +260,12 @@ impl Attempt {
                 s.forward(plan, workers, meta, cut)
             }
             (Opcode::RewindKv, Frame::ReserveKv { max_tokens, .. }) => {
-                if *max_tokens > s.pos {
+                if *max_tokens > meta.seq_pos {
                     return Err(ERR_INVALID);
                 }
+                // A rewind can revisit an identical position and anchor. Fence
+                // the discarded branch before accepting any more requests.
+                let next = meta.generation.checked_add(1).ok_or(ERR_CAP)?;
                 for (i, worker) in workers.iter_mut().enumerate() {
                     control(
                         worker,
@@ -255,8 +276,9 @@ impl Attempt {
                         },
                         *max_tokens,
                     )?;
+                    s.cursors[i].seq_pos = *max_tokens;
+                    s.cursors[i].generation = next;
                 }
-                s.pos = *max_tokens;
                 Ok(Frame::ReserveKv {
                     meta,
                     max_tokens: *max_tokens,
@@ -275,6 +297,8 @@ impl Attempt {
                     )?;
                     self.free_acks |= 1 << i;
                 }
+                self.retired
+                    .insert(meta.session_nonce, (meta.generation, meta.attempt_id));
                 self.session = None;
                 Ok(Frame::Cancel { meta })
             }
@@ -286,10 +310,8 @@ impl Attempt {
         if let Some(s) = self.session.take() {
             for (i, worker) in workers.iter_mut().enumerate() {
                 let m = SessionMeta {
-                    stage_id: i as u16,
-                    seq_pos: s.pos,
                     deadline_ms: now().saturating_add(500),
-                    ..s.id
+                    ..s.cursors[i]
                 };
                 if control(worker, Opcode::FreeSession, m, 0).is_ok() {
                     self.free_acks |= 1 << i;
@@ -314,9 +336,8 @@ mod tests {
             deadline_ms: now() + 10_000,
         };
         let s = Reservation {
-            id,
+            cursors: [id; 2],
             batch: 1,
-            pos: 4,
             history: vec![],
         };
         assert_eq!(s.validate(&id), Ok(()));

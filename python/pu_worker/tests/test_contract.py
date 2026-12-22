@@ -1,3 +1,4 @@
+from dataclasses import replace
 from io import BytesIO
 
 import pytest
@@ -36,6 +37,22 @@ def test_multistream_cut_roundtrip_and_descriptor_rejection_before_tensor_read()
         w.receive(BytesIO(buf[:-1]))
 
 
+def test_response_must_match_inflight_request_before_reading_payload():
+    request = cut()
+    response = replace(request, kind=w.RESPONSE)
+    assert w.receive(BytesIO(w.encode(response)), expected=request).meta == request.meta
+    for wrong in (replace(response, meta=replace(request.meta, generation=0)),
+                  replace(response, hidden=request.hidden[:, :, :-1]), request):
+        stream = BytesIO(w.encode(wrong))
+        with pytest.raises(w.InvalidFrame):
+            w.receive(stream, expected=request)
+        assert stream.tell() == w.HEADER.size + w.CUT_PREFIX
+    last = (w.MAX_PAYLOAD - w.CUT_PREFIX) // (4 * (request.hidden.size(-1) + 1))
+    assert w.fits_cut(1, last, request.hidden.size(-1))
+    assert not w.fits_cut(1, last + 1, request.hidden.size(-1))
+    assert not w.fits_cut(1 << 31, 1 << 31, 1 << 31)
+
+
 def test_worker_closed_dispatch_no_partial_output(tmp_path):
     worker = Worker(tmp_path)
     for version, op in [(2, w.FORWARD), (1, 65535), (1, w.RESERVE), (1, w.LOAD)]:
@@ -60,6 +77,18 @@ def test_fixed_recurrent_compressed_and_hybrid_state_storage():
     assert torch.equal(keys[:, 1:], v) and torch.equal(values[:, 1:], k)
 
 
+def test_manifest_layout_preserves_compressed_and_fixed_components():
+    plan = {'kv_shape': [96 + 24], 'recurrent_bytes': 512}
+    layout = StateLayout.from_plan(plan)
+    state = layout.allocate(3, 5)
+    assert state.kv.shape == (3, 5, 120)
+    assert state.recurrent.shape == (3, 512)
+    assert layout.size(3, 5) == state.kv.nbytes + state.recurrent.nbytes
+    for shape, fixed in [([], 0), ([0, 3], 32), ([4], -1)]:
+        with pytest.raises(ValueError):
+            StateLayout.from_plan(dict(kv_shape=shape, recurrent_bytes=fixed))
+
+
 def test_mx_scales_are_per_row_per_block_with_odd_width():
     scales = torch.tensor([[127, 128], [126, 127]], dtype=torch.uint8)
     packed = torch.full((2, 17), 0xFA, dtype=torch.uint8)
@@ -71,6 +100,8 @@ def test_mx_scales_are_per_row_per_block_with_odd_width():
                                torch.tensor([[1., 2.], [.5, 1.]]))
     with pytest.raises(ValueError):
         expand_mx(fp8, scales[:, :1], 33)
+    with pytest.raises(ValueError):
+        expand_mx(fp8, scales.to(torch.int8), 33)
     scales[0, 1] = 255
     with pytest.raises(ValueError):
         expand_mx(fp8, scales, 33)

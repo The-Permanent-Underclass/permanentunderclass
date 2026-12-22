@@ -112,11 +112,20 @@ fn config(path: &Path, manifest: &ModelManifest) -> Result<(HfModelConfig, Decod
         || hf.vocab_size != manifest.vocab_size
         || hf.state_width_multiplier() != manifest.state_width_multiplier
         || hf.num_experts_per_tok.unwrap_or(0) != manifest.num_experts_per_tok
+        || hf.routed_experts().unwrap_or(0) != manifest.num_routed_experts
+        || hf.first_k_dense_replace.unwrap_or(0) != manifest.first_k_dense_replace
+        || hf.tie_word_embeddings.unwrap_or(false) != manifest.tied_embeddings
+        || hf.has_mla() != manifest.has_mla
+        || hf.kv_lora_rank.filter(|&r| r > 0) != manifest.kv_lora_rank
+        || hf
+            .qk_rope_head_dim
+            .is_some_and(|d| Some(d) != manifest.qk_rope_head_dim)
+        || hf.csa_window_size != manifest.csa_window_size
         || manifest.num_experts_per_tok > MAX_TOP_K
         || hf
             .num_key_value_heads
             .is_some_and(|h| h != manifest.num_kv_heads)
-        || hf.head_dim.is_some_and(|d| d != manifest.head_dim)
+        || hf.effective_head_dim() != manifest.head_dim
         || hf.attn_res_blocks != manifest.attn_res_blocks
         || hf.layer_types != manifest.layer_types
         || hf.recurrent_state_bytes_per_layer.unwrap_or_default()
@@ -172,21 +181,38 @@ impl Plan {
             let layers = ranges[i];
             let fixed_bytes = m.stage_state_bytes(layers, 0)?;
             let per_row = m.stage_state_bytes(layers, 1)? - fixed_bytes;
-            // FP32 execution can require more bytes than quantized storage.
-            let fp32 = u64::from(m.num_kv_heads)
-                .checked_mul(m.head_dim.into())
-                .and_then(|n| n.checked_mul(8 * u64::from(layers.len())))
-                .ok_or("kv size")?;
+            // Charge the FP32 execution layout independently of stored dtype.
+            // Never discount fixed state or sparse windows on a layer label alone.
+            let kv_shape = if let Some(rank) = m.kv_lora_rank {
+                vec![rank
+                    .checked_add(m.qk_rope_head_dim.ok_or("rope")?)
+                    .ok_or("mla")?]
+            } else {
+                vec![2, m.num_kv_heads, m.head_dim]
+            };
+            let fp32 = kv_shape
+                .iter()
+                .try_fold(4 * u64::from(layers.len()), |n, &d| {
+                    n.checked_mul(u64::from(d)).ok_or("kv size")
+                })?;
+            let stats = &m.per_layer_stats[layers.start as usize..layers.end as usize];
+            let storage: u64 = stats.iter().map(|s| s.total_bytes).sum();
+            let active: u64 = stats
+                .iter()
+                .map(|s| s.active_vram_bytes.unwrap_or(s.total_bytes))
+                .sum();
+            let engram: u64 = stats.iter().map(|s| s.engram_bytes).sum();
             let spec = json!({
                 "model_id": m.model_id, "stage_id": i, "layer_start": layers.start,
                 "layer_end": layers.end, "ro_shard_paths": paths[i], "config": decoder,
                 "boundary_width": width, "attn_res_blocks": m.attn_res_blocks,
                 "state_cap": STATE_CAP, "recurrent_bytes": m.recurrent_state_bytes_per_layer,
-                "has_mla": m.has_mla, "heads": heads,
+                "has_mla": m.has_mla, "heads": heads, "kv_shape": kv_shape,
+                "csa_window_size": m.csa_window_size,
                 "kv_heads": m.num_kv_heads, "head_dim": m.head_dim,
                 "top_k": m.num_experts_per_tok, "experts": m.num_routed_experts,
                 "layer_types": m.layer_types.as_ref().map(|types| &types[layers.start as usize..layers.end as usize]),
-                "storage_bytes": m.storage_total_bytes, "active_vram_bytes": m.active_vram_weight_bytes,
+                "storage_bytes": storage, "active_vram_bytes": active, "engram_bytes": engram,
             });
             let bytes = serde_json::to_vec(&spec)?;
             File::create_new(roots[i].join("stage.json"))?.write_all(&bytes)?;
@@ -201,6 +227,7 @@ impl Plan {
             })
         };
         let ready = json!({"shared":paths[2], "width":width, "layers":m.num_layers,
+                           "heads":heads, "hidden_size":m.hidden_size,
                            "vocab":m.vocab_size, "tied":m.tied_embeddings, "eps":decoder.rms_norm_eps});
         Ok(Self {
             dir,

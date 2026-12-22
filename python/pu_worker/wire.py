@@ -20,6 +20,9 @@ DESC = Struct('<BB2x4I16xII')
 FIXED = {HELLO: 16, KV: META.size + 4, CANCEL: META.size, ERROR: 2}
 CUT_PREFIX = META.size + 33 + 2 * 48
 MAX_PAYLOAD = 1 << 26
+MAX_SCORES = 1 << 25
+MAX_NONCES = 4096
+MAX_GENERATION = (1 << 32) - 1
 
 
 class InvalidFrame(ValueError):
@@ -76,8 +79,13 @@ def descriptor(tag, shape):
     return raw + pack('<I', crc ^ 0xffffffff)
 
 
+def fits_cut(batch, length, width):
+    return (min(batch, length, width) > 0
+            and batch * length * (width + 1) * 4 + CUT_PREFIX <= MAX_PAYLOAD)
+
+
 def _cut_layout(batch, length, width):
-    if sys.byteorder != 'little' or batch * length * (width + 1) * 4 + CUT_PREFIX > MAX_PAYLOAD:
+    if sys.byteorder != 'little' or not fits_cut(batch, length, width):
         raise InvalidFrame
     return descriptor(2, (batch, length, width)) + descriptor(3, (batch, length))
 
@@ -107,7 +115,7 @@ def encode(frame):
     return HEADER.pack(b'PU01', 1, kind, len(body)) + body
 
 
-def receive(reader):
+def receive(reader, *, expected=None):
     magic, version, kind, size = HEADER.unpack(read_exact(reader, HEADER.size))
     if magic != b'PU01' or version != 1:
         raise InvalidFrame
@@ -130,6 +138,10 @@ def receive(reader):
     layout = read_exact(reader, 96)
     b, n, w = unpack_from('<3I', layout, 4)
     if layout != _cut_layout(b, n, w) or size != CUT_PREFIX + b * n * (w + 1) * 4:
+        raise InvalidFrame
+    if expected is not None and (kind != RESPONSE or expected.kind != REQUEST
+                                 or meta != expected.meta or meta.deadline_ms <= now_ms()
+                                 or expected.hidden.shape != (b, n, w)):
         raise InvalidFrame
     h = torch.frombuffer(bytearray(read_exact(reader, b*n*w*4)), dtype=torch.float32)
     p = torch.frombuffer(bytearray(read_exact(reader, b*n*4)), dtype=torch.int32)

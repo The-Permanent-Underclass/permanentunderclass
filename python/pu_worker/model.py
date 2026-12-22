@@ -37,6 +37,16 @@ class StateLayout:
     kv_shape: tuple[int, ...] = ()
     recurrent_bytes: int = 0
 
+    @classmethod
+    def from_plan(cls, plan):
+        # The verified stage slice describes the execution layout, independent
+        # of on-disk weight dtype and active VRAM placement.
+        shape = tuple(plan['kv_shape'])
+        fixed = plan['recurrent_bytes']
+        if any(d <= 0 for d in shape) or fixed < 0 or not (shape or fixed):
+            raise ValueError
+        return cls(shape, fixed)
+
     def size(self, batch, tokens):
         row_bytes = 4 * math.prod(self.kv_shape) if self.kv_shape else 0
         return batch * (tokens * row_bytes + self.recurrent_bytes)
@@ -74,13 +84,25 @@ def expand_mx(data, scales, width):
         values = data.float()
     else:
         raise ValueError
-    if scales.shape != (*values.shape[:-1], (width + 31) // 32) or scales.element_size() != 1:
+    if (scales.shape != (*values.shape[:-1], (width + 31) // 32)
+            or scales.dtype not in (torch.uint8, getattr(torch, 'float8_e8m0fnu', None))):
         raise ValueError
     raw = scales.view(torch.uint8)
     if (raw == 255).any():
         raise ValueError
     factors = torch.exp2(raw.float() - 127).repeat_interleave(32, -1)
     return values * factors[..., :width]
+
+
+def take_weight(weights, key, *shape):
+    t = weights.pop(key)
+    if key + '_scale' in weights:
+        if t.shape[:-1] != shape[:-1]:
+            raise ValueError
+        t = expand_mx(t, weights.pop(key + '_scale'), shape[-1])
+    if t.shape != shape or t.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        raise ValueError
+    return t.float()
 
 
 class SwiGLU:
@@ -120,18 +142,14 @@ class DecoderLayer:
         cfg = plan['config']
         heads, kv_heads, dim = plan['heads'], plan['kv_heads'], plan['head_dim']
         self.heads, self.kv_heads, self.dim = heads, kv_heads, dim
-        self.layout = StateLayout((2, kv_heads, dim))
+        self.layout = StateLayout.from_plan(plan)
+        if self.layout != StateLayout((2, kv_heads, dim)):
+            raise ValueError
         self.eps = cfg['rms_norm_eps']
         width, inner = cfg['hidden_size'], cfg['intermediate_size']
 
         def take(name, *shape):
-            key = prefix + name
-            t = weights.pop(key)
-            if key + '_scale' in weights:
-                t = expand_mx(t, weights.pop(key + '_scale'), shape[-1])
-            if t.shape != shape or t.dtype not in (torch.float32, torch.bfloat16, torch.float16):
-                raise ValueError
-            return t.float()
+            return take_weight(weights, prefix + name, *shape)
 
         self.pre = take('input_layernorm.weight', width)
         self.post = take('post_attention_layernorm.weight', width)
@@ -168,6 +186,7 @@ class DecoderStage:
         cfg = plan['config']
         self.context = cfg['max_position_embeddings']
         heads, kv_heads, dim = plan['heads'], plan['kv_heads'], plan['head_dim']
+        self.heads = heads
         rope = cfg.get('rope_parameters') or cfg.get('rope_scaling') or {}
         theta = rope.get('rope_theta', cfg.get('rope_theta', 10000.))
         # Never treat a new state transition or residual mixer as vanilla GQA.
@@ -175,12 +194,16 @@ class DecoderStage:
         if (cfg['model_type'] not in ('llama', 'qwen2') or self.width != cfg['hidden_size']
                 or any(t not in ('full_attention', 'attention', 'gqa', 'mha') for t in types)
                 or plan['recurrent_bytes'] or plan['has_mla'] or plan['attn_res_blocks']
+                or plan['csa_window_size'] or plan['engram_bytes']
                 or cfg.get('hidden_act', 'silu') != 'silu' or cfg.get('use_sliding_window')
                 or rope.get('rope_type', rope.get('type', 'default')) != 'default'
                 or not 0 < theta < math.inf or not 0 < cfg['rms_norm_eps'] < math.inf
                 or not dim or dim % 2 or not heads or not kv_heads or heads % kv_heads):
             raise ValueError
         weights = read_weights(root / name for name in plan['ro_shard_paths'])
+        if (sum(t.nbytes for t in weights.values()) != plan['storage_bytes']
+                or not 0 <= plan['active_vram_bytes'] <= plan['storage_bytes']):
+            raise ValueError
         self.layers = [DecoderLayer(weights, f'model.layers.{i}.', plan)
                        for i in range(self.start, self.end)]
         if weights or not self.layers:

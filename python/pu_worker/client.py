@@ -14,7 +14,9 @@ import torch
 from torch.nn import functional as F
 
 from . import wire as w
-from .model import read_weights, rms
+from .model import read_weights, rms, take_weight
+
+MAX_LOGITS_BYTES = 256 << 20
 
 
 class Rejected(Exception):
@@ -44,15 +46,16 @@ class SplitModel(AbstractContextManager):
             self.pids = tuple(ready['pids'])
             self.layers = ready['layers']
             self.eps = ready['eps']
+            self.heads = ready['heads']
+            self.width = ready['width']
             weights = read_weights(ready['shared'])
-            self.embed = weights.pop('model.embed_tokens.weight').float()
-            self.norm = weights.pop('model.norm.weight').float()
-            self.head = weights.pop('lm_head.weight', self.embed if ready['tied'] else None)
-            shape = (ready['vocab'], ready['width'])
-            if (weights or self.embed.shape != shape or self.norm.shape != shape[1:]
-                    or self.head is None or self.head.shape != shape):
+            shape = (ready['vocab'], ready['hidden_size'])
+            self.embed = take_weight(weights, 'model.embed_tokens.weight', *shape)
+            self.norm = take_weight(weights, 'model.norm.weight', shape[1])
+            self.head = (self.embed if ready['tied'] and 'lm_head.weight' not in weights
+                         else take_weight(weights, 'lm_head.weight', *shape))
+            if weights or self.width != shape[1]:
                 raise ValueError
-            self.head = self.head.float()
         except Exception:
             self.close()
             raise AttemptFailed(w.ERR_ATTEMPT) from None
@@ -64,7 +67,7 @@ class SplitModel(AbstractContextManager):
         try:
             self.process.stdin.write(request)
             self.process.stdin.flush()
-            reply = w.receive(self.process.stdout)
+            reply = w.receive(self.process.stdout, expected=frame)
             self.last_receipt = w.read_exact(self.process.stdout, 3)
             self.active_sessions, self.free_acks, self.reservations = self.last_receipt
             if reply.kind == w.ERROR:
@@ -86,8 +89,13 @@ class SplitModel(AbstractContextManager):
         return w.Meta(*self.session, 0, self.pos, w.now_ms() + self.timeout_ms)
 
     def reserve(self, max_tokens, batch_size=1, *, nonce=None, attempt_id=1, generation=0):
-        if not 0 < max_tokens < 2**32 or not 0 < batch_size < 2**32:
+        if (type(max_tokens) is not int or type(batch_size) is not int
+                or not 0 < max_tokens < 2**32 or not 0 < batch_size < 2**32):
             raise Rejected(w.ERR_CAP)
+        if (nonce is not None and (not isinstance(nonce, bytes) or len(nonce) != 16)
+                or type(attempt_id) is not int or not 0 <= attempt_id < 2**64
+                or type(generation) is not int or not 0 <= generation <= w.MAX_GENERATION):
+            raise Rejected(w.ERR_INVALID)
         identity = (secrets.token_bytes(16) if nonce is None else nonce, attempt_id, generation)
         meta = w.Meta(*identity, 0, batch_size, w.now_ms() + self.timeout_ms)
         self._rpc(w.RESERVE, w.Frame(w.KV, meta, max_tokens))
@@ -95,9 +103,11 @@ class SplitModel(AbstractContextManager):
         self.anchors = [bytes(32)] * (max_tokens + 1)
 
     def rewind(self, new_pos):
-        if not 0 <= new_pos < 2**32:
+        if type(new_pos) is not int or not 0 <= new_pos < 2**32:
             raise Rejected(w.ERR_INVALID)
-        self._rpc(w.REWIND, w.Frame(w.KV, self._meta(), new_pos))
+        meta = self._meta()
+        self._rpc(w.REWIND, w.Frame(w.KV, meta, new_pos))
+        self.session = (meta.nonce, meta.attempt_id, meta.generation + 1)
         self.pos = new_pos
 
     def free(self):
@@ -108,12 +118,22 @@ class SplitModel(AbstractContextManager):
     def forward(self, token_ids):
         """Return per-position local logits. token_ids are CPU [batch, tokens]."""
         meta = self._meta()
+        if (not isinstance(token_ids, torch.Tensor) or token_ids.ndim != 2
+                or token_ids.device.type != 'cpu' or token_ids.layout != torch.strided
+                or token_ids.dtype not in (torch.int32, torch.int64)):
+            raise Rejected(w.ERR_INVALID)
         batch, length = token_ids.shape
         end = self.pos + length
         if batch != self.batch or not length:
             raise Rejected(w.ERR_INVALID)
-        if end >= len(self.anchors):
+        # Expanded views can describe huge prefills without owning any storage.
+        # Check both the wire cut and local outputs before gathering a single row.
+        if (end >= len(self.anchors) or not w.fits_cut(batch, length, self.width)
+                or batch * self.heads * length * end > w.MAX_SCORES
+                or batch * length * self.head.size(0) * 4 > MAX_LOGITS_BYTES):
             raise Rejected(w.ERR_CAP)
+        if token_ids.min() < 0 or token_ids.max() >= self.embed.size(0):
+            raise Rejected(w.ERR_INVALID)
         hidden = F.embedding(token_ids, self.embed)
         positions = torch.arange(self.pos, end, dtype=torch.int32).expand(batch, -1)
         anchor = self.anchors[self.pos]
@@ -126,8 +146,12 @@ class SplitModel(AbstractContextManager):
                 or reply.hidden.shape != hidden.shape):
             self.close()
             raise AttemptFailed(w.ERR_ATTEMPT)
+        logits = F.linear(rms(reply.hidden, self.norm, self.eps), self.head)
+        if not torch.isfinite(logits).all():
+            self.close()
+            raise AttemptFailed(w.ERR_ATTEMPT)
         self.pos = end
-        return F.linear(rms(reply.hidden, self.norm, self.eps), self.head)
+        return logits
 
     def generate(self, text, tokenizer, count, *, seed=None):
         """Use a local tokenizer. Greedy by default, categorical if seeded."""

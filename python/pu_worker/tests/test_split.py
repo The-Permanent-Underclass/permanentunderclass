@@ -10,6 +10,7 @@ import subprocess
 import time
 
 import pytest
+from safetensors.torch import save_file
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast,
@@ -125,6 +126,79 @@ def test_rejections_do_not_mutate_cache(client, store):
     torch.testing.assert_close(client.forward(torch.tensor([[2]])), expected, rtol=0, atol=1e-4)
 
 
+@torch.inference_mode()
+def test_replay_after_rewind_and_free_cannot_resurrect_an_attempt(client, monkeypatch):
+    sent = []
+    rpc = client._rpc
+
+    def record(op, frame):
+        sent.append((op, frame))
+        return rpc(op, frame)
+
+    def stale(request):
+        with pytest.raises(Rejected) as error:
+            rpc(*request)
+        assert error.value.code == w.ERR_STALE
+
+    monkeypatch.setattr(client, '_rpc', record)
+    nonce = b'R' * 16
+    client.reserve(16, nonce=nonce, generation=7, attempt_id=5)
+    reservation = sent[-1]
+    client.forward(PROMPT)
+    expected = client.forward(torch.tensor([[13]]))
+    draft = sent[-1]
+    client.rewind(6)
+    rewind = sent[-1]
+    assert client._meta().generation == 8
+    stale(draft)  # Same cursor, same anchor, still within the deadline.
+    assert torch.equal(client.forward(torch.tensor([[13]])), expected)
+    stale(rewind)
+    client.free()
+    client.reserve(2)
+    client.free()
+    stale(reservation)
+    assert client.active_sessions == 0
+    with pytest.raises(Rejected) as error:
+        client.reserve(16, nonce=nonce, generation=8, attempt_id=5)
+    assert error.value.code == w.ERR_STALE
+    client.reserve(16, nonce=nonce, generation=8, attempt_id=6)
+    client.forward(PROMPT)
+    assert torch.equal(client.forward(torch.tensor([[13]])), expected)
+    client.free()
+    client.reserve(16, generation=w.MAX_GENERATION)
+    client.forward(PROMPT)
+    with pytest.raises(Rejected) as error:
+        client.rewind(0)
+    assert error.value.code == w.ERR_CAP
+    assert torch.equal(client.forward(torch.tensor([[13]])), expected)
+
+
+@torch.inference_mode()
+def test_prefill_limits_are_checked_before_embedding_or_dispatch(client, monkeypatch):
+    client.reserve(16)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.nn.functional, 'embedding', lambda *_: pytest.fail('gathered rows'))
+        patch.setattr(client, '_rpc', lambda *_: pytest.fail('sent invalid request'))
+        for invalid in [PROMPT.float(), PROMPT.flatten(), PROMPT - 10, PROMPT + 256]:
+            with pytest.raises(Rejected) as error:
+                client.forward(invalid)
+            assert error.value.code == w.ERR_INVALID
+        for name, cap in [('MAX_PAYLOAD', w.CUT_PREFIX + 6 * (client.width + 1) * 4 - 1),
+                          ('MAX_SCORES', client.heads * 6 * 6 - 1)]:
+            with monkeypatch.context() as limit:
+                limit.setattr(w, name, cap)
+                with pytest.raises(Rejected) as error:
+                    client.forward(PROMPT)
+                assert error.value.code == w.ERR_CAP
+        patch.setattr('python.pu_worker.client.MAX_LOGITS_BYTES', 6 * 256 * 4 - 1)
+        with pytest.raises(Rejected) as error:
+            client.forward(PROMPT)
+        assert error.value.code == w.ERR_CAP
+    assert client.pos == 0
+    client.forward(PROMPT)
+    assert client.pos == 6
+
+
 @pytest.mark.parametrize('fault', [signal.SIGKILL, signal.SIGSTOP])
 def test_worker_b_failure_releases_both_workers(client, fault, capfd):
     client.reserve(32, nonce=b'CANARY-NO-LOGS!!')
@@ -170,6 +244,35 @@ def test_qwen_mha_tied_weights_asymmetric_split_and_local_sampling(store, tmp_pa
         first = client.generate('4 22 51', tokenizer, 4, seed=123)
         assert first == client.generate('4 22 51', tokenizer, 4, seed=123)
         assert len(first.split()) == 4
+
+
+@torch.inference_mode()
+def test_verified_mixed_mx_stages_match_explicit_fp32_weights(store, tmp_path):
+    bins = store[1]['supervisor'].parent
+    src, dest = tmp_path / 'mx', tmp_path / 'split'
+    ref = LlamaForCausalLM(store[0].config).eval()
+    ref.config.save_pretrained(src)
+    tensors = ref.state_dict()
+    # Stage A: low nibble +0.5, high nibble -1.5. Scale each 32-column block.
+    key = 'model.layers.0.mlp.up_proj.weight'
+    scales = torch.tensor([[122, 121]], dtype=torch.uint8).repeat(128, 1)
+    values = torch.tensor([.5, -1.5]).repeat(128, 32)
+    tensors[key].copy_(values * torch.tensor([1 / 32, 1 / 64]).repeat_interleave(32))
+    tensors[key] = torch.full((128, 32), 0xB1, dtype=torch.uint8)
+    tensors[key + '_scale'] = scales
+    # Stage B: E4M3 with one E8M0 scale per block.
+    key = 'model.layers.3.mlp.gate_proj.weight'
+    fp8 = (tensors[key] * 32).to(torch.float8_e4m3fn)
+    tensors[key].copy_(fp8.float() / 32)
+    tensors[key] = fp8
+    tensors[key + '_scale'] = torch.full((128, 2), 122, dtype=torch.uint8)
+    save_file(tensors, src / 'model.safetensors')
+    subprocess.run([bins / 'pu-shards', 'split', '--input', src, '--output', dest,
+                    '--ranges', '0-2,2-4'], check=True)
+    with SplitModel(dest / 'manifest.json', src / 'config.json', 2,
+                    supervisor=bins / 'pu-supervisor') as client:
+        client.reserve(12)
+        torch.testing.assert_close(client.forward(PROMPT), ref(PROMPT).logits, rtol=0, atol=1e-4)
 
 
 def test_no_shard_or_config_substitution(store, tmp_path):

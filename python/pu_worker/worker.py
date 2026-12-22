@@ -29,6 +29,7 @@ class Worker:
         self.root = root
         self.stage = None
         self.session = None
+        self.retired = {}
 
     def dispatch(self, version, op, req):
         if version != w.OPSET_VERSION or w.REQUEST_TYPES.get(op) != req.kind:
@@ -48,28 +49,36 @@ class Worker:
         identity = (m.nonce, m.attempt_id, m.generation)
         if op == w.RESERVE:
             # Reserve has no current position: seq_pos carries batch_size.
-            if self.session is not None:
+            previous = self.retired.get(m.nonce)
+            if self.session is not None or (previous is not None and
+                                            (m.generation, m.attempt_id) <= previous):
                 return reject(w.ERR_STALE)
+            if previous is None and len(self.retired) >= w.MAX_NONCES:
+                return reject(w.ERR_CAP)
             if not stage.reserve(m.seq_pos, req.value):
                 return reject(w.ERR_CAP)
             self.session = identity
             return req
-        if self.session != identity:
+        if self.session != identity or m.seq_pos != stage.pos:
             return reject(w.ERR_STALE)
         if op == w.FREE:
             stage.free()
+            self.retired[m.nonce] = (m.generation, m.attempt_id)
             self.session = None
             return req
-        if m.seq_pos != stage.pos:
-            return reject(w.ERR_STALE)
         if op == w.REWIND:
             if req.value > stage.pos:
                 return reject(w.ERR_INVALID)
+            if m.generation == w.MAX_GENERATION:
+                return reject(w.ERR_CAP)
             stage.pos = req.value
+            self.session = (m.nonce, m.attempt_id, m.generation + 1)
             return req
         if req.anchor != stage.anchor:
             return reject(w.ERR_STALE)
         batch, length, width = req.hidden.shape
+        if batch * stage.heads * length * (stage.pos + length) > w.MAX_SCORES:
+            return reject(w.ERR_CAP)
         if (batch != stage.batch or width != stage.width or stage.pos + length > stage.capacity
                 or not torch.equal(req.positions, torch.arange(stage.pos, stage.pos + length,
                                                                dtype=torch.int32).expand(batch, -1))
