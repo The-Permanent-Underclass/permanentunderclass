@@ -54,6 +54,19 @@ pub(crate) const METADATA_ENTRY_HEADROOM_BYTES: usize = 256 * 1024;
 /// Conservative per-heap-allocation allocator overhead for owned `String` / `Vec` buffers.
 const HEAP_ALLOC_OVERHEAD_BYTES: usize = 32;
 
+// Probe against the allocator with ALL live storage still held: earlier
+// files, actual metadata String capacities, descriptor slots and (during
+// conversion) both the source Vec and the growing public BTreeMap. Recheck
+// after variable-sized growth and at least every 64 descriptors. Even the
+// copying converter needs at most two 4 KiB names and a 128-byte shape per
+// entry, leaving > 480 KiB per batch for tree nodes and diagnostics.
+const HEADER_BATCH: usize = 64;
+const HEADER_HEADROOM: usize = 1024 * 1024;
+
+fn check_header_headroom() -> Result<()> {
+    probe_alloc_headroom(HEADER_HEADROOM, "live safetensors header")
+}
+
 /// Fixed streaming read buffer for header JSON parsing (`64 KiB`).
 const HEADER_STREAM_BUF_BYTES: usize = 64 * 1024;
 
@@ -346,12 +359,15 @@ impl VerifiedExpectedHeader {
     ) -> Result<SafetensorsHeader> {
         let mut tensors = BTreeMap::new();
         for &(start, end, idx) in &self.ordered_offsets {
+            if tensors.len().is_multiple_of(HEADER_BATCH) {
+                check_header_headroom()?;
+            }
             let exp = &expected[idx];
             let mut key = String::new();
             key.try_reserve_exact(exp.name.len())
                 .map_err(|_| ShardError::MemoryLimitExceeded {
                     requested_bytes: exp.name.len() as u64,
-                    context: "SafetensorsHeader tensor key".to_string(),
+                    context: "SafetensorsHeader tensor key",
                 })?;
             key.push_str(&exp.name);
 
@@ -359,7 +375,7 @@ impl VerifiedExpectedHeader {
             name.try_reserve_exact(exp.name.len()).map_err(|_| {
                 ShardError::MemoryLimitExceeded {
                     requested_bytes: exp.name.len() as u64,
-                    context: "SafetensorsHeader tensor name".to_string(),
+                    context: "SafetensorsHeader tensor name",
                 }
             })?;
             name.push_str(&exp.name);
@@ -369,7 +385,7 @@ impl VerifiedExpectedHeader {
                 shape.try_reserve_exact(exp.shape.len()).map_err(|_| {
                     ShardError::MemoryLimitExceeded {
                         requested_bytes: (exp.shape.len() as u64) * 8,
-                        context: "SafetensorsHeader tensor shape".to_string(),
+                        context: "SafetensorsHeader tensor shape",
                     }
                 })?;
                 shape.extend_from_slice(&exp.shape);
@@ -588,13 +604,13 @@ where
 /// Fallibly probe that at least `bytes` of virtual memory headroom is available before calling
 /// into an infallible allocator path (such as `serde_json`'s internal scratch `Vec` or `BTreeMap`
 /// node insertion), immediately releasing the temporary probe reservation (`INV-7`, `S2`).
-pub(crate) fn probe_alloc_headroom(bytes: usize, context: &str) -> Result<()> {
+pub(crate) fn probe_alloc_headroom(bytes: usize, context: &'static str) -> Result<()> {
     let mut probe = Vec::<u8>::new();
     probe
         .try_reserve_exact(bytes)
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: bytes as u64,
-            context: context.to_string(),
+            context,
         })?;
     drop(probe);
     Ok(())
@@ -652,7 +668,7 @@ impl<const MAX_BYTES: usize> Visitor<'_> for FallibleMetadataStringSeed<'_, MAX_
         if s.try_reserve_exact(v.len()).is_err() {
             let err = ShardError::MemoryLimitExceeded {
                 requested_bytes: v.len() as u64,
-                context: self.context.to_string(),
+                context: self.context,
             };
             let msg = err.to_string();
             record_deferred_err(&mut self.deferred_error, err);
@@ -735,7 +751,7 @@ impl Visitor<'_> for DiscardedMetadataKeySeed<'_, '_> {
             let err = ShardError::MemoryLimitExceeded {
                 requested_bytes: (self.seen_hashes.len().saturating_add(1) as u64)
                     .saturating_mul(32),
-                context: "manifest source_metadata key index".to_string(),
+                context: "manifest source_metadata key index",
             };
             let msg = err.to_string();
             record_deferred_err(&mut self.deferred_error, err);
@@ -975,7 +991,12 @@ fn json_custom_err(context: impl Into<String>, msg: impl fmt::Display) -> ShardE
     )
 }
 
-fn fallible_push<T>(vec: &mut Vec<T>, item: T, max_len: usize, context: &str) -> Result<()> {
+fn fallible_push<T>(
+    vec: &mut Vec<T>,
+    item: T,
+    max_len: usize,
+    context: &'static str,
+) -> Result<()> {
     if vec.len() >= max_len {
         return Err(ShardError::InvalidSafetensorsHeader(format!(
             "{context} exceeds maximum allowed {max_len} entries"
@@ -993,8 +1014,9 @@ fn fallible_push<T>(vec: &mut Vec<T>, item: T, max_len: usize, context: &str) ->
         vec.try_reserve_exact(add_elems)
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (new_cap as u64).saturating_mul(std::mem::size_of::<T>() as u64),
-                context: context.to_string(),
+                context,
             })?;
+        check_header_headroom()?;
     }
     vec.push(item);
     Ok(())
@@ -1018,7 +1040,7 @@ enum StringSink<'a> {
     FallibleString {
         out: String,
         max_bytes: usize,
-        context: &'a str,
+        context: &'static str,
     },
 }
 
@@ -1081,9 +1103,12 @@ impl StringSink<'_> {
                     out.try_reserve_exact(target - out.len()).map_err(|_| {
                         ShardError::MemoryLimitExceeded {
                             requested_bytes: target as u64,
-                            context: (*context).to_string(),
+                            context,
                         }
                     })?;
+                    if target >= HEADER_STREAM_BUF_BYTES {
+                        check_header_headroom()?;
+                    }
                 }
                 // SAFETY: `SafetensorsJsonParser` only emits validated UTF-8 slices.
                 let s = std::str::from_utf8(bytes).map_err(|e| {
@@ -1449,10 +1474,7 @@ impl<R: Read> SafetensorsJsonParser<R> {
                     _ => unreachable!(),
                 };
                 expanded_bytes += val.len() as u64;
-                probe_alloc_headroom(
-                    METADATA_ENTRY_HEADROOM_BYTES,
-                    "safetensors __metadata__ map",
-                )?;
+                check_header_headroom()?;
                 metadata_out.insert(key.to_owned(), val);
             } else {
                 let key_hash = *blake3::hash(key.as_bytes()).as_bytes();
@@ -1461,7 +1483,7 @@ impl<R: Read> SafetensorsJsonParser<R> {
                     .map_err(|_| ShardError::MemoryLimitExceeded {
                         requested_bytes: (seen_key_hashes.len().saturating_add(1) as u64)
                             .saturating_mul(32),
-                        context: "safetensors __metadata__ key index".to_string(),
+                        context: "safetensors __metadata__ key index",
                     })?;
                 if !seen_key_hashes.insert(key_hash) {
                     return Err(self.syntax_err("duplicate JSON key in __metadata__"));
@@ -1707,7 +1729,7 @@ pub(crate) fn parse_safetensors_header_for_expected<R: Read>(
     seen.try_reserve_exact(expected.len())
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: expected.len() as u64,
-            context: "verification expected tensor bitset".to_string(),
+            context: "verification expected tensor bitset",
         })?;
     seen.resize(expected.len(), false);
 
@@ -1720,7 +1742,7 @@ pub(crate) fn parse_safetensors_header_for_expected<R: Read>(
                 u64,
                 usize,
             )>() as u64),
-            context: "verification tensor interval table".to_string(),
+            context: "verification tensor interval table",
         })?;
 
     let mut key_buf = Vec::new();
@@ -1728,7 +1750,7 @@ pub(crate) fn parse_safetensors_header_for_expected<R: Read>(
         .try_reserve_exact(MAX_TENSOR_NAME_BYTES)
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: MAX_TENSOR_NAME_BYTES as u64,
-            context: "safetensors key scratch buffer".to_string(),
+            context: "safetensors key scratch buffer",
         })?;
     key_buf.resize(MAX_TENSOR_NAME_BYTES, 0);
 
@@ -1903,10 +1925,11 @@ fn parse_safetensors_header_reader_source<R: Read>(
         .try_reserve_exact(MAX_TENSOR_NAME_BYTES)
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: MAX_TENSOR_NAME_BYTES as u64,
-            context: "safetensors key scratch buffer".to_string(),
+            context: "safetensors key scratch buffer",
         })?;
     key_buf.resize(MAX_TENSOR_NAME_BYTES, 0);
 
+    check_header_headroom()?;
     let mut parser = SafetensorsJsonParser::new(reader, path);
     parser.expect_byte(b'{')?;
     parser.skip_ws()?;
@@ -1971,13 +1994,16 @@ fn parse_safetensors_header_reader_source<R: Read>(
                 }
 
                 // Charge cumulative budget BEFORE allocating owned name/shape or growing `tensors`.
+                if tensors.len().is_multiple_of(HEADER_BATCH) {
+                    check_header_headroom()?;
+                }
                 budget.charge_tensor(key.len(), fields.shape_len, path)?;
 
                 let mut owned_name = String::new();
                 owned_name.try_reserve_exact(key.len()).map_err(|_| {
                     ShardError::MemoryLimitExceeded {
                         requested_bytes: key.len() as u64,
-                        context: "safetensors tensor name".to_string(),
+                        context: "safetensors tensor name",
                     }
                 })?;
                 owned_name.push_str(key);
@@ -1988,7 +2014,7 @@ fn parse_safetensors_header_reader_source<R: Read>(
                         .try_reserve_exact(fields.shape_len)
                         .map_err(|_| ShardError::MemoryLimitExceeded {
                             requested_bytes: (fields.shape_len as u64) * 8,
-                            context: "safetensors tensor shape".to_string(),
+                            context: "safetensors tensor shape",
                         })?;
                     owned_shape.extend_from_slice(shape_slice);
                 }
@@ -2042,8 +2068,9 @@ fn parse_safetensors_header_reader_source<R: Read>(
                 u64,
                 usize,
             )>() as u64),
-            context: "safetensors interval check".to_string(),
+            context: "safetensors interval check",
         })?;
+    check_header_headroom()?;
     for (idx, t) in tensors.iter().enumerate() {
         intervals.push((t.data_offsets.0, t.data_offsets.1, idx));
     }
@@ -2122,11 +2149,14 @@ pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<Safetens
 fn parsed_source_to_header(parsed: ParsedSourceHeader) -> Result<SafetensorsHeader> {
     let mut tensors = BTreeMap::new();
     for desc in parsed.tensors {
+        if tensors.len().is_multiple_of(HEADER_BATCH) {
+            check_header_headroom()?;
+        }
         let mut key = String::new();
         key.try_reserve_exact(desc.name.len())
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: desc.name.len() as u64,
-                context: "SafetensorsHeader map key".to_string(),
+                context: "SafetensorsHeader map key",
             })?;
         key.push_str(&desc.name);
         tensors.insert(key, desc);
@@ -2281,7 +2311,7 @@ fn prepare_canonical_header_entries(
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: (sorted_tensors.len() as u64)
                 .saturating_mul(std::mem::size_of::<HeaderEntrySpan>() as u64),
-            context: "canonical safetensors header entries".to_string(),
+            context: "canonical safetensors header entries",
         })?;
     for (idx, spec) in sorted_tensors.iter().enumerate() {
         if spec.name.is_empty() || spec.name == "__metadata__" {
@@ -2412,7 +2442,7 @@ pub(crate) fn build_canonical_safetensors_header_refs(
         if let Some(requested_bytes) = writer.alloc_failed_bytes {
             return Err(ShardError::MemoryLimitExceeded {
                 requested_bytes,
-                context: "canonical safetensors header buffer".to_string(),
+                context: "canonical safetensors header buffer",
             });
         }
         return Err(ShardError::json("serialize safetensors header", e));

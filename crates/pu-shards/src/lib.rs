@@ -61,13 +61,13 @@ pub use verifier::{
 };
 
 /// Allocate a fixed-size table without invoking the infallible allocation handler.
-fn try_default_vec<T: Default>(len: usize, context: &str) -> Result<Vec<T>> {
+fn try_default_vec<T: Default>(len: usize, context: &'static str) -> Result<Vec<T>> {
     let mut table = Vec::new();
     table
         .try_reserve_exact(len)
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: len.saturating_mul(std::mem::size_of::<T>()) as u64,
-            context: context.to_owned(),
+            context,
         })?;
     table.resize_with(len, T::default);
     Ok(table)

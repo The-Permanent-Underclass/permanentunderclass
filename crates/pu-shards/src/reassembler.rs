@@ -97,7 +97,7 @@ where
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: (manifest.shards.len() as u64)
                 .saturating_mul(std::mem::size_of::<PinnedShardSource>() as u64),
-            context: "reassemble shard sources".to_string(),
+            context: "reassemble shard sources",
         })?;
     let mut tensor_plan: Vec<ReassembleTensorPlan> = Vec::new();
     tensor_plan
@@ -105,7 +105,7 @@ where
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: (total_expected_tensors as u64)
                 .saturating_mul(std::mem::size_of::<ReassembleTensorPlan>() as u64),
-            context: "reassemble tensor plan".to_string(),
+            context: "reassemble tensor plan",
         })?;
 
     let mut shards = std::mem::take(&mut manifest.shards);
@@ -128,7 +128,7 @@ where
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (shard.expected_tensors.len() as u64)
                     .saturating_mul(std::mem::size_of::<Option<ExpectedTensor>>() as u64),
-                context: "reassemble shard expected slots".to_string(),
+                context: "reassemble shard expected slots",
             })?;
         for exp in std::mem::take(&mut shard.expected_tensors) {
             expected_slots.push(Some(exp));
@@ -185,7 +185,7 @@ where
         .map_err(|_| ShardError::MemoryLimitExceeded {
             requested_bytes: (tensor_count as u64)
                 .saturating_mul(std::mem::size_of::<ExpectedTensor>() as u64),
-            context: "reassemble expected tensor list".to_string(),
+            context: "reassemble expected tensor list",
         })?;
     let mut copy_meta: Vec<(usize, u64, [u8; 32])> = Vec::new();
     copy_meta
@@ -196,7 +196,7 @@ where
                 u64,
                 [u8; 32],
             )>() as u64),
-            context: "reassemble copy metadata".to_string(),
+            context: "reassemble copy metadata",
         })?;
     for entry in tensor_plan {
         copy_meta.push((entry.src_idx, entry.data_start_offset, entry.digest));
@@ -210,7 +210,7 @@ where
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (expected_all.len() as u64)
                     .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
-                context: "reassemble header spec refs".to_string(),
+                context: "reassemble header spec refs",
             })?;
         for exp in &expected_all {
             spec_refs.push(WriteTensorSpecRef {

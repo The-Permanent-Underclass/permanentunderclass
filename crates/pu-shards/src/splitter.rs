@@ -429,7 +429,7 @@ fn load_hf_model_sources(
                 .map_err(|_| ShardError::MemoryLimitExceeded {
                     requested_bytes: (index.weight_map.tensor_to_file.len() as u64)
                         .saturating_mul(std::mem::size_of::<SourceTensorRef>() as u64),
-                    context: "sharded source tensor descriptors".to_string(),
+                    context: "sharded source tensor descriptors",
                 })?;
 
             // Validate and open each unique shard file deterministically, stream-parsing headers
@@ -443,7 +443,7 @@ fn load_hf_model_sources(
                         .len()
                         .saturating_mul(std::mem::size_of::<SourceFileEntry>())
                         as u64,
-                    context: "input shard table".to_owned(),
+                    context: "input shard table",
                 })?;
             for rel_file in &index.weight_map.files {
                 probe_alloc_headroom(METADATA_ENTRY_HEADROOM_BYTES, "source header reader")?;
@@ -539,8 +539,13 @@ fn load_hf_model_sources(
                 .map_err(|_| ShardError::MemoryLimitExceeded {
                     requested_bytes: (header.tensors.len() as u64)
                         .saturating_mul(std::mem::size_of::<SourceTensorRef>() as u64),
-                    context: "single-file source tensor descriptors".to_string(),
+                    context: "single-file source tensor descriptors",
                 })?;
+            // Both vectors and all metadata are still live until the move finishes.
+            probe_alloc_headroom(
+                METADATA_ENTRY_HEADROOM_BYTES,
+                "source descriptor conversion",
+            )?;
             for descriptor in header.tensors {
                 tensors.push(SourceTensorRef {
                     file_idx: 0,
@@ -962,7 +967,7 @@ fn split_model_with_limits(
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (plan.tensor_indices.len() as u64)
                     .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
-                context: "planned shard header spec refs".to_string(),
+                context: "planned shard header spec refs",
             })?;
         for &tidx in &plan.tensor_indices {
             let desc = &loaded.tensors[tidx].descriptor;
@@ -1039,7 +1044,7 @@ fn split_model_with_limits(
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (loaded.tensors.len() as u64)
                     .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
-                context: "merged reassembled header preflight refs".to_string(),
+                context: "merged reassembled header preflight refs",
             })?;
         for tref in &loaded.tensors {
             all_refs.push(WriteTensorSpecRef {
@@ -1137,7 +1142,7 @@ fn split_model_with_limits(
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (plan.tensor_indices.len() as u64)
                     .saturating_mul(std::mem::size_of::<ExpectedTensor>() as u64),
-                context: "shard expected_tensors".to_string(),
+                context: "shard expected_tensors",
             })?;
         for &tidx in &plan.tensor_indices {
             // Assignment is one-to-one. Payload streaming only needs the offsets.
@@ -1166,7 +1171,7 @@ fn split_model_with_limits(
                 .map_err(|_| ShardError::MemoryLimitExceeded {
                     requested_bytes: (expected_tensors.len() as u64)
                         .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
-                    context: "shard write spec refs".to_string(),
+                    context: "shard write spec refs",
                 })?;
             for t in &expected_tensors {
                 write_refs.push(WriteTensorSpecRef {

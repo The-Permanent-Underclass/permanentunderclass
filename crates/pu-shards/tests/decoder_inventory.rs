@@ -590,6 +590,42 @@ fn indexed_experts_cannot_supply_missing_router_scores() {
 }
 
 #[test]
+fn mixtral_gate_limits_fanout_independently_of_indexed_experts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = json!({
+        "model_type": "mixtral", "num_hidden_layers": 1, "hidden_size": 16,
+        "vocab_size": 32, "num_attention_heads": 4, "num_local_experts": 4,
+        "num_experts_per_tok": 4, "torch_dtype": "float16"
+    });
+    let weights = [
+        ("model.layers.0.block_sparse_moe.gate.weight", 2, 16),
+        (
+            "model.layers.0.block_sparse_moe.shared_expert_gate.weight",
+            1,
+            16,
+        ),
+        ("model.layers.0.block_sparse_moe.experts.0.w1.weight", 8, 16),
+        ("model.layers.0.block_sparse_moe.experts.1.w1.weight", 8, 16),
+        ("model.layers.0.block_sparse_moe.experts.2.w1.weight", 8, 16),
+        ("model.layers.0.block_sparse_moe.experts.3.w1.weight", 8, 16),
+    ];
+    let opts = fp16_input(root, &cfg, &weights);
+    let reason = "num_experts_per_tok (4) exceeds router rows (2) at layer 0";
+    assert!(matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg)) if msg == reason));
+    reject_split_cli(&opts);
+
+    cfg["num_experts_per_tok"] = json!(2);
+    fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+    let mut model = split_model(&opts).unwrap();
+    assert_eq!(model.per_layer_stats[0].num_routed_experts_present, 4);
+    assert_eq!(model.per_layer_stats[0].moe_router_bytes, 96);
+    check_layout_control(&opts, &model);
+    model.num_experts_per_tok = 4;
+    reject_layout(&opts, &model, reason);
+}
+
+#[test]
 fn qwen_fused_stack_bounds_fanout_independently_of_declared_pool() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -673,6 +709,88 @@ fn supplemental_fused_axis_must_agree_even_when_totals_and_hashes_match() {
             supplemented.shards.reverse();
             reject_layout(&opts, &supplemented, "inconsistent fused expert axes");
         }
+    }
+}
+
+#[test]
+fn llama_default_heads_match_explicit_mha_and_require_consistent_projections() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let defaults = json!({
+        "model_type": "llama", "architectures": ["LlamaForCausalLM"], "num_hidden_layers": 1,
+        "hidden_size": 128, "intermediate_size": 64, "vocab_size": 32, "dtype": "float32"
+    });
+    let mut opts = SplitOptions::new(
+        root,
+        root.join("store"),
+        vec![LayerRange::new(0, 1).unwrap()],
+    );
+    let write_weights = |kv_width| {
+        let matrices = [
+            ("model.embed_tokens.weight", vec![32, 128]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![128, 128]),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                vec![kv_width, 128],
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                vec![kv_width, 128],
+            ),
+            ("model.layers.0.self_attn.o_proj.weight", vec![128, 128]),
+            ("model.layers.0.mlp.gate_proj.weight", vec![64, 128]),
+            ("model.layers.0.mlp.up_proj.weight", vec![64, 128]),
+            ("model.layers.0.mlp.down_proj.weight", vec![128, 64]),
+            ("model.layers.0.input_layernorm.weight", vec![128]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![128]),
+            ("model.norm.weight", vec![128]),
+            ("lm_head.weight", vec![32, 128]),
+        ];
+        let data = (0..128 * 128)
+            .flat_map(|x| (x as f32).to_le_bytes())
+            .collect::<Vec<_>>();
+        let tensors = matrices.into_iter().map(|(name, shape)| {
+            let bytes = shape.iter().product::<usize>() * 4;
+            (
+                name,
+                TensorView::new(Dtype::F32, shape, &data[..bytes]).unwrap(),
+            )
+        });
+        fs::write(
+            root.join("model.safetensors"),
+            serialize(tensors, None).unwrap(),
+        )
+        .unwrap();
+    };
+    write_weights(64);
+    fs::write(root.join("config.json"), defaults.to_string()).unwrap();
+    reject_split_cli(&opts);
+    write_weights(128);
+    let mut unknown = defaults.clone();
+    unknown["model_type"] = json!("custom_llama");
+    unknown["architectures"] = json!(["CustomLlamaForCausalLM"]);
+    fs::write(root.join("config.json"), unknown.to_string()).unwrap();
+    reject_split_cli(&opts);
+
+    fs::write(root.join("config.json"), defaults.to_string()).unwrap();
+    let inferred = split_model(&opts).unwrap();
+    check_layout_control(&opts, &inferred);
+    let mut explicit = defaults;
+    explicit["num_attention_heads"] = json!(32);
+    explicit["num_key_value_heads"] = json!(32);
+    explicit["head_dim"] = json!(4);
+    fs::write(root.join("config.json"), explicit.to_string()).unwrap();
+    opts.output_dir = root.join("explicit");
+    let control = split_model(&opts).unwrap();
+    check_layout_control(&opts, &control);
+    assert_eq!(inferred.shards, control.shards);
+    for model in [&inferred, &control] {
+        assert_eq!((model.num_kv_heads, model.head_dim), (32, 4));
+        assert_eq!(model.kv_bytes_per_token_per_layer, 1024);
+        assert_eq!(
+            model.stage_state_bytes(opts.ranges[0], 4096).unwrap(),
+            4_194_304
+        );
     }
 }
 
@@ -795,6 +913,74 @@ fn native_fp8_kv_weights_bind_the_fp16_cache_reservation() {
         model.num_kv_heads = 1;
         model.kv_bytes_per_token_per_layer = 16;
         reject_layout(&opts, &model, reason);
+    }
+}
+
+#[test]
+fn native_fp8_mla_and_neox_projections_bind_cache_width() {
+    for dtype in [Dtype::F8_E4M3, Dtype::F8_E5M2] {
+        for mla in [true, false] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let opts = SplitOptions::new(
+                root,
+                root.join("store"),
+                vec![LayerRange::new(0, 1).unwrap()],
+            );
+            let mut cfg = json!({
+                "num_hidden_layers": 1, "hidden_size": 16, "vocab_size": 32,
+                "num_attention_heads": 4, "torch_dtype": "float16"
+            });
+            let mut weights = Vec::new();
+            let (field, invalid, correct, kv_bytes, reason) = if mla {
+                cfg["model_type"] = json!("deepseek_v2");
+                cfg["kv_lora_rank"] = json!(512);
+                weights.push((
+                    "model.layers.0.self_attn.kv_a_layernorm.weight",
+                    TensorView::new(Dtype::F16, vec![512], &[1; 1024]).unwrap(),
+                ));
+                weights.push((
+                    "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
+                    TensorView::new(dtype, vec![576, 16], &[2; 576 * 16]).unwrap(),
+                ));
+                ("qk_rope_head_dim", 0, 64, 1152, "qk_rope_head_dim")
+            } else {
+                cfg["model_type"] = json!("gpt_neox");
+                weights.push((
+                    "gpt_neox.layers.0.attention.query_key_value.weight",
+                    TensorView::new(dtype, vec![48, 16], &[3; 48 * 16]).unwrap(),
+                ));
+                ("num_key_value_heads", 1, 4, 64, "num_kv_heads * head_dim")
+            };
+            fs::write(
+                root.join("model.safetensors"),
+                serialize(weights, None).unwrap(),
+            )
+            .unwrap();
+            cfg[field] = json!(invalid);
+            fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+            assert!(
+                matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg)) if msg.contains(reason))
+            );
+            reject_split_cli(&opts);
+            cfg[field] = json!(correct);
+            fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+            let mut manifest = split_model(&opts).unwrap();
+            assert_eq!(manifest.kv_bytes_per_token_per_layer, kv_bytes);
+            assert_eq!(
+                manifest.stage_state_bytes(opts.ranges[0], 4096).unwrap(),
+                kv_bytes * 4096
+            );
+            check_layout_control(&opts, &manifest);
+            if mla {
+                manifest.qk_rope_head_dim = Some(0);
+                manifest.kv_bytes_per_token_per_layer = 1024;
+            } else {
+                manifest.num_kv_heads = 1;
+                manifest.kv_bytes_per_token_per_layer = 16;
+            }
+            reject_layout(&opts, &manifest, reason);
+        }
     }
 }
 

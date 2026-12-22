@@ -373,12 +373,26 @@ impl KvLayout {
     }
 
     /// A width alone cannot distinguish one wide head from several narrow
-    /// ones. Infer only an exact, positive quotient with a known divisor.
+    /// ones. Use a supported HF default or an exact quotient with a known divisor.
     pub(crate) fn resolve_config(self, cfg: &mut HfModelConfig) -> Result<()> {
         cfg.qk_rope_head_dim = self.rope_dim;
         let Some(width) = self.gqa_width else {
             return Ok(());
         };
+        // HF LlamaConfig defaults to MHA with 32 query heads. Do not
+        // generalize this to derivatives, or infer GQA from a narrower
+        // projection when the entire head layout was omitted.
+        const LLAMA_DEFAULT_HEADS: u32 = 32;
+        if cfg.num_attention_heads.is_none()
+            && !self.neox_mha
+            && self.hidden_size.is_multiple_of(LLAMA_DEFAULT_HEADS)
+            && cfg.is_standard_llama()
+        {
+            cfg.num_attention_heads = Some(LLAMA_DEFAULT_HEADS);
+            if cfg.head_dim.is_none() && cfg.num_key_value_heads.is_none() {
+                cfg.num_key_value_heads = cfg.num_attention_heads;
+            }
+        }
         let infer = |divisor: u32| {
             width
                 .checked_div(u64::from(divisor))
@@ -433,8 +447,11 @@ impl KvLayout {
         dtype: TensorDtype,
         shape: &[u64],
     ) -> std::result::Result<(), &'static str> {
-        // Native FP8 preserves the output axis of separate HF K/V matrices.
-        // Do not extrapolate that layout to fused QKV or latent projections.
+        // Native E4M3/E5M2 preserve projection axes, including the standard
+        // fused NeoX and MLA weights. Packed blocks and scales do not.
+        if !dtype.is_unpacked_float() {
+            return Ok(());
+        }
         let separate_kv = name
             .strip_suffix(".k_proj.weight")
             .or_else(|| name.strip_suffix(".v_proj.weight"))
@@ -443,7 +460,7 @@ impl KvLayout {
                     || module.ends_with(".attn")
                     || module.ends_with(".attention")
             });
-        if separate_kv && dtype.is_unpacked_float() {
+        if separate_kv {
             // V1 cannot encode both GQA and MLA widths.
             if self.rank.is_some() {
                 return Err("separate K/V projections contradict the V1 MLA cache layout");
@@ -455,9 +472,6 @@ impl KvLayout {
                 return Err("invalid K/V projection shape for hidden_size");
             }
             return self.record_kv_width(*rows);
-        }
-        if !dtype.is_unquantized_float() {
-            return Ok(());
         }
         // The classified NeoX path denotes interleaved MHA: one Q, K and V
         // per head. Other fused QKV modules can have unequal widths.
@@ -671,6 +685,18 @@ impl HfModelConfig {
             }
         }
         Ok(())
+    }
+
+    fn is_standard_llama(&self) -> bool {
+        let arch = self.architectures.as_ref().and_then(|names| names.first());
+        matches!(
+            (self.model_type.as_deref(), arch.map(String::as_str)),
+            (Some("llama"), None)
+                | (
+                    None | Some("llama"),
+                    Some("LlamaForCausalLM" | "LlamaModel")
+                )
+        )
     }
 
     /// Canonical architecture identifier (prefers `architectures[0]`, then `model_type`).
@@ -932,8 +958,11 @@ mod tests {
     fn neox_width_only_comes_from_the_standard_unpacked_projection() {
         let name = "gpt_neox.layers.7.attention.query_key_value.weight";
         let mut layout = KvLayout::new(24, None, None);
-        for dtype in [TensorDtype::U8, TensorDtype::F4, TensorDtype::F8_E4M3] {
+        for dtype in [TensorDtype::U8, TensorDtype::F4, TensorDtype::F8_E8M0] {
             layout.observe(name, dtype, &[12, 3]).unwrap();
+        }
+        for dtype in [TensorDtype::F8_E4M3, TensorDtype::F8_E5M2] {
+            assert!(layout.observe(name, dtype, &[12, 3]).is_err());
         }
         for other in [
             "model.layers.7.attention.query_key_value.weight",
@@ -990,7 +1019,17 @@ mod tests {
         assert!(cfg.kv_bytes_per_token_per_layer(TensorDtype::BF16).is_err());
         let mut layout = KvLayout::new(cfg.hidden_size, cfg.kv_lora_rank, None);
         let name = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight";
-        layout.observe(name, TensorDtype::U8, &[8, 6]).unwrap();
+        for dtype in [TensorDtype::U8, TensorDtype::F4, TensorDtype::F8_E8M0] {
+            layout.observe(name, dtype, &[8, 6]).unwrap();
+        }
+        for dtype in [TensorDtype::F8_E4M3, TensorDtype::F8_E5M2] {
+            assert!(layout.observe(name, dtype, &[8, 6]).is_err());
+            for suffix in ["_scale_inv", ".lora_A.weight", ".adapter.weight"] {
+                layout
+                    .observe(&format!("{name}{suffix}"), dtype, &[8, 6])
+                    .unwrap();
+            }
+        }
         assert_eq!(layout.rope_dim, None);
         for shape in [&[5, 12][..], &[8, 13], &[8], &[u64::MAX, 12]] {
             assert!(layout.observe(name, TensorDtype::BF16, shape).is_err());

@@ -30,7 +30,8 @@ pub enum ShardError {
     #[error("memory allocation of {requested_bytes} bytes failed ({context})")]
     MemoryLimitExceeded {
         requested_bytes: u64,
-        context: String,
+        // Reporting a failed reservation must never allocate.
+        context: &'static str,
     },
 
     #[error("refusing to clobber existing immutable path '{0}'")]

@@ -159,7 +159,7 @@ impl ManifestDecodeBudget {
         &mut self,
         vec: &mut Vec<T>,
         max_len: usize,
-        label: &str,
+        label: &'static str,
         deferred_error: &mut Option<&mut Option<ShardError>>,
     ) -> std::result::Result<(), E> {
         if vec.len() >= max_len {
@@ -176,16 +176,14 @@ impl ManifestDecodeBudget {
             .map_err(|err| Self::decode_error(deferred_error, err))?;
         vec.try_reserve_exact(new_cap - old_cap).map_err(|_| {
             let requested = new_cap.saturating_mul(std::mem::size_of::<T>()) as u64;
-            let msg =
-                format!("memory allocation of {requested} bytes failed while growing {label}");
             Self::record_deferred(
                 deferred_error,
                 ShardError::MemoryLimitExceeded {
                     requested_bytes: requested,
-                    context: format!("manifest {label}"),
+                    context: label,
                 },
             );
-            de::Error::custom(msg)
+            de::Error::custom("manifest allocation failed")
         })?;
         Ok(())
     }
@@ -355,7 +353,7 @@ impl Visitor<'_> for BoundedRelPathSeed<'_, '_> {
                 &mut self.deferred_error,
                 ShardError::MemoryLimitExceeded {
                     requested_bytes: requested,
-                    context: "manifest relative path".to_string(),
+                    context: "manifest relative path",
                 },
             );
             de::Error::custom(format!(
@@ -1443,9 +1441,14 @@ impl LayerInventory {
             LayerTensorRole::MoeRouter => {
                 // A shared expert's private gate contributes router bytes but
                 // never selects an indexed expert.
-                presence.requires_routing |=
-                    !name.split('.').any(|part| part == "shared_expert_gate");
-                if dtype.is_unpacked_float() && name.ends_with(".mlp.gate.weight") {
+                let routed = !name.split('.').any(|part| part == "shared_expert_gate");
+                presence.requires_routing |= routed;
+                // Classification already restricts these to router modules,
+                // including mlp.gate, block_sparse_moe.gate and moe.gate.
+                if routed
+                    && dtype.is_unpacked_float()
+                    && (name.ends_with(".gate.weight") || name.ends_with(".router.weight"))
+                {
                     if let [rows, _] = shape {
                         if presence
                             .router_rows
@@ -1467,7 +1470,7 @@ impl LayerInventory {
                     .try_reserve(1)
                     .map_err(|_| ShardError::MemoryLimitExceeded {
                         requested_bytes: (self.experts.len() as u64 + 1) * 16,
-                        context: "distinct routed experts".into(),
+                        context: "distinct routed experts",
                     })?;
                 *self.experts.entry((layer, id)).or_default() |= is_expert_weight(name, bytes);
                 &mut stat.moe_routed_bytes
@@ -2263,21 +2266,21 @@ impl ModelManifest {
             .try_reserve(self.shards.len())
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (self.shards.len() as u64).saturating_mul(24),
-                context: "manifest validation shard_id set".to_string(),
+                context: "manifest validation shard_id set",
             })?;
         let mut seen_paths: HashSet<&str> = HashSet::new();
         seen_paths
             .try_reserve(self.shards.len().saturating_mul(2))
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (self.shards.len() as u64).saturating_mul(48),
-                context: "manifest validation path set".to_string(),
+                context: "manifest validation path set",
             })?;
         let mut seen_tensors: HashSet<&str> = HashSet::new();
         seen_tensors
             .try_reserve(total_declared_tensors)
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (total_declared_tensors as u64).saturating_mul(24),
-                context: "manifest validation tensor set".to_string(),
+                context: "manifest validation tensor set",
             })?;
         let mut layer_ranges = Vec::new();
         layer_ranges
@@ -2285,7 +2288,7 @@ impl ModelManifest {
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (self.shards.len() as u64)
                     .saturating_mul(std::mem::size_of::<LayerRange>() as u64),
-                context: "manifest validation layer ranges".to_string(),
+                context: "manifest validation layer ranges",
             })?;
 
         let mut inventory = LayerInventory::new(n_layers, ShardError::ManifestValidation)?;

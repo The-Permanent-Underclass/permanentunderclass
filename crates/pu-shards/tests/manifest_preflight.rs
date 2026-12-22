@@ -152,6 +152,7 @@ fn indexed_moe(root: &Path) {
     let config = json!({
         "model_type":"deepseek", "num_hidden_layers":61, "hidden_size":2,
         "vocab_size":8, "num_attention_heads":1, "torch_dtype":"bfloat16",
+        "kv_lora_rank":1,
         "num_routed_experts":256, "num_experts_per_tok":16, "first_k_dense_replace":3
     });
     fs::write(root.join("config.json"), config.to_string()).unwrap();
@@ -217,7 +218,10 @@ fn skewed_90305_tensor_moe_cuts_roundtrip_with_full_projection_names() {
             LayerRange::new(cut, 61).unwrap(),
         ];
         let store = root.join(format!("cut-{cut}"));
-        split_model(&SplitOptions::new(root, &store, ranges)).unwrap();
+        let manifest = split_model(&SplitOptions::new(root, &store, ranges)).unwrap();
+        // The native FP8 [2, 2] MLA projections have one latent and one RoPE row.
+        assert_eq!(manifest.qk_rope_head_dim, Some(1));
+        assert_eq!(manifest.kv_bytes_per_token_per_layer, 4);
         let path = store.join("manifest.json");
         assert_eq!(
             verify_manifest_file(&path).unwrap().verified_tensors,

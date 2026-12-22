@@ -839,7 +839,7 @@ where
             .try_reserve_exact(shard.expected_tensors.len())
             .map_err(|_| ShardError::MemoryLimitExceeded {
                 requested_bytes: (shard.expected_tensors.len() as u64).saturating_mul(32),
-                context: "verified tensor digests".to_string(),
+                context: "verified tensor digests",
             })?;
         tensor_digests.resize(shard.expected_tensors.len(), [0u8; 32]);
 
