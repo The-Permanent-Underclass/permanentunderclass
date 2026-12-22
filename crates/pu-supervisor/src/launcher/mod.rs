@@ -1,4 +1,5 @@
 //! Only verified snapshots enter the sandbox.
+mod execution;
 mod plan;
 mod session;
 
@@ -75,28 +76,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         worker_package: PathBuf::from(args.next().ok_or("worker")?).canonicalize()?,
         site_packages: PathBuf::from(args.next().ok_or("packages")?).canonicalize()?,
     };
+    let execution = execution::StageLaunchPlan::parse(args)?;
     let mut plan = Plan::prepare(&manifest, &config, split)?;
     let supervisor = Supervisor::default();
     let launch = |i: usize| {
         let mut cfg =
             SandboxConfig::new(python.clone(), plan.dir.path().join(format!("scratch{i}")));
         cfg.allowed_opcodes = OPS;
+        cfg.gpu_policy = execution.gpu;
+        cfg.dtype = execution.dtype;
         cfg.python = Some(runtime.clone());
         cfg.ro_shard_dirs.push(plan.stages[i].root.clone());
         supervisor.spawn(cfg)
     };
     let mut workers = [launch(0)?, launch(1)?];
+    let mut arithmetic_class = None;
     for (worker, stage) in workers.iter_mut().zip(&plan.stages) {
         let request = Frame::Hello {
             nonce: stage.commitment,
         };
-        if *exchange(worker, Opcode::LoadStage, &request, &SessionQuota::new(16))
-            .map_err(|_| "load")?
-            != request
-        {
+        let quota = SessionQuota::new(16);
+        let reply = exchange(worker, Opcode::LoadStage, &request, &quota).map_err(|_| "load")?;
+        let Frame::Hello { nonce } = &*reply else {
             return Err("load".into());
+        };
+        let class = execution
+            .arithmetic_class(&stage.commitment, nonce)
+            .ok_or("profile")?;
+        if arithmetic_class
+            .as_ref()
+            .is_some_and(|prior| prior != &class)
+        {
+            return Err("mixed profiles".into());
         }
+        arithmetic_class = Some(class);
     }
+    plan.ready["arith_class_id"] = serde_json::json!(arithmetic_class);
     let mut output = io::stdout().lock();
     plan.ready["pids"] = serde_json::json!([workers[0].pid(), workers[1].pid()]);
     writeln!(output, "{}", plan.ready)?;

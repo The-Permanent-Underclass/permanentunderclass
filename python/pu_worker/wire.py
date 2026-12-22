@@ -115,7 +115,7 @@ def encode(frame):
     return HEADER.pack(b'PU01', 1, kind, len(body)) + body
 
 
-def receive(reader, *, expected=None):
+def receive(reader, *, expected=None, admit_cut=None):
     magic, version, kind, size = HEADER.unpack(read_exact(reader, HEADER.size))
     if magic != b'PU01' or version != 1:
         raise InvalidFrame
@@ -143,6 +143,10 @@ def receive(reader, *, expected=None):
                                  or meta != expected.meta or meta.deadline_ms <= now_ms()
                                  or expected.hidden.shape != (b, n, w)):
         raise InvalidFrame
-    h = torch.frombuffer(bytearray(read_exact(reader, b*n*w*4)), dtype=torch.float32)
-    p = torch.frombuffer(bytearray(read_exact(reader, b*n*4)), dtype=torch.int32)
+    if admit_cut is not None and not admit_cut(kind, meta, anchor, b, n, w):
+        raise InvalidFrame
+    # A truncated position array must not materialize even the hidden tensor.
+    payload = bytearray(read_exact(reader, size - CUT_PREFIX))
+    h = torch.frombuffer(payload, dtype=torch.float32, count=b*n*w)
+    p = torch.frombuffer(payload, dtype=torch.int32, offset=b*n*w*4)
     return Frame(kind, meta, hidden=h.view(b, n, w), positions=p.view(b, n), anchor=anchor)

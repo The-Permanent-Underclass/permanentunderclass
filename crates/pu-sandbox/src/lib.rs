@@ -1,4 +1,4 @@
-//! One isolated CPU worker per session. Paths and limits come from the local
+//! One isolated worker per session. GPU access is opt-in. Paths and limits come from the local
 //! donor, never the peer. Feed manifest-derived resource limits into
 //! [`SandboxConfig`]; the sandbox never infers shapes, dtypes, expert counts
 //! or resident memory from a model name or on-disk file size.
@@ -65,10 +65,55 @@ pub struct PythonRuntime {
     pub site_packages: PathBuf,
 }
 
+pub const MIN_VRAM_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GpuPolicy {
+    #[default]
+    Disabled,
+    Nvidia {
+        device_index: u32,
+        vram_limit_bytes: u64,
+    },
+}
+
+impl GpuPolicy {
+    pub fn validate(self) -> Result<(), SandboxError> {
+        match self {
+            Self::Disabled => Ok(()),
+            Self::Nvidia {
+                device_index,
+                vram_limit_bytes,
+            } if device_index < 64 && vram_limit_bytes >= MIN_VRAM_BYTES => Ok(()),
+            _ => Err(SandboxError::InvalidPolicy),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ComputeDtype {
+    #[default]
+    Fp32,
+    Bf16,
+    Fp16,
+}
+
+impl ComputeDtype {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Bf16 => "bf16",
+            Self::Fp16 => "fp16",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SandboxConfig {
     pub worker_bin: PathBuf,
     pub python: Option<PythonRuntime>,
+    pub gpu_policy: GpuPolicy,
+    pub dtype: ComputeDtype,
     pub ro_shard_dirs: Vec<PathBuf>,
     /// A new directory in a trusted supervisor-owned parent. Never reused.
     pub scratch_dir: PathBuf,
@@ -87,6 +132,8 @@ impl SandboxConfig {
         Self {
             worker_bin,
             python: None,
+            gpu_policy: GpuPolicy::Disabled,
+            dtype: ComputeDtype::Fp32,
             scratch_dir,
             ro_shard_dirs: Vec::new(),
             max_rss_bytes: 4 << 30,
@@ -117,6 +164,20 @@ impl SandboxConfig {
         {
             return Err(SandboxError::InvalidPolicy);
         }
+        self.gpu_policy.validate()?;
+        #[cfg(all(
+            target_os = "linux",
+            target_endian = "little",
+            target_pointer_width = "64",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        validate_gpu_policy_and_paths(self.gpu_policy, |path| {
+            path.symlink_metadata().map(|m| m.file_type())
+        })?;
         let runtime_dirs = self
             .python
             .iter()
@@ -192,6 +253,8 @@ pub struct IsolationStatus {
 pub enum SandboxError {
     #[error("invalid sandbox policy")]
     InvalidPolicy,
+    #[error("NVIDIA device unavailable")]
+    GpuUnavailable,
     #[error("invalid worker or staging path")]
     InvalidPath,
     #[error("sandbox setup failed")]

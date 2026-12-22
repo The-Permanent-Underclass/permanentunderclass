@@ -5,10 +5,14 @@
 mod cgroup;
 mod filesystem;
 mod filter;
+#[cfg(test)]
+mod gpu_tests;
 mod launch;
 mod monitor;
 
 use crate::*;
+pub use filesystem::validate_gpu_policy_and_paths;
+pub use filter::build_seccomp_policy;
 use pu_proto::{Frame, ProtoError, ReceivedFrame, SessionQuota};
 use std::{
     io::{self, Write},

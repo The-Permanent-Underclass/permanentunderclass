@@ -14,6 +14,7 @@ import torch
 from torch.nn import functional as F
 
 from . import wire as w
+from .execution import Execution
 from .model import read_weights, rms, take_weight
 
 MAX_LOGITS_BYTES = 256 << 20
@@ -32,7 +33,12 @@ class AttemptFailed(Rejected):
 class SplitModel(AbstractContextManager):
     """Single-flight API for a local, trusted caller. Use as a context manager."""
 
-    def __init__(self, manifest, config, split, *, supervisor='pu-supervisor', timeout_ms=10000):
+    def __init__(self, manifest, config, split, *, supervisor='pu-supervisor', timeout_ms=10000,
+                 device='cpu', dtype='fp32', vram_limit_bytes=None):
+        try:
+            self.execution = Execution(device, dtype, vram_limit_bytes)
+        except ValueError:
+            raise Rejected(w.ERR_INVALID) from None
         if type(split) is not int or not 0 < split < 2**32:
             raise Rejected(w.ERR_INVALID)
         self.timeout_ms = timeout_ms
@@ -41,10 +47,14 @@ class SplitModel(AbstractContextManager):
         self.split = split
         self.process = subprocess.Popen(
             [supervisor, Path(manifest).absolute(), Path(config).absolute(), str(self.split),
-             sys.executable, Path(__file__).parent.resolve(), sysconfig.get_path('purelib')],
+             sys.executable, Path(__file__).parent.resolve(), sysconfig.get_path('purelib'),
+             *self.execution.arguments()],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
             ready = json.loads(self.process.stdout.readline(1 << 20))
+            self.arith_class_id = ready['arith_class_id']
+            if not self.execution.accepts_class(self.arith_class_id):
+                raise ValueError
             self.pids = tuple(ready['pids'])
             self.layers = ready['layers']
             self.eps = ready['eps']

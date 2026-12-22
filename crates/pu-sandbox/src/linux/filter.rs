@@ -46,7 +46,15 @@ fn arg(n: u32) -> sock_filter {
     load(16 + n * 8)
 }
 
-pub fn compile(status_fd: RawFd, executable: RawFd, abi: i64, python: bool) -> Vec<sock_filter> {
+/// Build the same default-deny program used by the launcher, without
+/// installing it. GPU ioctl dispatch additionally requires Landlock ABI 5.
+pub fn build_seccomp_policy(
+    status_fd: RawFd,
+    executable: RawFd,
+    abi: i64,
+    python: bool,
+    gpu: crate::GpuPolicy,
+) -> Vec<sock_filter> {
     let deny = ret(SECCOMP_RET_ERRNO | EPERM as u32);
     let allow = ret(SECCOMP_RET_ALLOW);
     let notify = ret(SECCOMP_RET_USER_NOTIF);
@@ -149,10 +157,48 @@ pub fn compile(status_fd: RawFd, executable: RawFd, abi: i64, python: bool) -> V
         SYS_execveat,
         &[arg(0), eq(executable as u32, 0, 1), notify, deny],
     );
-    // CPython marks files close-on-exec. No other ioctl, including FIONCLEX.
+    // CPython marks files close-on-exec. Never allow FIONCLEX, TIOCSTI
+    // or generic device ioctls, even when a GPU was requested.
+    let mut ioctl = Vec::new();
     if python {
-        rule(SYS_ioctl, &[arg(1), eq(FIOCLEX as u32, 0, 1), allow, deny]);
+        ioctl.extend([arg(1), eq(FIOCLEX as u32, 0, 1), allow]);
     }
+    if abi >= 5 && gpu != crate::GpuPolicy::Disabled && gpu.validate().is_ok() {
+        // CUDA event notification and driver worker threads. These do not
+        // create sockets or transfer descriptors across the sandbox boundary.
+        for nr in [
+            SYS_eventfd2,
+            SYS_epoll_create1,
+            SYS_epoll_ctl,
+            SYS_epoll_pwait,
+            #[cfg(target_arch = "x86_64")]
+            SYS_epoll_wait,
+        ] {
+            rule(nr, &[allow]);
+        }
+        // Exclude inherited IPC/stdout/stderr. NVIDIA RM uses _IOWR('F',...);
+        // Linux UVM uses raw 8-bit command IDs plus initialize/deinitialize.
+        // Landlock restricts IOCTL_DEV to the validated character devices.
+        ioctl.extend([
+            arg(0),
+            ins(BPF_JMP | BPF_JGE | BPF_K, 3, 1, 0),
+            deny,
+            arg(1),
+            eq(0x30000001, 0, 1),
+            allow,
+            eq(0x30000002, 0, 1),
+            allow,
+            eq(0, 0, 1),
+            deny,
+            ins(BPF_JMP | BPF_JGT | BPF_K, 255, 1, 0),
+            allow,
+            ins(BPF_ALU | BPF_AND | BPF_K, 0xc000ff00, 0, 0),
+            eq(0xc0004600, 0, 1),
+            allow,
+        ]);
+    }
+    ioctl.push(deny);
+    rule(SYS_ioctl, &ioctl);
     rule(
         SYS_fcntl,
         &[

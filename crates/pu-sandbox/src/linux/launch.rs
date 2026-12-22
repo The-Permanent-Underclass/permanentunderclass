@@ -3,7 +3,7 @@ use super::{
     filesystem::{pin, Landlock, Scratch, ShardMount},
     filter, sys,
 };
-use crate::{IsolationStatus, SandboxConfig};
+use crate::{GpuPolicy, IsolationStatus, SandboxConfig};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -52,11 +52,12 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
     let policy = Landlock::prepare(cfg, &worker, &scratch.root)?;
     let (ipc, endpoint) = UnixStream::pair()?;
     let (control, report) = UnixStream::pair()?;
-    let code = filter::compile(
+    let code = filter::build_seccomp_policy(
         report.as_raw_fd(),
         worker.as_raw_fd(),
         policy.abi,
         cfg.python.is_some(),
+        cfg.gpu_policy,
     );
     let parent = std::process::id() as i32;
     let cwd = scratch.root.as_raw_fd();
@@ -64,10 +65,16 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
         rlim_cur: cfg.max_open_fds,
         rlim_max: cfg.max_open_fds,
     };
+    // Unified addressing and expandable segments reserve large unbacked
+    // ranges. Keep DATA, monitored aggregate RSS and memory.max unchanged.
+    let address_space = match cfg.gpu_policy {
+        GpuPolicy::Disabled => cfg.max_rss_bytes,
+        GpuPolicy::Nvidia { .. } => 64 << 40,
+    };
     let limits = [
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_DATA, cfg.max_rss_bytes),
-        (libc::RLIMIT_AS, cfg.max_rss_bytes),
+        (libc::RLIMIT_AS, address_space),
         (libc::RLIMIT_CPU, cfg.max_cpu_secs),
         (libc::RLIMIT_NPROC, cfg.max_procs),
         (libc::RLIMIT_FSIZE, filter::FILE_BYTES),
@@ -84,6 +91,35 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
     for path in &cfg.ro_shard_dirs {
         args.push(CString::new(path.as_os_str().as_bytes())?);
     }
+    let mut environment = vec![c"PU_WORKER_FD=0".to_owned(), c"TMPDIR=.".to_owned()];
+    if let GpuPolicy::Nvidia { device_index, .. } = cfg.gpu_policy {
+        environment.extend([
+            CString::new(format!("CUDA_VISIBLE_DEVICES={device_index}"))?,
+            c"CUBLAS_WORKSPACE_CONFIG=:4096:8".to_owned(),
+            c"PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True".to_owned(),
+            c"CUDA_CACHE_DISABLE=1".to_owned(),
+        ]);
+    }
+    if cfg.python.is_some() {
+        args.extend([
+            c"--dtype".to_owned(),
+            CString::new(cfg.dtype.name())?,
+            c"--device".to_owned(),
+        ]);
+        match cfg.gpu_policy {
+            GpuPolicy::Disabled => args.push(c"cpu".to_owned()),
+            // CUDA_VISIBLE_DEVICES renumbers the pinned GPU to ordinal 0.
+            GpuPolicy::Nvidia {
+                vram_limit_bytes, ..
+            } => args.extend([
+                c"cuda:0".to_owned(),
+                c"--vram-limit-bytes".to_owned(),
+                CString::new(vram_limit_bytes.to_string())?,
+            ]),
+        }
+    }
+    let mut env: Vec<usize> = environment.iter().map(|s| s.as_ptr() as usize).collect();
+    env.push(0);
     let mut argv: Vec<usize> = args.iter().map(|s| s.as_ptr() as usize).collect();
     argv.push(0);
     let uid = unsafe { libc::geteuid() };
@@ -147,11 +183,6 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
                 &nofile,
                 0,
             ))?;
-            let env = [
-                c"PU_WORKER_FD=0".as_ptr(),
-                c"TMPDIR=.".as_ptr(),
-                ptr::null(),
-            ];
             libc::syscall(
                 libc::SYS_execveat,
                 worker.as_raw_fd(),
