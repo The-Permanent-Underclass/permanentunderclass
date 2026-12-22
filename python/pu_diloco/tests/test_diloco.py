@@ -371,6 +371,91 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
                     deserialize_tensors(malformed, fmt)
             decode.assert_not_called()
 
+    def test_safetensors_preflight_without_model_schema(self) -> None:
+        def frame(shape, payload, dtype="F32"):
+            header = canonical_json_bytes({
+                "x": {"shape": shape, "dtype": dtype, "data_offsets": [0, len(payload)]}
+            })
+            header += b" " * (-len(header) % 8)
+            return struct.pack("<Q", len(header)) + header + payload
+
+        scalar = frame([], struct.pack("<f", 1.25))
+        header_size = len(scalar) - 8 - 4
+        if checkpoint_mod._HAS_SAFETENSORS:
+            restored = deserialize_tensors(scalar, "safetensors", max_header_bytes=header_size)
+            self.assertEqual(restored["x"].shape, ())
+            self.assertEqual(restored["x"].item(), 1.25)
+
+        # The Python preflight must reject these before any native decoder call,
+        # even on installations that only use the fallback for persistence.
+        with mock.patch.object(checkpoint_mod, "_HAS_SAFETENSORS", True), \
+             mock.patch.object(checkpoint_mod, "_st_load") as decode:
+            for raw, kwargs in (
+                (scalar, {"max_header_bytes": header_size - 1}),
+                (scalar, {"max_header_bytes": float("nan")}),
+                (bytearray(scalar), {}),
+                (frame([1, 0], b""), {}),
+                (frame([0], b""), {"expected_shapes": {"x": (0,)}}),
+                (frame([True], bytes(4)), {}),
+                (frame([1] * 256, bytes(4)), {}),
+                (frame([2**32 - 1], bytes(4)), {}),
+                (frame([2, 2], bytes(8)), {}),
+                (frame([4], bytes(4), "U8"), {}),
+                (scalar + b"x", {}),
+            ):
+                with self.subTest(size=len(raw), options=kwargs), self.assertRaises(CheckpointIntegrityError):
+                    deserialize_tensors(raw, "safetensors", **kwargs)
+            decode.assert_not_called()
+        with self.assertRaises(CheckpointIntegrityError):
+            deserialize_tensors(b"", "empty", expected_shapes={"x": ()})
+
+    def test_lineage_metadata_never_coerces_numeric_digest_fields(self) -> None:
+        common = dict(
+            format_version=1, round_id=1, val_loss=4.5,
+            parent_checkpoint_digest="1" * 64, child_checkpoint_digest="2" * 64,
+            lineage_hash="3" * 64, spec_digest="4" * 64,
+        )
+        records = (
+            LineageEdge(**common),
+            CheckpointManifest(
+                **common, weights_format="pu-tensors-v1", outer_state_format="empty",
+                weights_digest="5" * 64, outer_state_digest="6" * 64,
+                model_config=ModelConfig().to_dict(),
+            ),
+        )
+        for record in records:
+            fields = record.to_dict()
+            self.assertEqual(record.from_dict(fields), record)
+            for name in fields:
+                if name.endswith("_digest") or name == "lineage_hash":
+                    with self.subTest(record=type(record).__name__, field=name), \
+                         self.assertRaises(CheckpointIntegrityError):
+                        record.from_dict({**fields, name: int(fields[name])})
+
+    def test_missing_manifest_fields_cannot_be_inferred_from_model_defaults(self) -> None:
+        cfg = ModelConfig(d_model=16, d_ff=32)
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            genesis = store.save_genesis(
+                weights=create_model(cfg, seed=7).parameter_state_dict(),
+                model_config=cfg, val_loss=5.0,
+            )
+            digest = genesis.child_checkpoint_digest
+            path = store.checkpoint_path(digest) / "manifest.json"
+            original = path.read_bytes()
+            # These defaults do not affect tensor shapes. Reconstructing them
+            # locally would also restore the original checkpoint digest.
+            for key in ("n_heads", "rope_theta", "rms_norm_eps", "max_seq_len"):
+                altered = json.loads(original)
+                del altered["model_config"][key]
+                path.write_bytes(canonical_json_bytes(altered))
+                with self.subTest(key=key), mock.patch.object(checkpoint_mod, "deserialize_tensors") as decode:
+                    with self.assertRaisesRegex(CheckpointIntegrityError, "model_config"):
+                        CheckpointStore(td).verify_committed_parent(digest)
+                    decode.assert_not_called()
+            path.write_bytes(original)
+            self.assertEqual(CheckpointStore(td).verify_committed_parent(digest).manifest, genesis)
+
     def test_fallback_tensor_backend_errors_are_structured(self) -> None:
         raw, fmt = serialize_tensors({"x": torch.ones(1)}, use_safetensors=False)
         for failure in (ValueError(), RuntimeError(), OverflowError()):

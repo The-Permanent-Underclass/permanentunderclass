@@ -398,11 +398,15 @@ def _serialize_tensors_fallback(state: dict[str, torch.Tensor]) -> bytes:
 
 def _preflight_safetensors_header(
     raw: bytes,
-    expected_shapes: dict[str, tuple[int, ...]],
+    expected_shapes: dict[str, tuple[int, ...]] | None,
     *,
     max_header_bytes: int = DEFAULT_MAX_METADATA_BYTES,
 ) -> None:
-    """Validate safetensors header schema, FP32 dtype, shapes, and offsets BEFORE decoding tensors."""
+    """Check the FP32 wire schema even when no model shape table is available."""
+    if type(raw) is not bytes:
+        raise CheckpointIntegrityError("Safetensors buffer must be immutable bytes")
+    if type(max_header_bytes) is not int or max_header_bytes < 2:
+        raise CheckpointIntegrityError("Invalid safetensors header byte limit")
     if len(raw) < 8:
         raise CheckpointIntegrityError("Truncated safetensors header length")
     (header_len,) = struct.unpack_from("<Q", raw, 0)
@@ -417,7 +421,7 @@ def _preflight_safetensors_header(
         raise CheckpointIntegrityError("Safetensors header must be a JSON object")
 
     tensor_entries = {k: v for k, v in header.items() if k != "__metadata__"}
-    if set(tensor_entries.keys()) != set(expected_shapes.keys()):
+    if expected_shapes is not None and tensor_entries.keys() != expected_shapes.keys():
         missing = sorted(set(expected_shapes.keys()) - set(tensor_entries.keys()))
         extra = sorted(set(tensor_entries.keys()) - set(expected_shapes.keys()))
         raise CheckpointIntegrityError(
@@ -426,8 +430,7 @@ def _preflight_safetensors_header(
 
     data_len = len(raw) - (8 + header_len)
     spans: list[tuple[int, int, str]] = []
-    for name, exp_shape in expected_shapes.items():
-        meta = tensor_entries[name]
+    for name, meta in tensor_entries.items():
         if not isinstance(meta, dict):
             raise CheckpointIntegrityError(f"Malformed safetensors entry for {name!r}")
         if meta.get("dtype") != "F32":
@@ -437,12 +440,14 @@ def _preflight_safetensors_header(
         raw_shape = meta.get("shape")
         if (
             not isinstance(raw_shape, list)
-            or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in raw_shape)
-            or tuple(raw_shape) != exp_shape
+            # Match the fallback's u8 rank limit and bound the product before
+            # computing it. An empty shape denotes a scalar, not an empty tensor.
+            or len(raw_shape) > 255
+            or any(type(d) is not int or not 1 <= d <= data_len // 4 for d in raw_shape)
         ):
-            raise CheckpointIntegrityError(
-                f"Safetensors tensor {name!r} shape mismatch: expected {exp_shape}, got {raw_shape!r}"
-            )
+            raise CheckpointIntegrityError(f"Invalid safetensors shape for {name!r}")
+        if expected_shapes is not None and tuple(raw_shape) != expected_shapes[name]:
+            raise CheckpointIntegrityError(f"Safetensors tensor {name!r} shape mismatch")
         offsets = meta.get("data_offsets")
         if (
             not isinstance(offsets, list)
@@ -451,7 +456,7 @@ def _preflight_safetensors_header(
         ):
             raise CheckpointIntegrityError(f"Invalid data_offsets for safetensors tensor {name!r}")
         start, end = offsets
-        exp_bytes = math.prod(exp_shape) * 4
+        exp_bytes = math.prod(raw_shape) * 4
         if start < 0 or end < start or end > data_len or (end - start) != exp_bytes:
             raise CheckpointIntegrityError(
                 f"Safetensors tensor {name!r} byte span [{start}, {end}) does not match "
@@ -584,16 +589,13 @@ def deserialize_tensors(
 ) -> dict[str, torch.Tensor]:
     """Deserialize tensors from verified bytes (zero pickle), preflighting expected schema first."""
     if fmt == "empty":
-        if raw != b"":
-            raise CheckpointIntegrityError("Expected empty bytes for 'empty' tensor format")
+        if type(raw) is not bytes or raw or expected_shapes:
+            raise CheckpointIntegrityError("Empty format requires empty bytes and no expected tensors")
         return {}
     if fmt == "safetensors":
         if not _HAS_SAFETENSORS:
             raise CheckpointIntegrityError("Cannot load safetensors checkpoint without safetensors")
-        if expected_shapes is not None:
-            _preflight_safetensors_header(
-                raw, expected_shapes, max_header_bytes=max_header_bytes
-            )
+        _preflight_safetensors_header(raw, expected_shapes, max_header_bytes=max_header_bytes)
         try:
             loaded = _st_load(raw)
         except Exception as exc:
@@ -800,11 +802,11 @@ class CheckpointManifest:
                 weights_format=weights_fmt,
                 outer_state_format=outer_fmt,
                 round_id=raw_round_id,
-                parent_checkpoint_digest=str(data["parent_checkpoint_digest"]),
-                child_checkpoint_digest=str(data["child_checkpoint_digest"]),
-                lineage_hash=str(data["lineage_hash"]),
-                weights_digest=str(data["weights_digest"]),
-                outer_state_digest=str(data["outer_state_digest"]),
+                parent_checkpoint_digest=data["parent_checkpoint_digest"],
+                child_checkpoint_digest=data["child_checkpoint_digest"],
+                lineage_hash=data["lineage_hash"],
+                weights_digest=data["weights_digest"],
+                outer_state_digest=data["outer_state_digest"],
                 model_config=dict(raw_cfg),
                 val_loss=val_loss,
                 parent_val_loss=norm_parent_loss,
@@ -892,11 +894,11 @@ class LineageEdge:
 
             edge = cls(
                 format_version=raw_ver,
-                parent_checkpoint_digest=str(data["parent_checkpoint_digest"]),
+                parent_checkpoint_digest=data["parent_checkpoint_digest"],
                 round_id=raw_round_id,
-                child_checkpoint_digest=str(data["child_checkpoint_digest"]),
-                lineage_hash=str(data["lineage_hash"]),
-                spec_digest=str(data["spec_digest"]),
+                child_checkpoint_digest=data["child_checkpoint_digest"],
+                lineage_hash=data["lineage_hash"],
+                spec_digest=data["spec_digest"],
                 val_loss=val_loss,
                 parent_val_loss=norm_parent_loss,
                 eval_shard_digest=norm_eval_digest,

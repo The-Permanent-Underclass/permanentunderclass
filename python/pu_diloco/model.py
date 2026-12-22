@@ -8,7 +8,7 @@ import os
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from functools import lru_cache
 from typing import Any
 
@@ -127,7 +127,10 @@ class ModelConfig:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> ModelConfig:
+    def from_dict(cls, data: Mapping[str, Any]) -> ModelConfig:
+        """Load a complete manifest; constructor defaults are only for new models."""
+        if not isinstance(data, Mapping) or data.keys() != {f.name for f in fields(cls)}:
+            raise ValidationError("Expected the exact TinyCausalLM model_config fields")
         return cls(**data)
 
     def expected_parameter_count(self) -> int:
