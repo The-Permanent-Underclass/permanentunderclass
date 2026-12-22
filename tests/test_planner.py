@@ -1,6 +1,7 @@
 """Offline frontier tensor indexes, real safetensors headers and CLI contracts."""
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from pu_planner import Infeasible, load_fleet, load_model, plan
 
@@ -32,20 +34,23 @@ DEEPSEEK = {
 
 
 def frontier_index(config):
-    """Build every tensor name, including 58 * 256 independently sharded experts."""
+    """Build a full HF index, including each routed expert's projections."""
     weights = {}
+    layers = config["num_hidden_layers"]
+    shards = 2 * layers + 2
+    experts = config.get("n_routed_experts", 0)
 
     def add(name, shard):
-        weights[name] = f"model-{shard:05d}-of-00163.safetensors"
+        weights[name] = f"model-{shard:05d}-of-{shards:05d}.safetensors"
 
     add("model.embed_tokens.weight", 1)
-    add("model.norm.weight", 163)
-    add("lm_head.weight", 163)
+    add("model.norm.weight", shards)
+    add("lm_head.weight", shards)
     attention = ("q_proj", "k_proj", "v_proj", "o_proj")
-    if config["model_type"] == "deepseek_v3":
+    if config.get("kv_lora_rank") is not None:
         attention = ("q_a_proj", "q_a_layernorm", "q_b_proj", "kv_a_proj_with_mqa",
                      "kv_a_layernorm", "kv_b_proj", "o_proj")
-    for i in range(config["num_hidden_layers"]):
+    for i in range(layers):
         prefix = f"model.layers.{i}."
         shard = 2 * i + 2
         for module in ("input_layernorm", "post_attention_layernorm"):
@@ -53,10 +58,12 @@ def frontier_index(config):
         for module in attention:
             add(prefix + "self_attn." + module + ".weight", shard)
         groups = ["mlp"]
-        if i >= config.get("first_k_dense_replace", 80):
+        if experts and i >= config.get("first_k_dense_replace", 0):
             add(prefix + "mlp.gate.weight", shard)
             add(prefix + "mlp.gate.e_score_correction_bias", shard)
-            groups = ["mlp.shared_experts"] + [f"mlp.experts.{e}" for e in range(256)]
+            groups = [f"mlp.experts.{e}" for e in range(experts)]
+            if config.get("n_shared_experts"):
+                groups.append("mlp.shared_experts")
         for group in groups:
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 add(f"{prefix}{group}.{proj}.weight", shard + 1)
@@ -174,6 +181,22 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(auto["weight_dtype"], "fp8")
         self.assertEqual(auto["layer_weight_bytes"][3], 11_507_286_272)
 
+    def test_mla_projection_sizes_follow_manifest_not_model_type(self):
+        config = dict(num_hidden_layers=4, hidden_size=3072, num_attention_heads=32,
+                      vocab_size=65536, first_k_dense_replace=1, intermediate_size=8192,
+                      n_routed_experts=64, n_shared_experts=2, num_experts_per_tok=32,
+                      moe_intermediate_size=768, q_lora_rank=1024, kv_lora_rank=384,
+                      qk_rope_head_dim=48, qk_nope_head_dim=96, v_head_dim=80)
+        self.manifest(config, frontier_index(config))
+        model = load_model(self.config, self.index, kv_dtype="fp8")
+        self.assertEqual(model.kv_bytes_per_layer_tok, 432)
+        # BF16: two attention paths, output projection, and four norms.
+        common = (3072 * 1024 + 1024 * 32 * 144 + 3072 * 432 + 384 * 32 * 176
+                  + 32 * 80 * 3072 + 2 * 3072 + 1024 + 384)
+        dense = common + 3 * 8192 * 3072
+        sparse = common + 64 * (3072 + 1) + 66 * 3 * 768 * 3072
+        self.assertEqual(model.layer_weight_bytes, (2 * dense,) + (2 * sparse,) * 3)
+
     def test_explicit_sizes_shapes_and_quantization(self):
         a, b = (f"model.layers.{i}.custom.weight" for i in range(2))
         config = dict(LLAMA, num_hidden_layers=2, quantization_config={"bits": 4, "group_size": 128})
@@ -193,6 +216,24 @@ class PlannerTests(unittest.TestCase):
         model = load_model(self.config, self.index)
         self.assertEqual(model.layer_weight_bytes, (2 * (8192 * 2 + 128),))
         self.assertEqual(model.kv_bytes_per_layer_tok, 32768)
+
+    def test_shared_expert_with_independent_width_and_scalar_gate(self):
+        text = dict(num_hidden_layers=1, hidden_size=1024, num_attention_heads=16,
+                    vocab_size=65536, num_experts=96, num_experts_per_tok=32,
+                    moe_intermediate_size=384, shared_expert_intermediate_size=1536)
+        names = ("gate.weight", "experts.gate_up_proj", "experts.down_proj",
+                 "shared_expert_gate.weight", "shared_expert.up_proj.weight",
+                 "shared_expert.gate_proj.weight", "shared_expert.down_proj.weight")
+        weights = {"model.language_model.layers.0.mlp." + k: "w.safetensors" for k in names}
+        self.manifest({"text_config": text}, {"weight_map": weights})
+        summary = self.cli(command="size")["model_summary"]
+        # Both routers and all experts are stored, not just the top 32.
+        expected = 2 * 1024 * (96 + 1 + 3 * (96 * 384 + 1536))
+        self.assertEqual(summary["layer_weight_bytes"], [expected])
+        self.assertEqual(summary["top_k"], 32)
+        del text["shared_expert_intermediate_size"]
+        self.manifest({"text_config": text}, {"weight_map": weights})
+        self.cli(command="size", code=2)
 
     def test_null_hf_defaults_do_not_mask_missing_dimensions(self):
         config = dict(LLAMA, num_hidden_layers=1, head_dim=None, num_key_value_heads=None,
@@ -642,6 +683,65 @@ class PlannerTests(unittest.TestCase):
         for command in ("size", "plan"):
             with self.subTest(command=command):
                 self.cli(command=command, code=2)
+
+    def test_custom_tensor_names_stay_private_on_success_and_header_mismatch(self):
+        self.small((40,))
+        name = "model.layers.0.canary.weight"
+        shard = self.root / "canary.safetensors"
+        self.index.write_text(json.dumps({"weight_map": {name: shard.name}, "tensor_bytes": {name: 40}}))
+        for command in ("size", "plan"):
+            result = self.cli("--ctx-len", "1", command=command)
+            self.assertEqual(result["model_summary"]["layer_weight_bytes"], [40])
+            self.assertNotIn("canary", json.dumps(result))
+        header = json.dumps({name: {"dtype": "U8", "shape": [39], "data_offsets": [0, 39]}}).encode()
+        shard.write_bytes(struct.pack("<Q", len(header)) + header + bytes(39))
+        for command in ("size", "plan"):
+            self.cli("--ctx-len", "1", command=command, code=2)
+
+    def test_library_and_cli_omit_rejected_manifest_filenames(self):
+        self.small((40,))
+        name = "model.layers.0.mlp.up_proj.weight"
+        for index in ({"weight_map": {name: "w.safetensors"}, "tensor_shapes": "canary.json"},
+                      {"weight_map": {name: "canary" * 64 + ".safetensors"}}):
+            with self.subTest(sidecar="tensor_shapes" in index):
+                self.index.write_text(json.dumps(index))
+                with self.assertRaises(ValueError) as caught:
+                    load_model(self.config, self.index)
+                self.assertNotIn("canary", str(caught.exception))
+                self.cli(command="size", code=2)
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "requires no-follow file opens")
+    def test_sidecar_symlink_swap_after_validation(self):
+        self.small((40,))
+        sidecar = self.root / "canary.json"
+        sidecar.write_text("{}")
+        index = json.loads(self.index.read_text())
+        index["tensor_shapes"] = sidecar.name
+        self.index.write_text(json.dumps(index))
+        target = self.root / "outside.json"
+        target.write_text("{}")
+        real_open = os.open
+
+        def swap_then_open(path, flags):
+            if Path(path) == sidecar:
+                sidecar.unlink()
+                sidecar.symlink_to(target)
+            return real_open(path, flags)
+
+        with patch.object(os, "open", swap_then_open), self.assertRaises(ValueError) as caught:
+            load_model(self.config, self.index)
+        self.assertTrue(sidecar.is_symlink())
+        self.assertNotIn("canary", str(caught.exception))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
+    def test_nonregular_json_inputs_do_not_wait_for_writers(self):
+        for path in (self.config, self.index, self.fleet):
+            with self.subTest(path=path.name):
+                self.small()
+                path.unlink()
+                os.mkfifo(path)
+                self.cli(code=2, timeout=3)
+                path.unlink()
 
     def test_bad_args_and_malformed_or_incomplete_manifests(self):
         self.small()

@@ -3,7 +3,9 @@
 import json
 import math
 import os
+import stat
 import struct
+from contextlib import contextmanager
 from pathlib import Path
 
 _MAX_JSON_BYTES = 100_000_000
@@ -46,9 +48,29 @@ def _decode(data):
                       parse_float=_finite, parse_constant=_finite)
 
 
-def read_json(path):
-    with Path(path).open("rb") as stream:
-        length = os.fstat(stream.fileno()).st_size
+@contextmanager
+def _regular_file(path, *, from_index):
+    def opener(name, flags):
+        # A manifest sibling can be replaced between lstat and open. Never
+        # follow the replacement symlink or wait for a FIFO writer on POSIX.
+        if from_index:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    try:
+        # Do not prefetch tensor payload bytes while reading the header.
+        with open(os.fspath(path), "rb", buffering=0, opener=opener) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise InputError("expected a regular input file")
+            yield stream, info.st_size
+    except OSError:
+        # OSError includes the filename, which may itself be a route marker.
+        raise InputError("cannot access local file") from None
+
+
+def read_json(path, *, from_index=False):
+    with _regular_file(path, from_index=from_index) as (stream, length):
         if length > _MAX_JSON_BYTES:
             raise InputError("JSON exceeds metadata size limit")
         # Bound the read even if the file grows after fstat.
@@ -73,15 +95,18 @@ _BITS = {
 
 
 def _header(path):
-    with path.open("rb") as stream:
+    with _regular_file(path, from_index=True) as (stream, size):
         prefix = stream.read(8)
         if len(prefix) != 8:
             raise InputError("truncated safetensors prefix")
         length, = struct.unpack("<Q", prefix)
-        payload = os.fstat(stream.fileno()).st_size - 8 - length
+        payload = size - 8 - length
         if length > _MAX_JSON_BYTES or payload < 0:
             raise InputError("invalid safetensors header length")
-        header = mapping(_decode(stream.read(length)), "safetensors header")
+        raw = stream.read(length)
+        if len(raw) != length:
+            raise InputError("truncated safetensors header")
+        header = mapping(_decode(raw), "safetensors header")
 
     header.pop("__metadata__", None)
     spans = []
@@ -107,12 +132,20 @@ def _header(path):
     return sizes
 
 
-def _local(directory, filename):
+def _local(directory, filename, *, optional=False):
     # A weight_map is data, not authority to open arbitrary paths or URLs.
     if not isinstance(filename, str) or not filename or any(c in filename for c in "/\\:\0"):
         raise InputError("expected a local shard filename")
     path = directory / filename
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise InputError("missing file beside index") from None
+    except (OSError, UnicodeError):
+        raise InputError("invalid filename beside index") from None
+    if not stat.S_ISREG(mode):
         raise InputError("expected regular file beside index")
     return path
 
@@ -133,10 +166,10 @@ def tensor_metadata(index_path):
             if isinstance(values, str):
                 if not values.endswith(".json"):
                     raise InputError("expected a JSON tensor sidecar")
-                values = read_json(_local(directory, values))
+                values = read_json(_local(directory, values), from_index=True)
         else:
-            path = _local(directory, key + ".json")
-            values = read_json(path) if path.exists() else {}
+            path = _local(directory, key + ".json", optional=True)
+            values = read_json(path, from_index=True) if path is not None else {}
         if mapping(values, key).keys() - weights.keys():
             raise InputError("sidecar contains unknown tensors")
         return values
@@ -155,8 +188,8 @@ def tensor_metadata(index_path):
             raise InputError("invalid shard name")
         shards.setdefault(filename, []).append(name)
     for filename, names in shards.items():
-        path = _local(directory, filename)
-        if path.suffix == ".safetensors" and path.exists():
+        path = _local(directory, filename, optional=True)
+        if path is not None and path.suffix == ".safetensors":
             header = _header(path)
             for name in names:
                 if name not in header or sizes.get(name, header[name]) != header[name]:

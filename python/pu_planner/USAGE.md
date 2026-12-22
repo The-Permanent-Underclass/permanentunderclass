@@ -10,13 +10,13 @@ python3 -m pu_planner plan --config config.json --index model.safetensors.index.
   --weight-dtype int4_g128 --forbidden-cuts 1,2 --strategy dp --json
 ```
 
-`size` reports bytes in layer order, starting at layer 0. The default context is 4,096 tokens, batch 1, BF16 KV. `auto` infers the weight rate from quantization metadata or the configured dtype (default BF16). Tensor bytes from local safetensors headers or `tensor_bytes` take precedence over inferred sizes, even with an explicit weight dtype. The planner checks matching byte counts when both are present. It reads headers, not payloads. Each JSON input, sidecar and safetensors header is limited to 100,000,000 bytes before decoding.
+`size` reports bytes in layer order, starting at layer 0. The default context is 4,096 tokens, batch 1, BF16 KV. `auto` infers the weight rate from quantization metadata or the configured dtype (default BF16). Tensor bytes from local safetensors headers or `tensor_bytes` take precedence over inferred sizes, even with an explicit weight dtype. The planner checks matching byte counts when both are present. It reads headers, not payloads. Each JSON input, sidecar and safetensors header is limited to 100,000,000 bytes before decoding. Inputs must be regular files. Shards and sidecars must sit beside the index and cannot be symlinks.
 
 For absent shards, supply `tensor_bytes` or `tensor_shapes` as a tensor-name map in the index, its `metadata` object, or sibling `tensor_bytes.json` / `tensor_shapes.json` files. Otherwise the planner derives individual tensor shapes from names and architecture dimensions. It rounds inferred bytes up per tensor. `metadata.total_size` never supplies missing layers.
 
 ## Manifest layouts
 
-HF dimensions can be under `text_config`. The router fan-out (`num_experts_per_tok`, or `top_k` for MoE) must be in `1..min(expert_count, 32)`. MLA projection sizes come from the declared head dimensions. Supply explicit shapes or byte counts for custom tensors.
+HF dimensions can be under `text_config`. The router fan-out (`num_experts_per_tok`, or `top_k` for MoE) must be in `1..min(expert_count, 32)`. MLA projection sizes come from the declared head dimensions. Shared MoE projections use `shared_expert_intermediate_size` when present, otherwise `n_shared_experts` times the routed expert width. The optional `mlp.shared_expert_gate` projects to one scalar. Supply explicit shapes or byte counts for custom tensors.
 
 Two optional index maps use the same sidecar rules as `tensor_shapes`:
 

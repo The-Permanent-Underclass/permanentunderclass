@@ -59,7 +59,7 @@ class _Dimensions:
         if heads % kv_heads:
             raise InputError("KV heads must divide attention heads")
         self.experts = dim("n_routed_experts", config.get("num_local_experts", config.get("num_experts", 0)), 0)
-        self.shared = dim("n_shared_experts", 0, 0)
+        shared_count = dim("n_shared_experts", 0, 0)
         self.prefix = dim("first_k_dense_replace", 0, 0)
         if self.prefix > self.layers:
             raise InputError("invalid dense prefix")
@@ -69,6 +69,9 @@ class _Dimensions:
             raise InputError("router top_k exceeds expert count or 32")
         self.ffn = dim("intermediate_size") if "intermediate_size" in config else None
         self.moe_ffn = dim("moe_intermediate_size") if "moe_intermediate_size" in config else self.ffn
+        # HF exports either one shared FFN with an independent width or a
+        # concatenation of shared experts with the routed expert width.
+        self.shared_width = dim("shared_expert_intermediate_size", shared_count * (self.moe_ffn or 0), 0)
         self.norms = {"input_layernorm": d, "post_attention_layernorm": d}
         self.attention = {}
         if "kv_lora_rank" in config or "qk_rope_head_dim" in config:
@@ -103,30 +106,33 @@ class _Dimensions:
             self.norms.update({"self_attn.q_norm": head, "self_attn.k_norm": head})
 
     def shape(self, layer, name):
+        moe = self.experts > 0 and layer >= self.prefix
         stem, _, part = name.rpartition(".")
         if name in ("mlp.experts.gate_up_proj", "mlp.experts.down_proj"):
             stem, part = name, "weight"
         if part not in ("weight", "bias"):
-            if name == "mlp.gate.e_score_correction_bias" and self.experts and layer >= self.prefix:
+            if moe and name == "mlp.gate.e_score_correction_bias":
                 return (self.experts,)
             raise InputError("unsupported tensor suffix; supply tensor_bytes or tensor_shapes")
         if stem in self.norms:
             return (self.norms[stem],)
         if stem.startswith("self_attn."):
             dims = self.attention.get(stem.removeprefix("self_attn."))
-        elif stem == "mlp.gate" and self.experts and layer >= self.prefix:
+        elif moe and stem == "mlp.gate":
             dims = (self.experts, self.d)
+        elif moe and self.shared_width and stem == "mlp.shared_expert_gate":
+            dims = (1, self.d)
         else:
             group, _, proj = stem.rpartition(".")
             width = self.ffn
             packed = 1
             if match := _EXPERT.fullmatch(group):
-                if layer < self.prefix or int(match[1]) >= self.experts:
+                if not moe or int(match[1]) >= self.experts:
                     raise InputError("expert outside configured MoE range")
                 width = self.moe_ffn
-            elif group == "mlp.shared_experts" and self.shared and self.experts and layer >= self.prefix:
-                width = (self.moe_ffn or 0) * self.shared
-            elif group == "mlp.experts" and self.experts and layer >= self.prefix:
+            elif moe and group in ("mlp.shared_expert", "mlp.shared_experts"):
+                width = self.shared_width
+            elif moe and group == "mlp.experts":
                 width, packed = self.moe_ffn, self.experts
             elif group != "mlp":
                 width = None
