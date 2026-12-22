@@ -16,6 +16,7 @@ use crate::classify::{
 };
 use crate::config::{validate_layer_types, BoundedLayerTypesVec, LayerState};
 use crate::error::{Result, ShardError};
+use crate::json_bounds::JsonObject;
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
 use crate::safetensors_io::{
@@ -331,14 +332,16 @@ impl Visitor<'_> for BoundedRelPathSeed<'_, '_> {
     }
 }
 
-struct BoundedBudgetVecSeed<'a, 'b, T, const MAX: usize> {
+// Decode each wire item directly into the budgeted vector. Scalar tables
+// need no conversion; per-layer records require an object, not a tuple.
+struct BoundedBudgetVecSeed<'a, 'b, T, const MAX: usize, Wire = T> {
     budget: &'a mut ManifestDecodeBudget,
     deferred_error: Option<&'b mut Option<ShardError>>,
     label: &'static str,
-    _marker: std::marker::PhantomData<T>,
+    _marker: std::marker::PhantomData<(T, Wire)>,
 }
 
-impl<'a, 'b, T, const MAX: usize> BoundedBudgetVecSeed<'a, 'b, T, MAX> {
+impl<'a, 'b, T, const MAX: usize, Wire> BoundedBudgetVecSeed<'a, 'b, T, MAX, Wire> {
     fn new(
         budget: &'a mut ManifestDecodeBudget,
         deferred_error: Option<&'b mut Option<ShardError>>,
@@ -353,9 +356,10 @@ impl<'a, 'b, T, const MAX: usize> BoundedBudgetVecSeed<'a, 'b, T, MAX> {
     }
 }
 
-impl<'de, T, const MAX: usize> DeserializeSeed<'de> for BoundedBudgetVecSeed<'_, '_, T, MAX>
+impl<'de, T, const MAX: usize, Wire> DeserializeSeed<'de>
+    for BoundedBudgetVecSeed<'_, '_, T, MAX, Wire>
 where
-    T: Deserialize<'de>,
+    Wire: Deserialize<'de> + Into<T>,
 {
     type Value = Vec<T>;
 
@@ -367,9 +371,9 @@ where
     }
 }
 
-impl<'de, T, const MAX: usize> Visitor<'de> for BoundedBudgetVecSeed<'_, '_, T, MAX>
+impl<'de, T, const MAX: usize, Wire> Visitor<'de> for BoundedBudgetVecSeed<'_, '_, T, MAX, Wire>
 where
-    T: Deserialize<'de>,
+    Wire: Deserialize<'de> + Into<T>,
 {
     type Value = Vec<T>;
 
@@ -386,10 +390,10 @@ where
         A: SeqAccess<'de>,
     {
         let mut out: Vec<T> = Vec::new();
-        while let Some(item) = seq.next_element::<T>()? {
+        while let Some(item) = seq.next_element::<Wire>()? {
             self.budget
                 .grow_vec_for_push(&mut out, MAX, self.label, &mut self.deferred_error)?;
-            out.push(item);
+            out.push(item.into());
         }
         Ok(out)
     }
@@ -428,7 +432,7 @@ impl<'de> Visitor<'de> for BoundedExpectedTensorsSeed<'_, '_> {
         A: SeqAccess<'de>,
     {
         let mut out: Vec<ExpectedTensor> = Vec::new();
-        while let Some(item) = seq.next_element::<ExpectedTensor>()? {
+        while let Some(JsonObject(item)) = seq.next_element::<JsonObject<ExpectedTensor>>()? {
             if item.name.is_empty() {
                 let msg = format!("expected tensor name in {} must not be empty", self.label);
                 ManifestDecodeBudget::record_deferred(
@@ -439,10 +443,7 @@ impl<'de> Visitor<'de> for BoundedExpectedTensorsSeed<'_, '_> {
             }
             if let Some(prev) = out.last() {
                 if item.name.as_str() <= prev.name.as_str() {
-                    let msg = format!(
-                        "{} must be strictly sorted by unique name (found '{}' after '{}')",
-                        self.label, item.name, prev.name
-                    );
+                    let msg = format!("{} must be strictly sorted by unique name", self.label);
                     ManifestDecodeBudget::record_deferred(
                         &mut self.deferred_error,
                         ShardError::ManifestValidation(msg.clone()),
@@ -638,7 +639,8 @@ impl<'de> Visitor<'de> for ShardEntrySeed<'_, '_> {
                     if layer_range.is_some() {
                         return Err(de::Error::duplicate_field("layer_range"));
                     }
-                    layer_range = Some(map.next_value()?);
+                    let range = map.next_value::<Option<JsonObject<LayerRange>>>()?;
+                    layer_range = Some(range.map(|JsonObject(r)| r));
                 }
                 Field::RelativePath => {
                     if relative_path.is_some() {
@@ -1090,6 +1092,7 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
                     per_layer_stats = Some(map.next_value_seed(BoundedBudgetVecSeed::<
                         LayerByteBreakdown,
                         MAX_MODEL_LAYERS_USIZE,
+                        JsonObject<LayerByteBreakdown>,
                     >::new(
                         &mut self.budget,
                         self.deferred_error.as_deref_mut(),
@@ -1278,6 +1281,12 @@ pub struct LayerByteBreakdown {
     pub active_vram_bytes: Option<u64>,
     pub is_moe: bool,
     pub num_routed_experts_present: u32,
+}
+
+impl From<JsonObject<Self>> for LayerByteBreakdown {
+    fn from(JsonObject(stats): JsonObject<Self>) -> Self {
+        stats
+    }
 }
 
 /// Shared boundary tensors (`embed`, `norm`, `lm_head`, and optional `engram` tables)
@@ -1604,7 +1613,7 @@ pub struct ModelManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_total_bytes: Option<u64>,
     /// Baseline VRAM bytes for all weights. V1 carries no local offload plan.
-    /// Use `weight_residency` to apply an explicit local plan after verification.
+    /// Placement decisions belong to the local planner, not the shard store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_vram_weight_bytes: Option<u64>,
     pub tied_embeddings: bool,
@@ -1632,19 +1641,11 @@ impl<'de> Deserialize<'de> for ModelManifest {
     }
 }
 
-/// Local placement accounting, not part of the V1 wire format. Shared tensors
-/// count towards the model totals but not individual transformer layers.
-#[derive(Debug, PartialEq, Eq)]
-pub struct WeightResidency {
-    pub storage_total_bytes: u64,
-    pub active_vram_weight_bytes: u64,
-    pub per_layer_active_vram_bytes: Vec<u64>,
-}
-
 impl ModelManifest {
-    /// Per-sequence cache reservation for a stage at `tokens` positions. The
-    /// V1 KV scalar applies to KV-bearing layers, not pure recurrent layers.
-    /// Without a schedule, reserve both global components on every layer.
+    /// Undiscounted V1 state bytes: full KV plus the declared fixed state on
+    /// every layer. Verifying shard bytes does not authenticate a schedule.
+    /// Only a planner with an independently trusted layout can omit buffers
+    /// or apply a window. This total is not an admission decision.
     pub fn stage_state_bytes(&self, range: LayerRange, tokens: u64) -> Result<u64> {
         self.validate()?;
         if range.is_empty() || range.end > self.num_layers {
@@ -1653,87 +1654,53 @@ impl ModelManifest {
                 end: range.end,
             });
         }
-        let mut total = 0u64;
-        for i in range.start..range.end {
-            let kind = match &self.layer_types {
-                Some(types) => LayerState::parse(&types[i as usize]).ok_or_else(|| {
+        if let Some(types) = &self.layer_types {
+            for i in range.start..range.end {
+                let kind = LayerState::parse(&types[i as usize]).ok_or_else(|| {
                     ShardError::ManifestValidation(format!("unknown state layout at layer {i}"))
-                })?,
-                None if self.recurrent_state_bytes_per_layer > 0 => LayerState::Hybrid,
-                None => LayerState::Kv,
-            };
-            let positions = match kind {
-                LayerState::Recurrent => 0,
-                LayerState::WindowedKv => self
-                    .csa_window_size
-                    .map_or(tokens, |w| tokens.min(u64::from(w))),
-                LayerState::Kv | LayerState::Hybrid => tokens,
-            };
-            let fixed = match kind {
-                LayerState::Hybrid | LayerState::Recurrent
-                    if self.recurrent_state_bytes_per_layer == 0 =>
+                })?;
+                if matches!(kind, LayerState::Hybrid | LayerState::Recurrent)
+                    && self.recurrent_state_bytes_per_layer == 0
                 {
                     return Err(ShardError::ManifestValidation(format!(
                         "missing recurrent state size at layer {i}"
                     )));
                 }
-                LayerState::Hybrid | LayerState::Recurrent => self.recurrent_state_bytes_per_layer,
-                _ => 0,
-            };
-            total = self
-                .kv_bytes_per_token_per_layer
-                .checked_mul(positions)
-                .and_then(|kv| kv.checked_add(fixed))
-                .and_then(|layer| total.checked_add(layer))
-                .ok_or(ShardError::ArithmeticOverflow("stage state bytes"))?;
+            }
         }
-        Ok(total)
+        self.kv_bytes_per_token_per_layer
+            .checked_mul(tokens)
+            .and_then(|kv| kv.checked_add(self.recurrent_state_bytes_per_layer))
+            .and_then(|bytes| bytes.checked_mul(u64::from(range.len())))
+            .ok_or(ShardError::ArithmeticOverflow("stage state bytes"))
     }
 
-    /// Apply an explicit local list of host-resident Engram tensors. Neither a
-    /// filename nor an untrusted manifest can authorize a VRAM discount.
-    pub fn weight_residency(&self, offloaded: &BTreeSet<&str>) -> Result<WeightResidency> {
+    /// Look up a shared or layer-local Engram table descriptor in the validated
+    /// inventory. The descriptor reports storage bytes, not a VRAM discount.
+    pub fn engram_tensor(&self, name: &str) -> Result<&ExpectedTensor> {
         self.validate()?;
-        let mut plan = WeightResidency {
-            storage_total_bytes: 0,
-            active_vram_weight_bytes: 0,
-            per_layer_active_vram_bytes: crate::try_default_vec(
-                self.num_layers as usize,
-                "weight residency",
-            )?,
-        };
-        let mut matched = 0;
-        // validate() proves uniqueness, layer bounds and that total bytes fit u64.
-        for tensor in self.shards.iter().flat_map(|s| &s.expected_tensors) {
-            let placement = classify_tensor(&tensor.name, self.num_layers)?;
-            plan.storage_total_bytes += tensor.byte_len;
-            if offloaded.contains(tensor.name.as_str()) {
-                if !matches!(
-                    placement,
-                    TensorPlacement::Shared(SharedBoundaryKind::Engram)
-                        | TensorPlacement::Layer {
-                            role: LayerTensorRole::EngramTable,
-                            ..
-                        }
-                ) {
-                    return Err(ShardError::ManifestValidation(
-                        "offload plan includes a non-Engram tensor".into(),
-                    ));
+        if !matches!(
+            classify_tensor(name, self.num_layers)?,
+            TensorPlacement::Shared(SharedBoundaryKind::Engram)
+                | TensorPlacement::Layer {
+                    role: LayerTensorRole::EngramTable,
+                    ..
                 }
-                matched += 1;
-                continue;
-            }
-            plan.active_vram_weight_bytes += tensor.byte_len;
-            if let TensorPlacement::Layer { layer_idx, .. } = placement {
-                plan.per_layer_active_vram_bytes[layer_idx as usize] += tensor.byte_len;
-            }
-        }
-        if matched != offloaded.len() {
+        ) {
             return Err(ShardError::ManifestValidation(
-                "offload plan includes an unknown tensor".into(),
+                "not an Engram tensor".into(),
             ));
         }
-        Ok(plan)
+        self.shards
+            .iter()
+            .find_map(|shard| {
+                let tensors = &shard.expected_tensors;
+                let i = tensors
+                    .binary_search_by(|t| t.name.as_str().cmp(name))
+                    .ok()?;
+                Some(&tensors[i])
+            })
+            .ok_or_else(|| ShardError::ManifestValidation("unknown Engram tensor".into()))
     }
 
     /// Enforce the exact same cumulative descriptor count and expanded-memory budgets as

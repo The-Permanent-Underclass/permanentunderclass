@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::binary_manifest::MAX_MODEL_LAYERS;
 use crate::error::{Result, ShardError};
-use crate::json_bounds::{BoundedJsonReader, JsonPolicy};
+use crate::json_bounds::{BoundedJsonReader, JsonObject, JsonPolicy};
 use crate::safetensors_io::{deserialize_bounded_string, TensorDtype};
 
 /// Maximum permitted entries in `config.json` `architectures` array (`INV-7`, `S2`).
@@ -265,11 +265,11 @@ impl HfModelConfig {
     /// Parse `config.json` raw bytes and validate required structural fields.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
         let mut guard = BoundedJsonReader::new(Cursor::new(bytes), JsonPolicy::HfConfig);
-        let parsed = serde_json::from_reader::<_, Self>(&mut guard);
+        let parsed = serde_json::from_reader::<_, JsonObject<Self>>(&mut guard);
         if let Some(err) = guard.take_error() {
             return Err(err);
         }
-        let cfg = parsed.map_err(|e| ShardError::json("config.json", e))?;
+        let JsonObject(cfg) = parsed.map_err(|e| ShardError::json("config.json", e))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -592,12 +592,11 @@ pub(crate) fn validate_layer_types(
     Ok(())
 }
 
-/// Interpret only explicit layer kinds. Unknown names survive sharding, but do
-/// not authorize dropping a cache or recurrent reservation during sizing.
+/// Unknown kinds survive sharding. A layer label alone does not establish
+/// which buffers an execution backend can safely omit.
 #[derive(Clone, Copy)]
 pub(crate) enum LayerState {
     Kv,
-    WindowedKv,
     Recurrent,
     Hybrid,
 }
@@ -606,9 +605,7 @@ impl LayerState {
     pub(crate) fn parse(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "full_attention" | "attention" | "mla" | "mla_attention" | "gqa" | "mha" => Self::Kv,
-            "csa" | "csa2" | "csa_attention" | "csa2_attention" | "sliding_attention" => {
-                Self::WindowedKv
-            }
+            "csa" | "csa2" | "csa_attention" | "csa2_attention" | "sliding_attention" => Self::Kv,
             "kda" | "kda_attention" | "kda_recurrent" | "linear_attention" | "gated_delta_net"
             | "gated_deltanet" | "delta_net" | "recurrent" | "ssm" | "mamba" => Self::Recurrent,
             "hybrid" | "hybrid_attention" => Self::Hybrid,

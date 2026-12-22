@@ -5,12 +5,13 @@ use std::str::FromStr;
 use clap::{Parser, Subcommand};
 use pu_shards::{
     parse_layer_ranges, reassemble_model, split_model, verify_manifest_file, verify_stage_range,
-    LayerRange, SplitOptions, DEFAULT_CHUNK_SIZE,
+    LayerRange, ShardError, SplitOptions, DEFAULT_CHUNK_SIZE,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "pu-shards",
+    bin_name = "pu-shards",
     version,
     about = "BLAKE3 content-addressed safetensors shard splitter, verifier, and reassembler"
 )]
@@ -124,14 +125,119 @@ fn run(cli: Cli) -> pu_shards::Result<()> {
     }
 }
 
+// Some bounded decoders report their subcategory through serde's custom
+// errors. Only emit literals from this list, never the matched input string.
+fn decode_category(reason: &str, fallback: &'static str) -> &'static str {
+    const CATEGORIES: &[&str] = &[
+        "invalid UTF-8 in JSON",
+        "JSON key: string length exceeds maximum",
+        "source_metadata key length",
+        "source_metadata value: string length exceeds maximum",
+        "config.json string: string length exceeds maximum",
+        "config.json architectures array length exceeds",
+        "weight_map tensor name: string length exceeds maximum",
+        "weight_map tensor count exceeds",
+        "weight_map expanded memory budget",
+        "metadata entry count exceeds",
+        "duplicate JSON key",
+        "manifest expanded memory budget",
+        "expected_tensors must be strictly sorted by unique name",
+        "tensor descriptor memory budget",
+        "tensor rank exceeds maximum",
+        "conflicting source metadata values",
+        "unexpected extra tensor",
+        "missing required tensor",
+    ];
+    CATEGORIES
+        .iter()
+        .copied()
+        .find(|s| reason.starts_with(s))
+        .unwrap_or(fallback)
+}
+
+/// Only fixed categories and numeric context cross the CLI logging boundary.
+/// In particular, neither Display nor Debug on ShardError is safe here.
+fn diagnostic(error: &ShardError) -> String {
+    use ShardError::*;
+    let category = match error {
+        Io { .. } => "I/O error",
+        Json { source, .. } => {
+            let category = decode_category(&source.to_string(), "invalid JSON");
+            return format!(
+                "{category} (line {} column {})",
+                source.line(),
+                source.column()
+            );
+        }
+        InvalidSafetensorsHeader(reason) => decode_category(reason, "invalid safetensors header"),
+        HeaderTooLarge { size, max } => return format!("header size {size} exceeds maximum {max}"),
+        FileTooLarge { size, max, .. } => return format!("file size {size} exceeds maximum {max}"),
+        MemoryLimitExceeded {
+            requested_bytes,
+            context,
+        } => {
+            let budget = match context.as_str() {
+                "split planning memory budget" | "split staging memory budget" => {
+                    "split memory budget"
+                }
+                _ => "memory budget",
+            };
+            return format!("{budget}: memory allocation of {requested_bytes} bytes failed");
+        }
+        AlreadyExists(_) => "immutable path already exists",
+        PayloadIntegrityMismatch { .. } => "payload integrity mismatch",
+        InvalidTensorBounds { .. } => "invalid tensor bounds",
+        OverlappingTensorData { .. } => "overlapping or non-contiguous tensor data",
+        TensorByteLengthMismatch { .. } => "tensor byte length mismatch",
+        TensorRankTooLarge { .. } => "tensor rank exceeds maximum",
+        UnknownDtype(_) => "unknown safetensors dtype",
+        ArithmeticOverflow(_) => "arithmetic overflow",
+        InvalidLayerRanges(_) => "invalid layer ranges",
+        UnclassifiedTensor(_) => "unclassified tensor",
+        DuplicateTensor(_) => "duplicate tensor",
+        LayerOutOfRange { .. } => "layer out of range",
+        InvalidChunkSize { .. } => "invalid chunk size",
+        UnsafePath { .. } => "unsafe relative path",
+        DuplicateShardPath(_) => "duplicate shard path",
+        SymlinkNotAllowed(_) => "symlink not allowed",
+        NotARegularFile(_) => "non-regular file",
+        FileSizeMismatch { .. } => "file size mismatch",
+        ChunksIndexMismatch { .. } => "chunks index size mismatch",
+        ChunkHashMismatch { chunk_index, .. } => {
+            return format!("chunk hash mismatch: chunk {chunk_index}")
+        }
+        MerkleRootMismatch { .. } => "Merkle root mismatch",
+        InvalidMerkleProof { .. } => "invalid Merkle proof",
+        TensorListMismatch { details, .. } => {
+            decode_category(details, "tensor completeness mismatch")
+        }
+        ManifestValidation(reason) => decode_category(reason, "manifest validation failed"),
+        BinaryCodec(_) => "binary manifest codec error",
+        StageRangeNotFound { .. } => "stage range not found",
+        InvalidConfig(reason) => {
+            return format!(
+                "invalid model config: {}",
+                decode_category(reason, "invalid field")
+            )
+        }
+        UnsupportedPlatform(_) => "unsupported platform",
+    };
+    category.to_owned()
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) if !err.use_stderr() => err.exit(), // help or version
+        Err(_) => {
+            eprintln!("pu-shards error: invalid arguments; use --help");
+            return ExitCode::from(2);
+        }
+    };
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // Untrusted paths and JSON strings cannot inject terminal commands
-            // or additional diagnostic lines.
-            eprintln!("pu-shards error: {}", err.to_string().escape_debug());
+            eprintln!("pu-shards error: {}", diagnostic(&err));
             ExitCode::FAILURE
         }
     }

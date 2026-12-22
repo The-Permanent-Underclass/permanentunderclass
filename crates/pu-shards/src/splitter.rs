@@ -14,7 +14,7 @@ use crate::classify::{
 };
 use crate::config::HfModelConfig;
 use crate::error::{Result, ShardError};
-use crate::json_bounds::{BoundedJsonReader, JsonPolicy};
+use crate::json_bounds::{BoundedJsonReader, JsonObject, JsonPolicy};
 use crate::manifest::{
     ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
     MANIFEST_JSON_VERSION, MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
@@ -78,7 +78,7 @@ impl SplitOptions {
 /// using fallible vector growth BEFORE allocating (`INV-7`, `S2`).
 #[derive(Debug)]
 struct InternedWeightMap {
-    /// Distinct shard filenames in deterministic first-seen order.
+    /// Interned filenames. Encounter order must not affect the output.
     files: Vec<String>,
     /// Sorted mapping `(tensor_name, file_idx)` for O(log N) lookup with zero `BTreeMap` overhead.
     tensor_to_file: Vec<(String, usize)>,
@@ -281,7 +281,14 @@ fn merge_metadata_budgeted(
     // used by `deserialize_bounded_metadata_map_mode` and `ModelManifest::validate` (`INV-2`, `INV-7`, `S2`).
     let max_expanded = max_manifest_bytes.min(MAX_METADATA_EXPANDED_BYTES as u64);
     for (k, v) in src {
-        if dst.contains_key(&k) {
+        // One canonical map is emitted. Equal entries count once; conflicting
+        // values have no lossless representation, regardless of index order.
+        if let Some(previous) = dst.get(&k) {
+            if previous != &v {
+                return Err(ShardError::InvalidSafetensorsHeader(
+                    "conflicting source metadata values".into(),
+                ));
+            }
             continue;
         }
         if dst.len() >= MAX_METADATA_ENTRIES {
@@ -334,11 +341,10 @@ fn load_hf_model_sources(
             JsonPolicy::HfConfig,
         ),
     );
-    let parsed_cfg: std::result::Result<HfModelConfig, serde_json::Error> =
-        serde_json::from_reader(&mut config_reader);
+    let parsed_cfg = serde_json::from_reader::<_, JsonObject<HfModelConfig>>(&mut config_reader);
     let mut cfg_json_guard = config_reader.into_inner();
     let cfg_json_err = cfg_json_guard.take_error();
-    let mut hashing_cfg = cfg_json_guard.into_inner();
+    let hashing_cfg = cfg_json_guard.into_inner();
     if hashing_cfg.inner.exceeded() {
         return Err(ShardError::FileTooLarge {
             path: config_path,
@@ -349,22 +355,9 @@ fn load_hf_model_sources(
     if let Some(err) = cfg_json_err {
         return Err(err);
     }
-    let config = parsed_cfg.map_err(|e| ShardError::json("config.json", e))?;
-    // Drain any trailing bytes (if present) so `config_digest` always covers the full file and
-    // detects concurrent growth past `MAX_CONFIG_JSON_BYTES`.
-    let mut drain_buf = [0u8; 4096];
-    while hashing_cfg
-        .read(&mut drain_buf)
-        .map_err(|e| ShardError::io(&config_path, e))?
-        > 0
-    {}
-    if hashing_cfg.inner.exceeded() {
-        return Err(ShardError::FileTooLarge {
-            path: config_path,
-            size: hashing_cfg.inner.read_bytes(),
-            max: MAX_CONFIG_JSON_BYTES,
-        });
-    }
+    // from_reader consumes through EOF, including trailing whitespace. Never
+    // hash additional bytes outside the JSON guard after that snapshot.
+    let JsonObject(config) = parsed_cfg.map_err(|e| ShardError::json("config.json", e))?;
     let config_digest = *hashing_cfg.hasher.finalize().as_bytes();
     config.validate()?;
 
@@ -394,8 +387,8 @@ fn load_hf_model_sources(
                     JsonPolicy::HfIndex,
                 ),
             );
-            let parsed_res: std::result::Result<HfSafetensorsIndex, serde_json::Error> =
-                serde_json::from_reader(&mut reader);
+            let parsed_res =
+                serde_json::from_reader::<_, JsonObject<HfSafetensorsIndex>>(&mut reader);
             let mut idx_json_guard = reader.into_inner();
             let idx_json_err = idx_json_guard.take_error();
             let bounded = idx_json_guard.into_inner();
@@ -409,7 +402,7 @@ fn load_hf_model_sources(
             if let Some(err) = idx_json_err {
                 return Err(err);
             }
-            let index =
+            let JsonObject(index) =
                 parsed_res.map_err(|e| ShardError::json("model.safetensors.index.json", e))?;
             if index.weight_map.tensor_to_file.is_empty() {
                 return Err(ShardError::InvalidConfig(

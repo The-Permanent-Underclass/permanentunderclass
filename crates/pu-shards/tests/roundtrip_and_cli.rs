@@ -925,23 +925,15 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
     assert_eq!(manifest.attn_res_blocks, Some(2));
     assert_eq!(manifest.recurrent_state_bytes_per_layer, 65536);
     assert_eq!(manifest.csa_window_size, Some(4096));
-    let resident = manifest.weight_residency(&Default::default()).unwrap();
-    assert_eq!(
-        manifest.storage_total_bytes,
-        Some(resident.storage_total_bytes)
-    );
-    assert_eq!(
-        manifest.active_vram_weight_bytes,
-        Some(resident.storage_total_bytes)
-    );
-    assert_eq!(
-        resident.per_layer_active_vram_bytes,
-        manifest.per_layer_bytes
-    );
-    assert_eq!(
-        resident.active_vram_weight_bytes,
-        resident.storage_total_bytes
-    );
+    let storage: u64 = tensors
+        .values()
+        .map(|(_, _, bytes)| bytes.len() as u64)
+        .sum();
+    assert_eq!(manifest.storage_total_bytes, Some(storage));
+    assert_eq!(manifest.active_vram_weight_bytes, Some(storage));
+    for (i, stats) in manifest.per_layer_stats.iter().enumerate() {
+        assert_eq!(stats.active_vram_bytes, Some(manifest.per_layer_bytes[i]));
+    }
     assert!(manifest
         .shards
         .iter()
@@ -960,39 +952,27 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
         manifest.per_layer_stats[2].active_vram_bytes,
         Some(manifest.per_layer_stats[2].total_bytes)
     );
-    // Only the explicitly selected tensors leave VRAM. Other Engram weights stay resident.
-    let offloaded = manifest
-        .weight_residency(
-            &[
-                "model.engram.ngram_table.weight",
-                "model.engram.ngram_table.scales",
-                "model.layers.2.engram.table.weight",
-            ]
-            .into(),
-        )
-        .unwrap();
-    assert_eq!(offloaded.storage_total_bytes, resident.storage_total_bytes);
+    // Descriptors let an independent planner distinguish host tables from
+    // compute weights. The store itself must never apply that discount.
+    let table = |name| manifest.engram_tensor(name).unwrap().byte_len;
+    let shared =
+        table("model.engram.ngram_table.weight") + table("model.engram.ngram_table.scales");
+    let local = table("model.layers.2.engram.table.weight");
+    assert_eq!(shared, 128 * 48 / 2 + 128 * 2);
+    assert_eq!(local, 64 * 48 / 2);
+    assert_eq!(local, manifest.per_layer_stats[2].engram_bytes);
     assert_eq!(
-        offloaded.active_vram_weight_bytes,
-        resident.storage_total_bytes - 128 * 48 / 2 - 128 * 2 - 64 * 48 / 2
-    );
-    assert_eq!(
-        offloaded.per_layer_active_vram_bytes[2],
-        manifest.per_layer_stats[2].total_bytes - manifest.per_layer_stats[2].engram_bytes
-    );
-    assert_eq!(
-        offloaded.per_layer_active_vram_bytes[4],
-        manifest.per_layer_bytes[4]
+        table("model.layers.4.engram.table.weight"),
+        manifest.per_layer_stats[4].engram_bytes
     );
     for name in ["model.engram.unknown", "lm_head.weight"] {
-        assert!(manifest.weight_residency(&[name].into()).is_err());
+        assert!(manifest.engram_tensor(name).is_err());
     }
     let mut discounted = manifest.clone();
-    discounted.active_vram_weight_bytes = Some(offloaded.active_vram_weight_bytes);
+    discounted.active_vram_weight_bytes = Some(storage - shared - local);
     assert!(discounted.validate().is_err());
     discounted.active_vram_weight_bytes = manifest.active_vram_weight_bytes;
-    discounted.per_layer_stats[2].active_vram_bytes =
-        Some(offloaded.per_layer_active_vram_bytes[2]);
+    discounted.per_layer_stats[2].active_vram_bytes = Some(manifest.per_layer_bytes[2] - local);
     assert!(discounted.validate().is_err());
 
     let mut bad_top_k = manifest.clone();

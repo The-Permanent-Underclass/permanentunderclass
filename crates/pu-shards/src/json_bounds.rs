@@ -1,5 +1,8 @@
 use std::io::Read;
 
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
 use crate::config::MAX_CONFIG_STRING_BYTES;
 use crate::error::ShardError;
 use crate::manifest::MAX_MANIFEST_STRING_BYTES;
@@ -102,6 +105,69 @@ enum LexState {
     InString(StringScan),
 }
 
+/// Serde's derived struct decoder also accepts positional arrays. JSON records
+/// in the HF and shard schemas must instead have named fields. Delegate directly
+/// to the derived decoder without materializing a map or losing duplicate keys.
+pub(crate) struct JsonObject<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+
+        de.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+/// `IgnoredAny` skips strings without checking their encoding. Validate whole
+/// reads, carrying only the incomplete final code point across read boundaries.
+#[derive(Default)]
+struct Utf8Tail {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl Utf8Tail {
+    fn validate(&mut self, mut bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return self.len == 0; // EOF
+        }
+        while self.len != 0 {
+            let Some((&next, rest)) = bytes.split_first() else {
+                return true;
+            };
+            bytes = rest;
+            self.bytes[self.len] = next;
+            self.len += 1;
+            match std::str::from_utf8(&self.bytes[..self.len]) {
+                Ok(_) => self.len = 0,
+                Err(e) if e.error_len().is_none() => continue,
+                Err(_) => return false,
+            }
+        }
+        if let Err(e) = std::str::from_utf8(bytes) {
+            if e.error_len().is_some() {
+                return false;
+            }
+            let tail = &bytes[e.valid_up_to()..];
+            self.bytes[..tail.len()].copy_from_slice(tail);
+            self.len = tail.len();
+        }
+        true
+    }
+}
+
 /// Streaming RFC-8259 lexical guard wrapping `R: Read` underneath `serde_json::Deserializer`.
 ///
 /// Bounds single-token string growth (including escaped strings, JSON object keys, relative paths,
@@ -113,6 +179,7 @@ pub(crate) struct BoundedJsonReader<R> {
     containers: [Container; MAX_JSON_DEPTH],
     depth: usize,
     lex: LexState,
+    utf8: Utf8Tail,
     error: Option<ShardError>,
 }
 
@@ -126,6 +193,7 @@ impl<R> BoundedJsonReader<R> {
             }; MAX_JSON_DEPTH],
             depth: 0,
             lex: LexState::Idle,
+            utf8: Utf8Tail::default(),
             error: None,
         }
     }
@@ -656,8 +724,14 @@ impl<R: Read> Read for BoundedJsonReader<R> {
         if let Some(ref err) = self.error {
             return Err(std::io::Error::other(err.to_string()));
         }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let n = self.inner.read(buf)?;
         let slice = &buf[..n];
+        if !self.utf8.validate(slice) {
+            return Err(self.policy_err("invalid UTF-8 in JSON".into()));
+        }
         let mut i = 0;
         while i < slice.len() {
             // Fast path: scan contiguous unescaped string bytes in-place without copying
@@ -730,6 +804,45 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn utf8_validation_spans_reads_and_rejects_incomplete_eof() {
+        for policy in [
+            JsonPolicy::Manifest,
+            JsonPolicy::HfConfig,
+            JsonPolicy::HfIndex,
+        ] {
+            let valid = r#"{"extra":"π水🦀"}"#.as_bytes();
+            for split in 1..valid.len() {
+                let mut reader = BoundedJsonReader::new(valid, policy);
+                let mut buf = [0; 64];
+                assert_eq!(reader.read(&mut buf[..split]).unwrap(), split);
+                assert_eq!(reader.read(&mut []).unwrap(), 0);
+                assert_eq!(reader.read(&mut buf).unwrap(), valid.len() - split);
+                assert_eq!(reader.read(&mut buf).unwrap(), 0);
+            }
+            for invalid in [
+                &b"\xff"[..],
+                b"\xc0\x80",
+                b"\x80",
+                b"\xed\xa0\x80",
+                b"\xf4\x90\x80\x80",
+                b"\xe2\x82\"",
+                b"\xf0\x9f\xa6",
+            ] {
+                let mut reader = BoundedJsonReader::new(invalid, policy);
+                let mut byte = [0];
+                while let Ok(n) = reader.read(&mut byte) {
+                    assert_eq!(n, 1, "accepted invalid UTF-8: {invalid:?}");
+                }
+                assert!(reader
+                    .take_error()
+                    .unwrap()
+                    .to_string()
+                    .contains("invalid UTF-8"));
+            }
+        }
+    }
 
     #[test]
     fn rejects_oversized_escaped_and_unescaped_tokens_before_full_read() {

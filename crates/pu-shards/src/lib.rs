@@ -33,8 +33,7 @@ pub use error::{Result, ShardError};
 pub use json_bounds::{MAX_JSON_DEPTH, MAX_METADATA_KEY_BYTES, MAX_METADATA_VALUE_BYTES};
 pub use manifest::{
     ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
-    WeightResidency, MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES,
-    MAX_MANIFEST_STRING_BYTES, MAX_SHARDS,
+    MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_MANIFEST_STRING_BYTES, MAX_SHARDS,
 };
 pub use merkle::{
     compute_merkle_root, decode_chunks_index, encode_chunks_index, hash_chunk_leaf,
