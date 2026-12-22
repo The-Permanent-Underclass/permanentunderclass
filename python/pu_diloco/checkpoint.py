@@ -1059,8 +1059,28 @@ class CheckpointStore:
             os.unlink(name, dir_fd=fd)
             os.fsync(fd)
 
+    def staged_identity(self, name: str) -> os.stat_result:
+        """Return the original identity, not that of a possible replacement."""
+        try:
+            return self._staged[name]
+        except KeyError as exc:
+            raise CheckpointIntegrityError("Unknown staging directory") from exc
+
+    def restore_staging_dir(self, digest: str, name: str, *, expected: os.stat_result) -> None:
+        """Reverse publication without ever unlinking files under a digest name."""
+        if self.inspect_staging_dir(name, expected_child_digest=digest) is not None:
+            raise CheckpointIntegrityError("Rollback staging name already occupied")
+        with self._store_directory("checkpoints") as fd, _directory(
+            digest, fd, expected=expected, transient=True
+        ):
+            os.rename(digest, name, src_dir_fd=fd, dst_dir_fd=fd)
+            _require_identity(name, expected, fd)
+            os.fsync(fd)
+
     def remove_checkpoint_dir(self, name: str, *, expected: os.stat_result | None = None) -> None:
-        """Remove a journal-owned checkpoint or staging directory during rollback."""
+        """Only staging names may be partially deleted, never public digest paths."""
+        if _STAGING_NAME_RE.fullmatch(name) is None:
+            raise CheckpointIntegrityError("Refused in-place deletion of a checkpoint")
         identity = self._staged.get(name, expected)
         if identity is None:
             # The stage has already been moved or discarded. Never adopt a
@@ -1145,6 +1165,10 @@ class CheckpointStore:
             return stat.S_ISREG(st.st_mode)
         finally:
             os.close(dir_fd)
+
+    @staticmethod
+    def new_staging_name(child_digest: str) -> str:
+        return f".tmp-{child_digest[:16]}-{os.getpid()}-{secrets.token_hex(6)}"
 
     def stage_checkpoint(
         self,
@@ -1297,7 +1321,7 @@ class CheckpointStore:
                 f"max_metadata_bytes ({self.max_metadata_bytes} bytes)"
             )
 
-        staging_name = f".tmp-{child_digest[:16]}-{os.getpid()}-{secrets.token_hex(6)}"
+        staging_name = self.new_staging_name(child_digest)
         tmp_dir = self.checkpoints_dir / staging_name
         with self._store_directory("checkpoints") as parent_fd:
             os.mkdir(staging_name, mode=0o700, dir_fd=parent_fd)
@@ -1337,12 +1361,8 @@ class CheckpointStore:
         """
         target = self.checkpoint_path(manifest.child_checkpoint_digest).name
         name = tmp_dir.name
-        identity = self._staged.get(name)
-        if (
-            tmp_dir.parent != self.checkpoints_dir
-            or identity is None
-            or not name.startswith(f".tmp-{target[:16]}-")
-        ):
+        identity = self.staged_identity(name)
+        if tmp_dir.parent != self.checkpoints_dir or not name.startswith(f".tmp-{target[:16]}-"):
             raise CheckpointIntegrityError("Not a staging directory for this checkpoint")
         with self._store_directory("checkpoints") as fd, _directory(
             name, fd, expected=identity, transient=True

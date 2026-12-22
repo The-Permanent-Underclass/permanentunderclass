@@ -5,6 +5,8 @@ from __future__ import annotations
 import errno
 import io
 import json
+import math
+import multiprocessing
 import os
 import struct
 import sys
@@ -135,6 +137,51 @@ def _fast_model_cfg() -> ModelConfig:
         d_ff=176,
         max_seq_len=128,
     )
+
+
+def _submit_honest_round(agg, store, corpus, spec):
+    agg.open_round(spec)
+    updates = [DiLoCoWorker(w, store, corpus).compute_round_update(spec) for w in spec.worker_roster]
+    for update in updates:
+        agg.submit_commitment(spec.round_id, update.commitment)
+    agg.close_commit_window(spec.round_id)
+    for update in updates:
+        agg.submit_reveal(spec.round_id, update.commitment.worker_id, update.compressed_delta)
+    return agg.finalize_round(corpus.eval_bytes)
+
+
+def _interrupt_rollback(root: str, encoded_spec: bytes, phase: str) -> None:
+    """Exit without unwinding Python frames, at real filesystem operations in a fresh process."""
+    torch.set_num_threads(1)
+    store, corpus = CheckpointStore(root), PublicCorpus()
+    spec = RoundSpec.from_canonical_bytes(encoded_spec)
+    edge = store.edge_path(spec.parent_checkpoint_digest, spec.round_id)
+    unlinks = 0
+
+    def interrupt(event, args):
+        nonlocal unlinks
+        if event == "os.remove" and args[0] in {
+            "manifest.json", "round_spec.json", "weights.bin", "weights.safetensors",
+            "outer_state.bin", "outer_state.safetensors",
+        }:
+            unlinks += 1
+            if phase == "immediate" and unlinks == 2:
+                os._exit(71)  # One file gone, others still present.
+        if phase == "startup" and event == "os.rmdir" and unlinks:
+            os._exit(72)  # No files left, directory entry still present.
+
+    def clock():
+        if not edge.exists():
+            return spec.deadline_epoch_ms - 1
+        if phase == "published":
+            os._exit(70)  # Restart will initiate rollback of the intact child.
+        return spec.deadline_epoch_ms + 1
+
+    sys.addaudithook(interrupt)
+    agg = ByzantineResilientAggregator(store, _fast_model_cfg(), corpus=corpus, clock_ms=clock)
+    if phase != "startup":
+        _submit_honest_round(agg, store, corpus, spec)
+    raise AssertionError(f"Did not interrupt {phase}")
 
 
 class TestHashAndLineage(unittest.TestCase):
@@ -1441,6 +1488,50 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             worker_roster=tuple(workers),
         )
 
+    def test_byte_vocabulary_admission_before_training_replay_and_evaluation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, digest = self._setup_genesis(td)
+            spec = self._make_spec(digest, corpus, ("a", "b", "c"), inner_steps_H=1)
+            manifest_path = store.checkpoint_path(digest) / "manifest.json"
+            original = manifest_path.read_bytes()
+            parent = store.load_checkpoint(digest)
+            assignment = corpus.derive_worker_assignment(spec, "a")
+            worker = DiLoCoWorker("a", store, corpus)
+            model = create_model(cfg, seed=42)
+            with mock.patch.object(TinyCausalLM, "forward", side_effect=AssertionError("forward")):
+                for size in (64, 255):
+                    bad = dict(cfg.to_dict(), vocab_size=size)
+                    with self.assertRaisesRegex(ValidationError, "vocab_size.*256"):
+                        ModelConfig(**bad)
+                    raw = canonical_json_bytes(dict(spec.to_dict(), model_config=bad))
+                    with self.assertRaisesRegex(ValidationError, "vocab_size.*256"):
+                        RoundSpec.from_canonical_bytes(raw)
+
+                # A spec without optional model metadata still has to check the parent.
+                bad = dict(cfg.to_dict(), vocab_size=64)
+                bad_manifest = replace(parent.manifest, model_config=bad)
+                manifest_path.write_bytes(canonical_json_bytes(bad_manifest.to_dict()))
+                with self.assertRaisesRegex(CheckpointIntegrityError, "vocab_size.*256"):
+                    worker.compute_round_update(spec)
+                with self.assertRaisesRegex(AuditConfigurationError, "vocab_size.*256"):
+                    audit_worker_update(
+                        spec, replace(parent, manifest=bad_manifest), assignment.slice_bytes,
+                        assignment.worker_seed, b"",
+                    )
+                with mock.patch.object(model, "config", mock.Mock(**bad)):
+                    with self.assertRaisesRegex(ValidationError, "vocab_size.*256"):
+                        evaluate_loss(model, corpus.eval_bytes)
+                self.assertEqual(store.read_committed_ledger(), {})
+
+            manifest_path.write_bytes(original)
+            spec = replace(spec, model_config=cfg.to_dict())
+            update = worker.compute_round_update(spec)
+            audit = audit_worker_update(
+                spec, parent, assignment.slice_bytes, assignment.worker_seed, update.compressed_delta, tol=0
+            )
+            self.assertTrue(audit.passed, audit.reason)
+            self.assertTrue(math.isfinite(evaluate_loss(model, bytes(range(256)) + b"\xff")))
+
     def test_s9_int8_tail_mutation_fails_exact_replay_and_original_commitment(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store, cfg, corpus, digest = self._setup_genesis(td, seed=7)
@@ -1898,6 +1989,81 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertTrue(store.exists(res.child_checkpoint_digest))
             with self.assertRaises(DuplicateRoundError):
                 agg_post.open_round(spec)
+
+    def test_s9_process_exit_during_immediate_and_startup_rollback(self) -> None:
+        for first_phase, code in (("immediate", 71), ("published", 70)):
+            with self.subTest(phase=first_phase), tempfile.TemporaryDirectory() as td:
+                store, cfg, corpus, parent = self._setup_genesis(td)
+                spec = self._make_spec(parent, corpus, ("a", "b", "c", "d"), inner_steps_H=1)
+                parent_files = _store_files(store)
+                journal = store.root_dir / ".pending_commit.json"
+
+                def crash(phase, expected_exit):
+                    proc = multiprocessing.get_context("spawn").Process(
+                        target=_interrupt_rollback, args=(td, spec.to_canonical_bytes(), phase)
+                    )
+                    proc.start()
+                    try:
+                        proc.join(timeout=45)
+                        self.assertEqual(proc.exitcode, expected_exit)
+                    finally:
+                        if proc.is_alive():
+                            proc.kill()
+                            proc.join()
+                        proc.close()
+                    self.assertEqual(store.read_committed_ledger(), {})
+                    self.assertEqual(store.verify_committed_parent(parent).digest, parent)
+                    self.assertTrue(journal.is_file())
+
+                crash(first_phase, code)
+                record = json.loads(journal.read_bytes())
+                stage = store.checkpoints_dir / record["staging_name"]
+                child = store.checkpoint_path(record["child_checkpoint_digest"])
+                if first_phase == "immediate":
+                    self.assertFalse(child.exists())
+                    self.assertTrue(list(stage.iterdir()))
+                    # Even with the original inode, a partial *digest* is not a cleanup target.
+                    stage.rename(child)
+                    before = _store_files(store)
+                    with self.assertRaises(CheckpointIntegrityError):
+                        ByzantineResilientAggregator(CheckpointStore(td), cfg)
+                    self.assertEqual(_store_files(store), before)
+                    child.rename(stage)
+                else:
+                    self.assertTrue(store.exists(child.name))
+                    self.assertFalse(stage.exists())
+
+                crash("startup", 72)
+                self.assertFalse(child.exists())
+                self.assertEqual(list(stage.iterdir()), [])
+                # A replacement at the right name must not inherit cleanup authority.
+                held = store.root_dir / "held"
+                stage.rename(held)
+                stage.mkdir()
+                sentinel = stage / "keep"
+                sentinel.write_bytes(b"foreign")
+                with self.assertRaisesRegex(CheckpointIntegrityError, "identity"):
+                    ByzantineResilientAggregator(CheckpointStore(td), cfg)
+                self.assertEqual(sentinel.read_bytes(), b"foreign")
+                sentinel.unlink()
+                stage.rmdir()
+                held.rename(stage)
+
+                fresh = CheckpointStore(td)
+                agg = ByzantineResilientAggregator(fresh, cfg, corpus=corpus)
+                self.assertFalse(journal.exists())
+                self.assertEqual(list(fresh.checkpoints_dir.iterdir()), [fresh.checkpoint_path(parent)])
+                self.assertEqual(list(fresh.edges_dir.iterdir()), [])
+                self.assertEqual(agg.applied_rounds, {})
+                result = _submit_honest_round(agg, fresh, corpus, spec)
+                self.assertEqual(result.child_checkpoint_digest, child.name)
+                self.assertTrue(fresh.verify_lineage_chain([parent, child.name], [spec]))
+                self.assertEqual(fresh.read_committed_ledger(), {(parent, 1): child.name})
+                self.assertEqual({p: p.read_bytes() for p in parent_files}, parent_files)
+                committed = _store_files(fresh)
+                with self.assertRaises(DuplicateRoundError):
+                    ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus).open_round(spec)
+                self.assertEqual(_store_files(fresh), committed)
 
     def test_s2_rollback_preserves_journal_and_edge_when_child_exceeds_local_limits(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4578,6 +4744,17 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertEqual(agg._read_ledger_file_locked(), {})
             pending_path = store.root_dir / ".pending_commit.json"
             self.assertTrue(pending_path.exists())
+
+            # Neither the initial rollback nor a restart may unlink the first file
+            # before the reverse rename is durable in checkpoints/.
+            pending = json.loads(pending_path.read_bytes())
+            stage = store.checkpoints_dir / pending["staging_name"]
+            self.assertFalse(store.checkpoint_path(pending["child_checkpoint_digest"]).exists())
+            self.assertEqual(len(list(stage.iterdir())), 4)
+            before = _store_files(store)
+            with mock.patch("os.fsync", side_effect=_faulting_fsync), self.assertRaises(OSError):
+                ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus)
+            self.assertEqual(_store_files(store), before)
 
             # Now clear the EIO fault and restart a fresh aggregator on the same store:
             # startup recovery MUST reconcile .pending_commit.json cleanly and leave genesis intact.

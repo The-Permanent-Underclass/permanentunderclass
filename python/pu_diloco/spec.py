@@ -22,6 +22,8 @@ GENESIS_DIGEST = "0" * 64
 MAX_ROUND_SPEC_BYTES = 128 * 1024
 MAX_ROSTER_ENTRIES = 1024
 MAX_ID_BYTES = 256
+# TinyCausalLM uses unsigned bytes directly as embedding indices and loss targets.
+BYTE_VOCAB_SIZE = 1 << 8
 
 REQUIRED_INNER_KEYS = ("lr", "weight_decay", "clip_norm", "batch_size", "seq_len")
 REQUIRED_OUTER_KEYS = (
@@ -317,7 +319,7 @@ def validate_model_limits(
     lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
     if not isinstance(lim, ExecutionLimits):
         raise ValidationError("execution_limits must be an ExecutionLimits instance")
-    _require_strict_int(vocab_size, "vocab_size", min_value=2)
+    _require_strict_int(vocab_size, "vocab_size", min_value=BYTE_VOCAB_SIZE)
     _require_strict_int(d_model, "d_model", min_value=8)
     _require_strict_int(n_heads, "n_heads", min_value=1)
     _require_strict_int(n_layers, "n_layers", min_value=1)
@@ -731,7 +733,7 @@ _MODEL_CONFIG_KEYS = frozenset(
 
 def _validate_and_freeze_model_config(raw_cfg: Mapping[str, Any]) -> Mapping[str, Any]:
     frozen = _freeze_config(raw_cfg, "model_config", _MODEL_CONFIG_KEYS)
-    vocab_size = _require_strict_int(frozen["vocab_size"], "model_config.vocab_size", min_value=2)
+    _require_strict_int(frozen["vocab_size"], "model_config.vocab_size", min_value=BYTE_VOCAB_SIZE)
     d_model = _require_strict_int(frozen["d_model"], "model_config.d_model", min_value=8)
     n_heads = _require_strict_int(frozen["n_heads"], "model_config.n_heads", min_value=1)
     _require_strict_int(frozen["n_layers"], "model_config.n_layers", min_value=1)
@@ -747,7 +749,6 @@ def _validate_and_freeze_model_config(raw_cfg: Mapping[str, Any]) -> Mapping[str
     _require_finite_float(
         frozen["rms_norm_eps"], "model_config.rms_norm_eps", min_value=0.0, min_exclusive=True
     )
-    _ = vocab_size
     return frozen
 
 

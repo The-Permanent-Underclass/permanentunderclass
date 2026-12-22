@@ -774,17 +774,27 @@ class ByzantineResilientAggregator:
     def _validate_pending_record(self, pending: Any) -> tuple[str, int, str, str, str | None, bool, bool]:
         if not isinstance(pending, dict):
             raise CheckpointIntegrityError("Malformed .pending_commit.json: expected JSON object")
-        keys = set(pending.keys())
-        if keys != _PENDING_REQUIRED_KEYS:
-            missing = sorted(_PENDING_REQUIRED_KEYS - keys)
-            extra = sorted(keys - _PENDING_REQUIRED_KEYS)
-            raise CheckpointIntegrityError(
-                f"Malformed .pending_commit.json keys: missing={missing}, extra={extra}"
-            )
-
-        version = pending["version"]
-        if type(version) is not int or version != 1:
+        version = pending.get("version")
+        if type(version) is not int or version not in (1, 2):
             raise CheckpointIntegrityError(f"Unsupported .pending_commit.json version: {version!r}")
+        required = _PENDING_REQUIRED_KEYS
+        if version == 2:
+            required = required | {"staging_identity"}
+        keys = set(pending)
+        if keys != required:
+            raise CheckpointIntegrityError(
+                f"Malformed .pending_commit.json keys: missing={sorted(required - keys)}, "
+                f"extra={sorted(keys - required)}"
+            )
+        if version == 2:
+            identity = pending["staging_identity"]
+            if (
+                pending["staging_name"] is None
+                or not isinstance(identity, list)
+                or len(identity) != 2
+                or any(type(value) is not int or not 0 <= value < 2**64 for value in identity)
+            ):
+                raise CheckpointIntegrityError("Invalid pending staging identity")
 
         round_id = pending["round_id"]
         validate_round_id(round_id, error_cls=CheckpointIntegrityError)
@@ -827,8 +837,8 @@ class ByzantineResilientAggregator:
             edge_existed_before,
         )
 
-    def _recover_interrupted_commits_locked(self) -> None:
-        """Fail-closed reconciliation of any interrupted publication constrained strictly to this store."""
+    def _recover_interrupted_commits_locked(self, *, expected_journal: bytes | None = None) -> None:
+        """Reconcile a failed publication under the store lock, immediately or after restart."""
         raw = read_store_file_bounded(
             self.checkpoint_store.root_dir,
             (),
@@ -836,6 +846,8 @@ class ByzantineResilientAggregator:
             max_bytes=self.checkpoint_store.max_metadata_bytes,
             missing_ok=True,
         )
+        if expected_journal is not None and raw != expected_journal:
+            raise CheckpointIntegrityError("Pending journal changed during publication")
         if raw is None:
             return
         pending = parse_store_json(raw, self._pending_path.name)
@@ -853,11 +865,19 @@ class ByzantineResilientAggregator:
         staging_identity = None
         if staging_name is not None:
             staging_identity = store.inspect_staging_dir(staging_name, expected_child_digest=child_digest)
+        owner = pending.get("staging_identity")
+        if staging_identity is not None and owner is not None:
+            if owner != [staging_identity.st_dev, staging_identity.st_ino]:
+                raise CheckpointIntegrityError("Pending staging directory changed identity")
 
         ledger = self._read_ledger_file_locked()
         referenced_digests = set(ledger.values()) | {parent_d for parent_d, _ in ledger.keys()}
         key = (parent, round_id)
         if key in ledger:
+            # The ledger rename may have succeeded but its sync failed. Never undo
+            # a visible commit; leave its journal for startup reconciliation.
+            if expected_journal is not None:
+                return
             if ledger[key] != child_digest:
                 raise CheckpointIntegrityError(
                     f"Conflicting .pending_commit.json for {key}: ledger has "
@@ -916,6 +936,10 @@ class ByzantineResilientAggregator:
                 )
             child_identity = store.entry_identity("checkpoints", child_digest)
             if child_identity is not None:
+                if owner is not None and (
+                    owner != [child_identity.st_dev, child_identity.st_ino] or staging_identity is not None
+                ):
+                    raise CheckpointIntegrityError("Rollback child does not match staged directory")
                 existing_ckpt = self.checkpoint_store.load_checkpoint(
                     child_digest, execution_limits=self.execution_limits
                 )
@@ -939,13 +963,28 @@ class ByzantineResilientAggregator:
                         f"lineage={existing_ckpt.manifest.lineage_hash})"
                     )
 
-        # Perform validated, store-local rollback cleanup, syncing dirs BEFORE removing journal.
+        # Stage -> digest -> stage preserves the same directory identity. Only the
+        # private name may be incomplete on restart. Sync even when resuming a
+        # reverse rename interrupted before its directory fsync.
+        if staging_name is not None and staging_identity is not None:
+            store.sync_directory("checkpoints")
+            store.remove_checkpoint_dir(staging_name, expected=staging_identity)
+        if child_identity is not None:
+            if owner is None:
+                # Legacy journals allowed a separate orphan stage or no stage.
+                # Pin a fresh cleanup name and the verified inode before moving it.
+                store.sync_directory("checkpoints")
+                staging_name = store.new_staging_name(child_digest)
+                pending.update(
+                    version=2, staging_name=staging_name,
+                    staging_identity=[child_identity.st_dev, child_identity.st_ino],
+                )
+                _atomic_write_json(store, self._pending_path, pending)
+            assert staging_name is not None  # Required by the v2 journal.
+            store.restore_staging_dir(child_digest, staging_name, expected=child_identity)
+            store.remove_checkpoint_dir(staging_name, expected=child_identity)
         if not edge_existed_before and edge_identity is not None:
             store.remove_metadata(edge_name, directory="edges", expected=edge_identity)
-        if child_identity is not None:
-            store.remove_checkpoint_dir(child_digest, expected=child_identity)
-        if staging_name is not None and staging_identity is not None:
-            store.remove_checkpoint_dir(staging_name, expected=staging_identity)
         store.sync_directory("edges")
         store.sync_directory("checkpoints")
         store.remove_metadata(self._pending_path.name)
@@ -1612,8 +1651,10 @@ class ByzantineResilientAggregator:
             try:
                 ckpt_existed_before = store.entry_identity("checkpoints", child_digest) is not None
                 edge_existed_before = store.entry_identity("edges", edge_path.name) is not None
+                staged = store.staged_identity(tmp_dir.name)
                 pending_record = {
-                    "version": 1,
+                    "version": 2,
+                    "staging_identity": [staged.st_dev, staged.st_ino],
                     "parent_checkpoint_digest": spec.parent_checkpoint_digest,
                     "round_id": spec.round_id,
                     "child_checkpoint_digest": child_digest,
@@ -1678,56 +1719,10 @@ class ByzantineResilientAggregator:
                 # Leave the journal and unverified target for recovery with sufficient limits.
                 raise
             except Exception:
-                # Roll back only if the ledger was not durably updated. If rollback or
-                # directory sync fails, retain .pending_commit.json for restart recovery.
-                try:
-                    current_ledger: dict[tuple[str, int], str] | None = self._read_ledger_file_locked()
-                except Exception:
-                    current_ledger = None
-                if current_ledger is not None:
-                    referenced = set(current_ledger.values()) | {
-                        parent_d for parent_d, _ in current_ledger.keys()
-                    }
-                    if key not in current_ledger or current_ledger[key] != child_digest:
-                        rollback_clean = True
-                        # Check the child before any deletion. A limit refusal must leave
-                        # the edge, staging directory and journal intact for a later restart.
-                        if not ckpt_existed_before and child_digest not in referenced:
-                            try:
-                                identity = store.entry_identity("checkpoints", child_digest)
-                                if identity is not None:
-                                    existing = store.load_checkpoint(
-                                        child_digest, execution_limits=self.execution_limits
-                                    )
-                                    if (
-                                        existing.manifest.round_id == spec.round_id
-                                        and existing.manifest.parent_checkpoint_digest
-                                        == spec.parent_checkpoint_digest
-                                        and existing.manifest.lineage_hash == lineage_hash
-                                    ):
-                                        store.remove_checkpoint_dir(child_digest, expected=identity)
-                            except (CheckpointIntegrityError, OSError):
-                                rollback_clean = False
-                        if not edge_existed_before:
-                            try:
-                                store.remove_metadata(edge_path.name, directory="edges")
-                            except (CheckpointIntegrityError, OSError):
-                                rollback_clean = False
-                        try:
-                            store.remove_checkpoint_dir(tmp_dir.name)
-                        except (CheckpointIntegrityError, OSError):
-                            rollback_clean = False
-                        if rollback_clean:
-                            try:
-                                store.sync_directory("edges")
-                                store.sync_directory("checkpoints")
-                            except (CheckpointIntegrityError, OSError):
-                                rollback_clean = False
-                        if rollback_clean:
-                            try:
-                                store.remove_metadata(self._pending_path.name)
-                            except (CheckpointIntegrityError, OSError):
-                                pass
+                # Preserve the publication error and journal on cleanup I/O or
+                # integrity failure. Resource refusals still propagate to the host.
+                with contextlib.suppress(CheckpointIntegrityError, OSError):
+                    self._recover_interrupted_commits_locked(expected_journal=pending_raw)
                 raise
 
     @fp32_arithmetic()

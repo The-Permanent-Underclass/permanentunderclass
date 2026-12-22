@@ -17,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from pu_diloco.spec import (
+    BYTE_VOCAB_SIZE,
     DEFAULT_EXECUTION_LIMITS,
     AuditConfigurationError,
     ExecutionLimits,
@@ -95,7 +96,7 @@ def fp32_arithmetic(device: str | torch.device = "cpu") -> Iterator[None]:
 class ModelConfig:
     """Architecture hyperparameters for TinyCausalLM."""
 
-    vocab_size: int = 256
+    vocab_size: int = BYTE_VOCAB_SIZE
     d_model: int = 64
     n_heads: int = 4
     n_layers: int = 2
@@ -106,7 +107,7 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         for fname, val, min_v in (
-            ("vocab_size", self.vocab_size, 2),
+            ("vocab_size", self.vocab_size, BYTE_VOCAB_SIZE),
             ("d_model", self.d_model, 8),
             ("n_heads", self.n_heads, 1),
             ("n_layers", self.n_layers, 1),
