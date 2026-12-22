@@ -15,6 +15,22 @@ class InputError(ValueError):
     """CLI-safe validation failure. Use only fixed text and schema field names."""
 
 
+class PlanningError(Exception):
+    """A well-formed request did not yield a plan."""
+
+
+class Infeasible(PlanningError):
+    reason = 'infeasible'
+
+
+class InsufficientEvidence(PlanningError):
+    reason = 'insufficient_evidence'
+
+
+class SearchExhausted(PlanningError):
+    reason = 'search_exhausted'
+
+
 def integer(value, field, minimum=0):
     if type(value) is not int or value < minimum:
         raise InputError(f"{field} must be an integer >= {minimum}")
@@ -131,15 +147,13 @@ def _header(path):
             raise InputError("inconsistent safetensors dtype, shape or offsets")
         spans.append((start, end, name))
     cursor = 0
-    sizes = {}
-    for start, end, name in sorted(spans):
+    for start, end, _ in sorted(spans):
         if start != cursor:
             raise InputError("overlap or hole in safetensors payload")
-        sizes[name] = end - start
         cursor = end
     if cursor != payload:
         raise InputError("safetensors payload length mismatch")
-    return sizes
+    return header
 
 
 def _local(directory, filename, *, optional=False):
@@ -197,6 +211,7 @@ def tensor_metadata(index_path):
         if not isinstance(filename, str):
             raise InputError("invalid shard name")
         shards.setdefault(filename, []).append(name)
+    descriptors = {}
     for filename, names in shards.items():
         path = _local(directory, filename, optional=True)
         if path is not None and path.suffix == ".safetensors":
@@ -205,8 +220,11 @@ def tensor_metadata(index_path):
             # silently undercount the shard. Never print the set difference.
             if header.keys() != set(names):
                 raise InputError("index disagrees with safetensors tensor list")
-            for name, size in header.items():
+            for name, info in header.items():
+                start, end = info['data_offsets']
+                size = end - start
                 if sizes.get(name, size) != size:
                     raise InputError("index disagrees with safetensors header")
                 sizes[name] = size
-    return weights, sizes, shapes, active, dtypes
+                descriptors[name] = (info['dtype'], tuple(info['shape']))
+    return weights, sizes, shapes, active, dtypes, descriptors

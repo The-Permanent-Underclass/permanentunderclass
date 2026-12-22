@@ -7,13 +7,10 @@ from heapq import nlargest, nsmallest
 from itertools import accumulate, islice, pairwise
 from math import isfinite
 
-from ._inputs import InputError
+from ._cpu import cpu_plan
+from ._inputs import Infeasible, InputError, SearchExhausted
 from .fleet import Slot
 from .model import RATES, Model
-
-
-class Infeasible(Exception):
-    """No legal cut plan fits the available fleet."""
 
 
 # One decode step: BF16 hidden states, one isolated Tor stream per hop.
@@ -48,16 +45,15 @@ class _Path:
 class _Problem:
     def __init__(self, model, summary, remote, forbidden):
         self.length = len(model.layer_weight_bytes)
-        if any(type(c) is not int or not 0 < c < self.length for c in forbidden):
-            raise InputError("forbidden cuts must be internal layer boundaries")
         self.cuts = [c for c in range(self.length + 1) if c not in forbidden]
         weights = list(summary["layer_active_weight_bytes"])
         self.offloaded = list(accumulate((s - w for s, w in zip(model.layer_weight_bytes, weights)), initial=0))
         shared = model.shared_boundary_bytes
         weights[-1] += shared["norm"]
+        self.alias = model.head_alias_bytes if remote else 0
         if remote:
             weights[0] += shared["embed"]
-            weights[-1] += shared["lm_head"]
+            weights[-1] += shared["lm_head"] + self.alias
         self.weights = list(accumulate(weights, initial=0))
         self.kv = list(accumulate(summary["layer_kv_bytes"], initial=0))
         self.recurrent = list(accumulate(summary["layer_recurrent_bytes"], initial=0))
@@ -67,8 +63,16 @@ class _Problem:
         self.payloads = [batch * n for n in summary["boundary_bytes_per_token"]]
         self.flops_per_byte = 2 * batch * 64 / RATES[model.weight_dtype]
 
+    def _shared_copy(self, start, end):
+        # A slot is consumed once. Only a single full-span stage can share
+        # the input embedding with the output head on the same remote host.
+        return self.alias if start == 0 and end == self.length else 0
+
+    def weight_bytes(self, start, end):
+        return self.weights[end] - self.weights[start] - self._shared_copy(start, end)
+
     def required(self, start, end):
-        return self.memory[end] - self.memory[start]
+        return self.memory[end] - self.memory[start] - self._shared_copy(start, end)
 
     def timer(self, slot):
         """Bind class rates once; the outgoing payload depends on the cut."""
@@ -136,7 +140,7 @@ def _ordered(problem, slots, targets=None):
                 # Minimize L1 deviation, subtracting the constant cost of skipping
                 # every slot. A skip is then free, even for a nonzero quota.
                 if target is None:
-                    weights = problem.weights[end] - problem.weights[start]
+                    weights = problem.weight_bytes(start, end)
                     delta = seconds(weights, problem.required(start, end), end)
                 else:
                     delta = abs(end - start - target) - target
@@ -213,7 +217,7 @@ def _shortlists(problem, fleet):
     for i, start in enumerate(problem.cuts):
         for end in problem.ends(largest, i):
             demand = problem.required(start, end)
-            weights = problem.weights[end] - problem.weights[start]
+            weights = problem.weight_bytes(start, end)
             key = weights, demand, problem.payloads[end]
             if key not in rankings:
                 costs = ((seconds(weights, demand, end), s) for size, s, seconds in timers if size >= demand)
@@ -278,6 +282,7 @@ def _capacity_cuts(problem, slots):
     slack = sum(capacities) - prefix[-1]
     if slack < 0 or not capacities or capacities[-1] < suffix_max[0]:
         return None
+    trimmed = False
     frontier = {capacities: (slack, 0, (0,))}
     while frontier:
         following = {}
@@ -301,8 +306,14 @@ def _capacity_cuts(problem, slots):
                 if rest not in following or following[rest][1] < end:
                     following[rest] = (slack - waste, end, (*path, cuts[end]))
                     if len(following) == 2 * _CAPACITY_WIDTH:
+                        trimmed = True
                         following = _trim(following)
-        frontier = _trim(following) if len(following) > _CAPACITY_WIDTH else following
+        if len(following) > _CAPACITY_WIDTH:
+            trimmed = True
+            following = _trim(following)
+        frontier = following
+    if trimmed:
+        raise SearchExhausted('capacity frontier pruned before finding a plan')
     return None
 
 
@@ -317,7 +328,7 @@ def _fit_cuts(problem, fleet, cuts):
     order = [None] * (len(cuts) - 1)
     demands = [problem.required(a, b) for a, b in zip(cuts, cuts[1:])]
     for i in sorted(range(len(demands)), key=demands.__getitem__, reverse=True):
-        weights = problem.weights[cuts[i + 1]] - problem.weights[cuts[i]]
+        weights = problem.weight_bytes(cuts[i], cuts[i + 1])
         slot = min((s for s in stock if s.available >= demands[i]),
                    key=lambda s: timers[s](weights, demands[i], cuts[i + 1]), default=None)
         if slot is None:
@@ -336,7 +347,8 @@ def _repair(problem, fleet, path):
     # _fit_cuts still considers every class, including faster small slots.
     total = problem.required(0, problem.length)
     slots = _top_slots(fleet, len(problem.blocks),
-                       key=lambda s: (s.available, -problem.timer(s)(problem.weights[-1], total, problem.length)))
+                       key=lambda s: (s.available, -problem.timer(s)(problem.weight_bytes(0, problem.length),
+                                                                    total, problem.length)))
 
     # Try to preserve the timed DP's cuts even when it overdraws a class.
     cuts = []
@@ -390,10 +402,14 @@ def _ring_dp(problem, fleet):
 
 
 def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
-         forbidden_cuts=(), remote_boundary=False):
-    """Return a JSON-ready stage plan or raise Infeasible. Never assign peers."""
+         forbidden_cuts=(), remote_boundary=False, profile='offline', split=None):
+    """Estimate aggregate placement or check a fixed local CPU split. Never assign peers."""
     result = model.summary(ctx_len, batch_size)
-    problem = _Problem(model, result["model_summary"], remote_boundary, set(forbidden_cuts))
+    forbidden = set(forbidden_cuts)
+    if profile not in ('offline', 'local-cpu') or (split is not None and profile != 'local-cpu'):
+        raise InputError('invalid planner profile or split')
+    if any(type(c) is not int or not 0 < c < len(model.layer_weight_bytes) for c in forbidden):
+        raise InputError('forbidden cuts must be internal layer boundaries')
     for slot in fleet:
         slot.validate_rates()
     if strategy not in ("dp", "largest-remainder"):
@@ -402,7 +418,14 @@ def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
     # Fully offloaded layers can require zero resident bytes but still need a slot.
     if not fleet:
         raise Infeasible("no available capacity")
-    _check_capacity(problem.blocks, fleet)
+    if profile == 'local-cpu':
+        result.update(cpu_plan(model, fleet, result['model_summary'], split, remote_boundary, forbidden))
+        return result
+    problem = _Problem(model, result['model_summary'], remote_boundary, forbidden)
+    # The sum of separate endpoint blocks is only a lower bound when
+    # co-location is impossible. Never prune an exact single-host fit.
+    if not problem.alias or not any(s.available >= problem.required(0, problem.length) for s in fleet):
+        _check_capacity(problem.blocks, fleet)
     path = None
     if strategy == "largest-remainder":
         path = _largest_remainder(problem, fleet)
@@ -423,7 +446,7 @@ def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
     seconds = _hop(problem.payloads[0], _link_bytes_per_second(_CIRCUIT_MBPS))
     while path.previous:
         start, end, slot = path.previous.end, path.end, path.slot
-        weights = problem.weights[end] - problem.weights[start]
+        weights = problem.weight_bytes(start, end)
         cache = problem.kv[end] - problem.kv[start]
         recurrent = problem.recurrent[end] - problem.recurrent[start]
         required = problem.required(start, end)
@@ -440,6 +463,8 @@ def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
     stages.reverse()
     for i, stage in enumerate(stages):
         stage["stage_index"] = i
-    result.update(strategy=strategy, client_local_boundary=not remote_boundary,
+    shared = model.shared_boundary_bytes
+    result.update(profile=profile, strategy=strategy, client_local_boundary=not remote_boundary,
+                  client_weight_bytes=0 if remote_boundary else shared['embed'] + shared['lm_head'],
                   stages=stages, stage_count=len(stages), t_ring_ms=_finite_time(seconds * 1000))
     return result

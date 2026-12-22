@@ -16,7 +16,7 @@ For absent shards, supply `tensor_bytes` or `tensor_shapes` as a tensor-name map
 
 ## Manifest layouts
 
-HF dimensions can be under `text_config`. The router fan-out (`num_experts_per_tok`, or `top_k` for MoE) must be in `1..min(expert_count, 32)`. MLA projection sizes come from the declared head dimensions. Shared MoE projections use `shared_expert_intermediate_size` when present, otherwise `n_shared_experts` times the routed expert width. The optional `mlp.shared_expert_gate` projects to one scalar. Supply explicit shapes or byte counts for custom tensors.
+HF dimensions can be under `text_config`. Conflicting wrapper and decoder dimensions reject. The router fan-out (`num_experts_per_tok`, `router_top_k` or `moe_top_k`) must be in `1..min(expert_count, 32)` when the pool is known. Bare `top_k` controls sampling only. MLA projection sizes come from the declared head dimensions. Shared MoE projections use `shared_expert_intermediate_size` when present, otherwise `n_shared_experts` times the routed expert width. The optional `mlp.shared_expert_gate` projects to one scalar. Supply explicit shapes or byte counts for custom tensors.
 
 For GQA, `attn_output_gate: true` doubles the Q projection width without increasing KV storage. For `linear_attn` gated delta layers, set `linear_num_key_heads`, `linear_num_value_heads`, `linear_key_head_dim`, `linear_value_head_dim` and `linear_conv_kernel_dim` for depthwise convolution. The planner sizes either fused `in_proj_qkvz` / `in_proj_ba` or separate `in_proj_qkv`, `in_proj_z`, `in_proj_a` and `in_proj_b` weights.
 
@@ -40,9 +40,9 @@ For wide residual streams or hybrid attention, add `pu_planner` to `config.json`
 }
 ```
 
-Both fields are optional. `boundary_bytes_per_token` is a single byte count or `L + 1` counts, from ingress through egress. Include all mHC streams or AttnRes state. Each hop sends the selected count times batch size; the default is one BF16 hidden row.
+`boundary_bytes_per_token` is a single byte count or `L + 1` counts, from ingress through egress. Include all mHC streams or AttnRes state. Each hop sends the selected count times batch size. The default is one BF16 hidden row times `mhc_expansion_rate` (aliases `state_width_multiplier`, `hyper_connection_streams`; default 1). Supply explicit sizes for AttnRes without a declared wide-state layout.
 
-Without `layer_states`, HF `layer_types` selects full-context KV for `full_attention` and caps `sliding_attention` at `sliding_window` tokens. Other layer types and `linear_attn` tensors require explicit `layer_states` because projection shapes do not specify recurrent state precision.
+Without `layer_states`, HF `layer_types` selects full-context KV for full attention, caps `sliding_attention` at `sliding_window` and CSA/CSA2 at `csa_window_size`. KDA and other recurrent layers require `recurrent_state_bytes_per_layer`; `hybrid` also reserves KV. With no layer types, both declared fixed and growing state apply to each layer. Supply explicit `layer_states` for other layouts.
 
 `layer_states` overrides the default cache layout with one record per layer. Specify the cached elements per token (zero for recurrent-only KDA), optional token window and fixed bytes per sequence. KV uses `--kv-dtype` and the smaller of context and window. Recurrent state scales with batch, not context. `layer_kv_bytes` and `layer_recurrent_bytes` give the resulting reservations. Scalar KV fields are `null` when their values vary by layer.
 
@@ -78,4 +78,6 @@ If none fits, a capacity DP tries alternative orders. It drops inventories that 
 
 `largest-remainder` apportions layers by net capacity across the full histogram. It expands at most `L` slots, largest available capacity first, breaking ties in input order. It then minimizes deviations from those quotas under byte and cut constraints. If that order cannot fit, it retries with the ring planner.
 
-Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no byte-feasible legal split found, `2` invalid input. On failure, stdout stays empty. CLI diagnostics omit tensor names, file paths and rejected argument values.
+Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no plan (`infeasible`, `search_exhausted` or `insufficient_evidence`), `2` invalid input. On failure, stdout stays empty. CLI diagnostics omit tensor names, file paths and rejected argument values.
+
+`plan` defaults to an offline estimate. Use `--profile local-cpu --split K` with local safetensors and a published cut for a two-worker CPU capacity check. See [planner contracts](../../docs/modules/planner-contracts.md) for tied copies, client costs, evidence and runtime limits.
