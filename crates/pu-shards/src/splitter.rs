@@ -740,6 +740,7 @@ where
     let mut embed_tensors: Vec<usize> = Vec::new();
     let mut norm_tensors: Vec<usize> = Vec::new();
     let mut lm_head_tensors: Vec<usize> = Vec::new();
+    let mut engram_tensors: Vec<usize> = Vec::new();
     let mut range_buckets: Vec<Vec<usize>> = vec![Vec::new(); options.ranges.len()];
 
     let mut per_layer_bytes = vec![0u64; n_layers];
@@ -748,8 +749,11 @@ where
     let mut layer_moe_routed_bytes = vec![0u64; n_layers];
     let mut layer_moe_shared_bytes = vec![0u64; n_layers];
     let mut layer_moe_router_bytes = vec![0u64; n_layers];
+    let mut layer_engram_bytes = vec![0u64; n_layers];
     let mut layer_expert_ids: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_layers];
     let mut layer_tensor_counts = vec![0usize; n_layers];
+    let mut storage_total_bytes: u64 = 0;
+    let mut total_engram_bytes: u64 = 0;
 
     let mut first_dtype: Option<TensorDtype> = None;
 
@@ -759,6 +763,9 @@ where
             first_dtype = Some(tref.descriptor.dtype);
         }
         let byte_len = tref.descriptor.byte_len();
+        storage_total_bytes = storage_total_bytes
+            .checked_add(byte_len)
+            .ok_or(ShardError::ArithmeticOverflow("storage_total_bytes"))?;
         match classify_tensor(name, num_layers)? {
             TensorPlacement::Shared(SharedBoundaryKind::Embed) => {
                 embed_tensors.push(tidx);
@@ -768,6 +775,12 @@ where
             }
             TensorPlacement::Shared(SharedBoundaryKind::LmHead) => {
                 lm_head_tensors.push(tidx);
+            }
+            TensorPlacement::Shared(SharedBoundaryKind::Engram) => {
+                engram_tensors.push(tidx);
+                total_engram_bytes = total_engram_bytes
+                    .checked_add(byte_len)
+                    .ok_or(ShardError::ArithmeticOverflow("total_engram_bytes"))?;
             }
             TensorPlacement::Layer { layer_idx, role } => {
                 let idx = layer_idx as usize;
@@ -802,6 +815,19 @@ where
                             .checked_add(byte_len)
                             .ok_or(ShardError::ArithmeticOverflow("layer_moe_routed_bytes"))?;
                         layer_expert_ids[idx].insert(eid);
+                    }
+                    LayerTensorRole::FusedRoutedExperts => {
+                        layer_moe_routed_bytes[idx] = layer_moe_routed_bytes[idx]
+                            .checked_add(byte_len)
+                            .ok_or(ShardError::ArithmeticOverflow("layer_moe_routed_bytes"))?;
+                    }
+                    LayerTensorRole::EngramTable => {
+                        layer_engram_bytes[idx] = layer_engram_bytes[idx]
+                            .checked_add(byte_len)
+                            .ok_or(ShardError::ArithmeticOverflow("layer_engram_bytes"))?;
+                        total_engram_bytes = total_engram_bytes
+                            .checked_add(byte_len)
+                            .ok_or(ShardError::ArithmeticOverflow("total_engram_bytes"))?;
                     }
                 }
 
@@ -919,6 +945,16 @@ where
             kind: ShardKind::LmHead,
             layer_range: None,
             tensor_indices: lm_head_tensors,
+            expected_total_bytes: 0,
+            expected_n_chunks: 0,
+        });
+    }
+    if !engram_tensors.is_empty() {
+        planned.push(PlannedShard {
+            shard_id: "engram".to_string(),
+            kind: ShardKind::EngramTable,
+            layer_range: None,
+            tensor_indices: engram_tensors,
             expected_total_bytes: 0,
             expected_n_chunks: 0,
         });
@@ -1138,6 +1174,7 @@ where
             ShardKind::Embed => shared_summary.embed = expected_tensors.clone(),
             ShardKind::Norm => shared_summary.norm = expected_tensors.clone(),
             ShardKind::LmHead => shared_summary.lm_head = expected_tensors.clone(),
+            ShardKind::EngramTable => shared_summary.engram = expected_tensors.clone(),
             _ => {}
         }
 
@@ -1294,12 +1331,15 @@ where
             moe_routed_bytes: layer_moe_routed_bytes[idx],
             moe_shared_bytes: layer_moe_shared_bytes[idx],
             moe_router_bytes: layer_moe_router_bytes[idx],
+            engram_bytes: layer_engram_bytes[idx],
+            active_vram_bytes: per_layer_bytes[idx].saturating_sub(layer_engram_bytes[idx]),
             is_moe: is_moe_layer,
             num_routed_experts_present: num_experts_present,
         });
     }
 
     let legal_cut_indices: Vec<u32> = (0..=num_layers).collect();
+    let active_vram_weight_bytes = storage_total_bytes.saturating_sub(total_engram_bytes);
 
     let manifest = ModelManifest {
         manifest_version: MANIFEST_JSON_VERSION,
@@ -1323,6 +1363,12 @@ where
         } else {
             None
         },
+        state_width_multiplier: loaded.config.state_width_multiplier(),
+        attn_res_blocks: loaded.config.attn_res_blocks,
+        recurrent_state_bytes_per_layer: loaded.config.recurrent_state_bytes_per_layer.unwrap_or(0),
+        csa_window_size: loaded.config.csa_window_size,
+        storage_total_bytes,
+        active_vram_weight_bytes,
         tied_embeddings: loaded.config.tie_word_embeddings.unwrap_or(false),
         chunk_size: options.chunk_size,
         config_digest: hex::encode(loaded.config_digest),

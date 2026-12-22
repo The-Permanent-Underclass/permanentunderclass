@@ -133,15 +133,18 @@ pub fn validate_layer_ranges(ranges: &[LayerRange], num_layers: u32) -> Result<(
     Ok(())
 }
 
-/// Shared boundary tensor kind (can be hosted locally by clients for `INV-4`).
+/// Shared boundary tensor kind (can be hosted locally by clients for `INV-4`,
+/// or offloaded to host RAM/NVMe for `Engram` split-storage lookup tables).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SharedBoundaryKind {
     Embed,
     Norm,
     LmHead,
+    Engram,
 }
 
-/// Fine-grained role of a tensor inside a transformer layer (for exact dense vs MoE accounting).
+/// Fine-grained role of a tensor inside a transformer layer (for exact dense vs MoE
+/// and split-storage Engram vs active-VRAM accounting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerTensorRole {
     Attention,
@@ -149,6 +152,8 @@ pub enum LayerTensorRole {
     MoeRouter,
     SharedExpert,
     RoutedExpert(u32),
+    FusedRoutedExperts,
+    EngramTable,
 }
 
 /// Deterministic classification result for any model tensor.
@@ -174,7 +179,17 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
         return Ok(TensorPlacement::Shared(SharedBoundaryKind::Embed));
     }
 
+    if name.starts_with("model.engram.")
+        || name.starts_with("model.engram_tables.")
+        || name.starts_with("engram.")
+        || name.starts_with("engram_tables.")
+    {
+        return Ok(TensorPlacement::Shared(SharedBoundaryKind::Engram));
+    }
+
     if name.starts_with("model.norm.")
+        || name.starts_with("model.mhc.")
+        || name.starts_with("model.attn_res.")
         || name.starts_with("transformer.ln_f.")
         || name.starts_with("gpt_neox.final_layer_norm.")
     {
@@ -213,18 +228,30 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
 }
 
 fn classify_layer_suffix(suffix: &str) -> LayerTensorRole {
+    // Per-layer Engram lookup tables (split storage vs active VRAM).
+    if suffix.starts_with("engram.")
+        || suffix.starts_with("engram_table.")
+        || suffix.contains(".engram.")
+        || suffix.contains(".engram_table.")
+    {
+        return LayerTensorRole::EngramTable;
+    }
+
     // Check shared experts before generic `experts.` check so `shared_experts.` doesn't get misread.
     if suffix.contains("shared_experts.") || suffix.contains("shared_expert.") {
         return LayerTensorRole::SharedExpert;
     }
 
-    // Routed experts: e.g. `mlp.experts.0.gate_proj.weight` or `block_sparse_moe.experts.3.w1.weight`.
+    // Routed experts:
+    // - Per-expert layout: `mlp.experts.0.gate_proj.weight` or `block_sparse_moe.experts.3.w1.weight`.
+    // - Fused 3D expert layout (Qwen3.5/3.8 MoE, Kimi K3, GLM-5): `mlp.experts.gate_up_proj.weight`.
     if let Some(after_experts) = extract_after_segment(suffix, "experts.") {
         if let Some((expert_str, _)) = after_experts.split_once('.') {
             if let Some(expert_id) = parse_strict_u32(expert_str) {
                 return LayerTensorRole::RoutedExpert(expert_id);
             }
         }
+        return LayerTensorRole::FusedRoutedExperts;
     }
 
     // MoE router / gate (not `gate_proj` or `gate_up_proj`).
@@ -236,10 +263,20 @@ fn classify_layer_suffix(suffix: &str) -> LayerTensorRole {
         return LayerTensorRole::MoeRouter;
     }
 
-    // Attention submodules.
+    // Attention & hybrid recurrent submodules (MLA, GQA, CSA2, KDA, GatedDeltaNet, LinearAttn, SSM/Mamba).
     if suffix.starts_with("self_attn.")
         || suffix.starts_with("attn.")
         || suffix.starts_with("attention.")
+        || suffix.starts_with("linear_attn.")
+        || suffix.starts_with("kda.")
+        || suffix.starts_with("kda_attn.")
+        || suffix.starts_with("csa.")
+        || suffix.starts_with("csa_attn.")
+        || suffix.starts_with("delta_net.")
+        || suffix.starts_with("gated_delta_net.")
+        || suffix.starts_with("ssm.")
+        || suffix.starts_with("mamba.")
+        || suffix.starts_with("recurrent.")
     {
         return LayerTensorRole::Attention;
     }

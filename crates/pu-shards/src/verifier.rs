@@ -194,7 +194,9 @@ pub fn verify_stage_range(manifest_path: &Path, range: LayerRange) -> Result<Ver
             | ShardKind::SharedExpert => s
                 .layer_range
                 .is_some_and(|r| r.start < range.end && r.end > range.start),
-            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => false,
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead | ShardKind::EngramTable => {
+                false
+            }
         })
         .collect();
 

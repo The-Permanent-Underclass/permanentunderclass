@@ -30,8 +30,15 @@ pub const MAX_MODEL_LAYERS: u32 = (NONE_U16 - 1) as u32;
 pub const MODEL_FLAG_IS_MOE: u16 = 1 << 0;
 pub const MODEL_FLAG_HAS_MLA: u16 = 1 << 1;
 pub const MODEL_FLAG_TIED_EMBEDDINGS: u16 = 1 << 2;
-const MODEL_FLAGS_KNOWN_MASK: u16 =
-    MODEL_FLAG_IS_MOE | MODEL_FLAG_HAS_MLA | MODEL_FLAG_TIED_EMBEDDINGS;
+pub const MODEL_FLAG_HAS_HYBRID_RECURRENT: u16 = 1 << 3;
+pub const MODEL_FLAG_HAS_ENGRAM: u16 = 1 << 4;
+pub const MODEL_FLAG_HAS_WIDE_STATE: u16 = 1 << 5;
+const MODEL_FLAGS_KNOWN_MASK: u16 = MODEL_FLAG_IS_MOE
+    | MODEL_FLAG_HAS_MLA
+    | MODEL_FLAG_TIED_EMBEDDINGS
+    | MODEL_FLAG_HAS_HYBRID_RECURRENT
+    | MODEL_FLAG_HAS_ENGRAM
+    | MODEL_FLAG_HAS_WIDE_STATE;
 
 /// Shard role discriminant matching `ShardKind`.
 #[derive(
@@ -47,6 +54,7 @@ pub enum ShardKind {
     SharedExpert = 5,
     Attn = 6,
     DenseMlp = 7,
+    EngramTable = 8,
 }
 
 impl ShardKind {
@@ -64,6 +72,7 @@ impl ShardKind {
             5 => Some(Self::SharedExpert),
             6 => Some(Self::Attn),
             7 => Some(Self::DenseMlp),
+            8 => Some(Self::EngramTable),
             _ => None,
         }
     }
@@ -211,30 +220,41 @@ impl ModelManifestV1 {
                     "ModelManifestV1 head_dim must be > 0 for non-MLA models".to_string(),
                 ));
             }
-            let expected_kv_bytes = 2u64
+            let expected_kv_bits = 2u64
                 .checked_mul(u64::from(self.num_kv_heads))
                 .and_then(|v| v.checked_mul(u64::from(self.head_dim)))
-                .and_then(|v| v.checked_mul(parsed_dtype.byte_size()))
+                .and_then(|v| v.checked_mul(parsed_dtype.bit_size()))
                 .ok_or(ShardError::ArithmeticOverflow(
                     "ModelManifestV1 non-MLA kv_bytes_per_token_per_layer",
                 ))?;
+            if !expected_kv_bits.is_multiple_of(8) {
+                return Err(ShardError::BinaryCodec(format!(
+                    "ModelManifestV1 non-MLA KV bit width ({expected_kv_bits}) is not byte-aligned"
+                )));
+            }
+            let expected_kv_bytes = expected_kv_bits / 8;
             if u64::from(self.kv_bytes_per_token_per_layer) != expected_kv_bytes {
                 return Err(ShardError::BinaryCodec(format!(
-                    "ModelManifestV1 kv_bytes_per_token_per_layer ({}) does not match 2 * num_kv_heads ({}) * head_dim ({}) * dtype_bytes ({}) = {expected_kv_bytes}",
+                    "ModelManifestV1 kv_bytes_per_token_per_layer ({}) does not match 2 * num_kv_heads ({}) * head_dim ({}) * dtype_bits ({}) / 8 = {expected_kv_bytes}",
                     self.kv_bytes_per_token_per_layer,
                     self.num_kv_heads,
                     self.head_dim,
-                    parsed_dtype.byte_size()
+                    parsed_dtype.bit_size()
                 )));
             }
-        } else if !u64::from(self.kv_bytes_per_token_per_layer)
-            .is_multiple_of(parsed_dtype.byte_size())
-        {
-            return Err(ShardError::BinaryCodec(format!(
-                "ModelManifestV1 MLA kv_bytes_per_token_per_layer ({}) is not a multiple of dtype_bytes ({})",
-                self.kv_bytes_per_token_per_layer,
-                parsed_dtype.byte_size()
-            )));
+        } else {
+            let kv_bits = u64::from(self.kv_bytes_per_token_per_layer)
+                .checked_mul(8)
+                .ok_or(ShardError::ArithmeticOverflow(
+                    "ModelManifestV1 MLA kv_bits",
+                ))?;
+            if !kv_bits.is_multiple_of(parsed_dtype.bit_size()) {
+                return Err(ShardError::BinaryCodec(format!(
+                    "ModelManifestV1 MLA kv_bytes_per_token_per_layer ({}) is not a multiple of dtype_bits ({})",
+                    self.kv_bytes_per_token_per_layer,
+                    parsed_dtype.bit_size()
+                )));
+            }
         }
         validate_chunk_size(self.chunk_size)?;
         Ok(())
@@ -378,7 +398,7 @@ impl ShardManifestV1 {
             )));
         }
         match self.kind {
-            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => {
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead | ShardKind::EngramTable => {
                 if self.layer_start != NONE_U16 || self.layer_end != NONE_U16 {
                     return Err(ShardError::BinaryCodec(format!(
                         "ShardManifestV1 shared boundary kind {:?} must not declare layer range [{}, {})",

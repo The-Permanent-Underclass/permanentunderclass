@@ -53,11 +53,16 @@ const HEADER_STREAM_BUF_BYTES: usize = 64 * 1024;
 /// Copy buffer size for streaming tensor payloads (`256 KiB`).
 const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 
-/// Standard Hugging Face `safetensors` tensor element data types.
+/// Standard Hugging Face `safetensors` tensor element data types, including OCP
+/// microscaling dtypes (`F4`, `F6_E2M3`, `F6_E3M2`, `F8_E4M3`, `F8_E5M2`, `F8_E8M0`)
+/// used by MXFP4/MXFP6/MXFP8 checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[allow(non_camel_case_types)]
 pub enum TensorDtype {
     BOOL,
+    F4,
+    F6_E2M3,
+    F6_E3M2,
     U8,
     I8,
     F8_E5M2,
@@ -76,20 +81,30 @@ pub enum TensorDtype {
 }
 
 impl TensorDtype {
-    /// Exact element size in bytes.
-    pub const fn byte_size(self) -> u64 {
+    /// Exact element width in bits (matches `safetensors::Dtype::bitsize`).
+    pub const fn bit_size(self) -> u64 {
         match self {
-            Self::BOOL | Self::U8 | Self::I8 | Self::F8_E5M2 | Self::F8_E4M3 | Self::F8_E8M0 => 1,
-            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 2,
-            Self::I32 | Self::U32 | Self::F32 => 4,
-            Self::I64 | Self::U64 | Self::F64 => 8,
+            Self::F4 => 4,
+            Self::F6_E2M3 | Self::F6_E3M2 => 6,
+            Self::BOOL | Self::U8 | Self::I8 | Self::F8_E5M2 | Self::F8_E4M3 | Self::F8_E8M0 => 8,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 16,
+            Self::I32 | Self::U32 | Self::F32 => 32,
+            Self::I64 | Self::U64 | Self::F64 => 64,
         }
+    }
+
+    /// Exact element size in whole bytes (`0` for sub-byte dtypes `F4`/`F6_*`; prefer `bit_size()`).
+    pub const fn byte_size(self) -> u64 {
+        self.bit_size() / 8
     }
 
     /// Canonical safetensors wire string.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BOOL => "BOOL",
+            Self::F4 => "F4",
+            Self::F6_E2M3 => "F6_E2M3",
+            Self::F6_E3M2 => "F6_E3M2",
             Self::U8 => "U8",
             Self::I8 => "I8",
             Self::F8_E5M2 => "F8_E5M2",
@@ -127,6 +142,9 @@ impl TensorDtype {
             Self::I64 => 14,
             Self::U64 => 15,
             Self::BOOL => 16,
+            Self::F4 => 17,
+            Self::F6_E2M3 => 18,
+            Self::F6_E3M2 => 19,
         }
     }
 
@@ -149,20 +167,26 @@ impl TensorDtype {
             14 => Some(Self::I64),
             15 => Some(Self::U64),
             16 => Some(Self::BOOL),
+            17 => Some(Self::F4),
+            18 => Some(Self::F6_E2M3),
+            19 => Some(Self::F6_E3M2),
             _ => None,
         }
     }
 
-    /// Parse Hugging Face `torch_dtype` strings (e.g. `"bfloat16"`, `"float16"`, `"float32"`).
+    /// Parse Hugging Face `torch_dtype` strings (including BF16/FP16/FP32/FP8/MXFP8/MXFP4/MXFP6).
     pub fn from_torch_dtype(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "bfloat16" | "bf16" | "torch.bfloat16" => Some(Self::BF16),
             "float16" | "fp16" | "f16" | "torch.float16" => Some(Self::F16),
             "float32" | "fp32" | "f32" | "torch.float32" => Some(Self::F32),
             "float64" | "fp64" | "f64" | "torch.float64" => Some(Self::F64),
-            "float8_e4m3fn" | "f8_e4m3" | "fp8_e4m3" => Some(Self::F8_E4M3),
+            "float8_e4m3fn" | "f8_e4m3" | "fp8_e4m3" | "fp8" | "mxfp8" => Some(Self::F8_E4M3),
             "float8_e5m2" | "f8_e5m2" | "fp8_e5m2" => Some(Self::F8_E5M2),
-            "float8_e8m0" | "f8_e8m0" => Some(Self::F8_E8M0),
+            "float8_e8m0" | "float8_e8m0fnu" | "f8_e8m0" => Some(Self::F8_E8M0),
+            "f4" | "fp4" | "mxfp4" | "float4_e2m1fn" | "float4_e2m1" => Some(Self::F4),
+            "f6_e2m3" | "mxfp6" | "mxfp6_e2m3" => Some(Self::F6_E2M3),
+            "f6_e3m2" | "mxfp6_e3m2" => Some(Self::F6_E3M2),
             "int8" | "i8" => Some(Self::I8),
             "uint8" | "u8" => Some(Self::U8),
             "int16" | "i16" => Some(Self::I16),
@@ -176,7 +200,10 @@ impl TensorDtype {
         }
     }
 
-    /// Overflow-safe total byte length for `shape` with this dtype.
+    /// Overflow-safe exact total byte length for `shape` with this dtype.
+    ///
+    /// Rejects sub-byte dtypes (`F4`, `F6_E2M3`, `F6_E3M2`) whose total bit count is not a
+    /// whole multiple of 8, matching Hugging Face `safetensors` misaligned-slice validation.
     pub fn checked_byte_len(self, shape: &[u64]) -> Result<u64> {
         let mut elems: u64 = 1;
         for &dim in shape {
@@ -184,9 +211,22 @@ impl TensorDtype {
                 .checked_mul(dim)
                 .ok_or(ShardError::ArithmeticOverflow("tensor element count"))?;
         }
-        elems
-            .checked_mul(self.byte_size())
-            .ok_or(ShardError::ArithmeticOverflow("tensor byte length"))
+        let bits = self.bit_size();
+        if bits >= 8 {
+            elems
+                .checked_mul(bits / 8)
+                .ok_or(ShardError::ArithmeticOverflow("tensor byte length"))
+        } else {
+            let nbits = elems
+                .checked_mul(bits)
+                .ok_or(ShardError::ArithmeticOverflow("tensor bit length"))?;
+            if !nbits.is_multiple_of(8) {
+                return Err(ShardError::InvalidSafetensorsHeader(format!(
+                    "sub-byte dtype {self} with shape {shape:?} has misaligned bit count {nbits} (not divisible by 8)"
+                )));
+            }
+            Ok(nbits / 8)
+        }
     }
 }
 
@@ -202,6 +242,9 @@ impl FromStr for TensorDtype {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "BOOL" => Ok(Self::BOOL),
+            "F4" => Ok(Self::F4),
+            "F6_E2M3" => Ok(Self::F6_E2M3),
+            "F6_E3M2" => Ok(Self::F6_E3M2),
             "U8" => Ok(Self::U8),
             "I8" => Ok(Self::I8),
             "F8_E5M2" => Ok(Self::F8_E5M2),
@@ -899,6 +942,43 @@ impl<R: Read> SafetensorsJsonParser<R> {
     fn read_string(&mut self, sink: &mut StringSink<'_>) -> Result<()> {
         self.expect_byte(b'"')?;
         loop {
+            // Fast path: scan contiguous safe ASCII runs directly from `BufReader`'s buffer
+            // without per-byte function calls or UTF-8 re-checks.
+            if self.peeked.is_none() {
+                let (run_len, closed_quote) = loop {
+                    match self.reader.fill_buf() {
+                        Ok([]) => {
+                            return Err(self.syntax_err("EOF while parsing a string"));
+                        }
+                        Ok(buf) => {
+                            let mut idx = 0usize;
+                            while idx < buf.len() {
+                                let b = buf[idx];
+                                if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
+                                    break;
+                                }
+                                idx += 1;
+                            }
+                            if idx > 0 {
+                                sink.push_bytes(&buf[..idx])?;
+                            }
+                            let closed = idx < buf.len() && buf[idx] == b'"';
+                            break (idx, closed);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(ShardError::io(&self.path, e)),
+                    }
+                };
+                if closed_quote {
+                    self.reader.consume(run_len + 1);
+                    return Ok(());
+                }
+                if run_len > 0 {
+                    self.reader.consume(run_len);
+                    continue;
+                }
+            }
+
             let b = self
                 .next_byte()?
                 .ok_or_else(|| self.syntax_err("EOF while parsing a string"))?;

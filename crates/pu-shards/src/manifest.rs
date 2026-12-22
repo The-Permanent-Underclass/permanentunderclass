@@ -8,7 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::binary_manifest::{
     ModelManifestV1, ShardKind, ShardManifestV1, MANIFEST_BINARY_VERSION_V1, MAX_MODEL_LAYERS,
-    MODEL_FLAG_HAS_MLA, MODEL_FLAG_IS_MOE, MODEL_FLAG_TIED_EMBEDDINGS, NONE_U16,
+    MODEL_FLAG_HAS_ENGRAM, MODEL_FLAG_HAS_HYBRID_RECURRENT, MODEL_FLAG_HAS_MLA,
+    MODEL_FLAG_HAS_WIDE_STATE, MODEL_FLAG_IS_MOE, MODEL_FLAG_TIED_EMBEDDINGS, NONE_U16,
 };
 use crate::classify::{
     classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
@@ -483,6 +484,7 @@ impl<'de> Visitor<'de> for SharedTensorsSummarySeed<'_, '_> {
             Embed,
             Norm,
             LmHead,
+            Engram,
             #[serde(other)]
             Ignore,
         }
@@ -490,6 +492,7 @@ impl<'de> Visitor<'de> for SharedTensorsSummarySeed<'_, '_> {
         let mut embed: Option<Vec<ExpectedTensor>> = None;
         let mut norm: Option<Vec<ExpectedTensor>> = None;
         let mut lm_head: Option<Vec<ExpectedTensor>> = None;
+        let mut engram: Option<Vec<ExpectedTensor>> = None;
 
         while let Some(key) = map.next_key::<Field>()? {
             match key {
@@ -523,6 +526,16 @@ impl<'de> Visitor<'de> for SharedTensorsSummarySeed<'_, '_> {
                         label: "shared_tensors.lm_head",
                     })?);
                 }
+                Field::Engram => {
+                    if engram.is_some() {
+                        return Err(de::Error::duplicate_field("engram"));
+                    }
+                    engram = Some(map.next_value_seed(BoundedExpectedTensorsSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                        label: "shared_tensors.engram",
+                    })?);
+                }
                 Field::Ignore => {
                     let _ = map.next_value::<de::IgnoredAny>()?;
                 }
@@ -533,6 +546,7 @@ impl<'de> Visitor<'de> for SharedTensorsSummarySeed<'_, '_> {
             embed: embed.ok_or_else(|| de::Error::missing_field("embed"))?,
             norm: norm.ok_or_else(|| de::Error::missing_field("norm"))?,
             lm_head: lm_head.ok_or_else(|| de::Error::missing_field("lm_head"))?,
+            engram: engram.unwrap_or_default(),
         })
     }
 }
@@ -798,6 +812,12 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
             HasMla,
             KvLoraRank,
             QkRopeHeadDim,
+            StateWidthMultiplier,
+            AttnResBlocks,
+            RecurrentStateBytesPerLayer,
+            CsaWindowSize,
+            StorageTotalBytes,
+            ActiveVramWeightBytes,
             TiedEmbeddings,
             ChunkSize,
             ConfigDigest,
@@ -829,6 +849,12 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
         let mut has_mla: Option<bool> = None;
         let mut kv_lora_rank: Option<Option<u32>> = None;
         let mut qk_rope_head_dim: Option<Option<u32>> = None;
+        let mut state_width_multiplier: Option<u32> = None;
+        let mut attn_res_blocks: Option<Option<u32>> = None;
+        let mut recurrent_state_bytes_per_layer: Option<u64> = None;
+        let mut csa_window_size: Option<Option<u32>> = None;
+        let mut storage_total_bytes: Option<u64> = None;
+        let mut active_vram_weight_bytes: Option<u64> = None;
         let mut tied_embeddings: Option<bool> = None;
         let mut chunk_size: Option<u32> = None;
         let mut config_digest: Option<String> = None;
@@ -953,6 +979,44 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
                     }
                     qk_rope_head_dim = Some(map.next_value()?);
                 }
+                Field::StateWidthMultiplier => {
+                    if state_width_multiplier.is_some() {
+                        return Err(de::Error::duplicate_field("state_width_multiplier"));
+                    }
+                    state_width_multiplier = Some(map.next_value()?);
+                }
+                Field::AttnResBlocks => {
+                    if attn_res_blocks.is_some() {
+                        return Err(de::Error::duplicate_field("attn_res_blocks"));
+                    }
+                    attn_res_blocks = Some(map.next_value()?);
+                }
+                Field::RecurrentStateBytesPerLayer => {
+                    if recurrent_state_bytes_per_layer.is_some() {
+                        return Err(de::Error::duplicate_field(
+                            "recurrent_state_bytes_per_layer",
+                        ));
+                    }
+                    recurrent_state_bytes_per_layer = Some(map.next_value()?);
+                }
+                Field::CsaWindowSize => {
+                    if csa_window_size.is_some() {
+                        return Err(de::Error::duplicate_field("csa_window_size"));
+                    }
+                    csa_window_size = Some(map.next_value()?);
+                }
+                Field::StorageTotalBytes => {
+                    if storage_total_bytes.is_some() {
+                        return Err(de::Error::duplicate_field("storage_total_bytes"));
+                    }
+                    storage_total_bytes = Some(map.next_value()?);
+                }
+                Field::ActiveVramWeightBytes => {
+                    if active_vram_weight_bytes.is_some() {
+                        return Err(de::Error::duplicate_field("active_vram_weight_bytes"));
+                    }
+                    active_vram_weight_bytes = Some(map.next_value()?);
+                }
                 Field::TiedEmbeddings => {
                     if tied_embeddings.is_some() {
                         return Err(de::Error::duplicate_field("tied_embeddings"));
@@ -1071,6 +1135,12 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
             has_mla: has_mla.ok_or_else(|| de::Error::missing_field("has_mla"))?,
             kv_lora_rank: kv_lora_rank.unwrap_or(None),
             qk_rope_head_dim: qk_rope_head_dim.unwrap_or(None),
+            state_width_multiplier: state_width_multiplier.unwrap_or(1),
+            attn_res_blocks: attn_res_blocks.unwrap_or(None),
+            recurrent_state_bytes_per_layer: recurrent_state_bytes_per_layer.unwrap_or(0),
+            csa_window_size: csa_window_size.unwrap_or(None),
+            storage_total_bytes: storage_total_bytes.unwrap_or(0),
+            active_vram_weight_bytes: active_vram_weight_bytes.unwrap_or(0),
             tied_embeddings: tied_embeddings
                 .ok_or_else(|| de::Error::missing_field("tied_embeddings"))?,
             chunk_size: chunk_size.ok_or_else(|| de::Error::missing_field("chunk_size"))?,
@@ -1149,7 +1219,8 @@ impl ExpectedTensor {
     }
 }
 
-/// Exact per-layer byte accounting (distinguishing dense vs MoE layers).
+/// Exact per-layer byte accounting (distinguishing dense vs MoE and split-storage
+/// Engram lookup tables vs active VRAM compute weights).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerByteBreakdown {
     pub layer_index: u32,
@@ -1159,16 +1230,23 @@ pub struct LayerByteBreakdown {
     pub moe_routed_bytes: u64,
     pub moe_shared_bytes: u64,
     pub moe_router_bytes: u64,
+    #[serde(default)]
+    pub engram_bytes: u64,
+    #[serde(default)]
+    pub active_vram_bytes: u64,
     pub is_moe: bool,
     pub num_routed_experts_present: u32,
 }
 
-/// Shared boundary tensors (`embed`, `norm`, `lm_head`) separated for client boundary hosting (`INV-4`).
+/// Shared boundary tensors (`embed`, `norm`, `lm_head`, and optional offloaded `engram` tables)
+/// separated for client boundary hosting (`INV-4`) and split storage vs active VRAM planning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SharedTensorsSummary {
     pub embed: Vec<ExpectedTensor>,
     pub norm: Vec<ExpectedTensor>,
     pub lm_head: Vec<ExpectedTensor>,
+    #[serde(default)]
+    pub engram: Vec<ExpectedTensor>,
 }
 
 impl<'de> Deserialize<'de> for SharedTensorsSummary {
@@ -1287,7 +1365,7 @@ impl ShardEntry {
 
         // Validate layer_range presence and bounds according to kind.
         let required_range = match self.kind {
-            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => {
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead | ShardKind::EngramTable => {
                 if self.layer_range.is_some() {
                     return Err(ShardError::ManifestValidation(format!(
                         "shared boundary shard '{}' ({:?}) must not declare layer_range",
@@ -1351,8 +1429,12 @@ impl ShardEntry {
             match (self.kind, placement, required_range) {
                 (ShardKind::Embed, TensorPlacement::Shared(SharedBoundaryKind::Embed), None)
                 | (ShardKind::Norm, TensorPlacement::Shared(SharedBoundaryKind::Norm), None)
-                | (ShardKind::LmHead, TensorPlacement::Shared(SharedBoundaryKind::LmHead), None) => {
-                }
+                | (ShardKind::LmHead, TensorPlacement::Shared(SharedBoundaryKind::LmHead), None)
+                | (
+                    ShardKind::EngramTable,
+                    TensorPlacement::Shared(SharedBoundaryKind::Engram),
+                    None,
+                ) => {}
                 (ShardKind::LayerRange, TensorPlacement::Layer { layer_idx, .. }, Some(range))
                     if range.contains(layer_idx) =>
                 {
@@ -1364,7 +1446,7 @@ impl ShardEntry {
                     ShardKind::RoutedExpert,
                     TensorPlacement::Layer {
                         layer_idx,
-                        role: LayerTensorRole::RoutedExpert(_),
+                        role: LayerTensorRole::RoutedExpert(_) | LayerTensorRole::FusedRoutedExperts,
                     },
                     Some(range),
                 ) if range.contains(layer_idx) => {}
@@ -1437,6 +1519,18 @@ pub struct ModelManifest {
     pub has_mla: bool,
     pub kv_lora_rank: Option<u32>,
     pub qk_rope_head_dim: Option<u32>,
+    /// Wide-state boundary expansion multiplier (`1` for standard residual stream; `>1` for mHC).
+    pub state_width_multiplier: u32,
+    /// Optional block-AttnRes boundary depth.
+    pub attn_res_blocks: Option<u32>,
+    /// Fixed per-sequence recurrent state bytes per layer for hybrid KDA/GatedDeltaNet/SSM models.
+    pub recurrent_state_bytes_per_layer: u64,
+    /// Optional CSA2 / sliding sparse attention window size.
+    pub csa_window_size: Option<u32>,
+    /// Total tensor weight storage bytes across all shards (including offloaded Engram tables).
+    pub storage_total_bytes: u64,
+    /// Active compute weight bytes required in VRAM (`storage_total_bytes - total_engram_bytes`).
+    pub active_vram_weight_bytes: u64,
     pub tied_embeddings: bool,
     pub chunk_size: u32,
     pub config_digest: String,
@@ -1582,6 +1676,11 @@ impl ModelManifest {
             &mut expanded_bytes,
             &self.shared_tensors.lm_head,
         )?;
+        account_descriptor_slice(
+            &mut descriptor_count,
+            &mut expanded_bytes,
+            &self.shared_tensors.engram,
+        )?;
 
         let (shards_cap, shards_peak) =
             simulated_vec_growth_bytes::<ShardEntry>(self.shards.len(), MAX_SHARDS);
@@ -1669,6 +1768,21 @@ impl ModelManifest {
                 self.first_k_dense_replace, self.num_layers
             )));
         }
+        if self.state_width_multiplier == 0 {
+            return Err(ShardError::ManifestValidation(
+                "state_width_multiplier must be >= 1".to_string(),
+            ));
+        }
+        if self.attn_res_blocks == Some(0) {
+            return Err(ShardError::ManifestValidation(
+                "attn_res_blocks must be >= 1 when specified".to_string(),
+            ));
+        }
+        if self.csa_window_size == Some(0) {
+            return Err(ShardError::ManifestValidation(
+                "csa_window_size must be >= 1 when specified".to_string(),
+            ));
+        }
         if self.kv_bytes_per_token_per_layer == 0 {
             return Err(ShardError::ManifestValidation(
                 "kv_bytes_per_token_per_layer must be > 0".to_string(),
@@ -1685,17 +1799,23 @@ impl ModelManifest {
                     "MLA manifest (has_mla=true) must declare qk_rope_head_dim".to_string(),
                 )
             })?;
-            let expected_kv_bytes = u64::from(lora_rank)
+            let expected_kv_bits = u64::from(lora_rank)
                 .checked_add(u64::from(rope_dim))
-                .and_then(|v| v.checked_mul(parsed_dtype.byte_size()))
+                .and_then(|v| v.checked_mul(parsed_dtype.bit_size()))
                 .ok_or(ShardError::ArithmeticOverflow(
                     "MLA kv_bytes_per_token_per_layer",
                 ))?;
+            if !expected_kv_bits.is_multiple_of(8) {
+                return Err(ShardError::ManifestValidation(format!(
+                    "MLA KV bit width ({expected_kv_bits}) is not byte-aligned"
+                )));
+            }
+            let expected_kv_bytes = expected_kv_bits / 8;
             if self.kv_bytes_per_token_per_layer != expected_kv_bytes {
                 return Err(ShardError::ManifestValidation(format!(
-                    "MLA kv_bytes_per_token_per_layer ({}) does not match (kv_lora_rank ({lora_rank}) + qk_rope_head_dim ({rope_dim})) * dtype_bytes ({}) = {expected_kv_bytes}",
+                    "MLA kv_bytes_per_token_per_layer ({}) does not match (kv_lora_rank ({lora_rank}) + qk_rope_head_dim ({rope_dim})) * dtype_bits ({}) / 8 = {expected_kv_bytes}",
                     self.kv_bytes_per_token_per_layer,
-                    parsed_dtype.byte_size()
+                    parsed_dtype.bit_size()
                 )));
             }
         } else {
@@ -1715,20 +1835,26 @@ impl ModelManifest {
                     "head_dim must be > 0 for non-MLA models".to_string(),
                 ));
             }
-            let expected_kv_bytes = 2u64
+            let expected_kv_bits = 2u64
                 .checked_mul(u64::from(self.num_kv_heads))
                 .and_then(|v| v.checked_mul(u64::from(self.head_dim)))
-                .and_then(|v| v.checked_mul(parsed_dtype.byte_size()))
+                .and_then(|v| v.checked_mul(parsed_dtype.bit_size()))
                 .ok_or(ShardError::ArithmeticOverflow(
                     "non-MLA kv_bytes_per_token_per_layer",
                 ))?;
+            if !expected_kv_bits.is_multiple_of(8) {
+                return Err(ShardError::ManifestValidation(format!(
+                    "non-MLA KV bit width ({expected_kv_bits}) is not byte-aligned"
+                )));
+            }
+            let expected_kv_bytes = expected_kv_bits / 8;
             if self.kv_bytes_per_token_per_layer != expected_kv_bytes {
                 return Err(ShardError::ManifestValidation(format!(
-                    "kv_bytes_per_token_per_layer ({}) does not match 2 * num_kv_heads ({}) * head_dim ({}) * dtype_bytes ({}) = {expected_kv_bytes}",
+                    "kv_bytes_per_token_per_layer ({}) does not match 2 * num_kv_heads ({}) * head_dim ({}) * dtype_bits ({}) / 8 = {expected_kv_bytes}",
                     self.kv_bytes_per_token_per_layer,
                     self.num_kv_heads,
                     self.head_dim,
-                    parsed_dtype.byte_size()
+                    parsed_dtype.bit_size()
                 )));
             }
         }
@@ -1821,12 +1947,16 @@ impl ModelManifest {
         let mut computed_moe_routed_bytes = vec![0u64; n_layers];
         let mut computed_moe_shared_bytes = vec![0u64; n_layers];
         let mut computed_moe_router_bytes = vec![0u64; n_layers];
+        let mut computed_engram_bytes = vec![0u64; n_layers];
         let mut computed_expert_ids: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_layers];
         let mut computed_layer_tensor_counts = vec![0usize; n_layers];
 
         let mut computed_embed: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_norm: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_lm_head: Vec<&ExpectedTensor> = Vec::new();
+        let mut computed_engram: Vec<&ExpectedTensor> = Vec::new();
+        let mut computed_storage_bytes: u64 = 0;
+        let mut computed_total_engram_bytes: u64 = 0;
         let mut total_model_bytes: u64 = 0;
 
         for shard in &self.shards {
@@ -1854,6 +1984,9 @@ impl ModelManifest {
                 if !seen_tensors.insert(t.name.as_str()) {
                     return Err(ShardError::DuplicateTensor(t.name.clone()));
                 }
+                computed_storage_bytes = computed_storage_bytes
+                    .checked_add(t.byte_len)
+                    .ok_or(ShardError::ArithmeticOverflow("storage_total_bytes"))?;
 
                 match classify_tensor(&t.name, self.num_layers)? {
                     TensorPlacement::Shared(SharedBoundaryKind::Embed) => {
@@ -1864,6 +1997,12 @@ impl ModelManifest {
                     }
                     TensorPlacement::Shared(SharedBoundaryKind::LmHead) => {
                         computed_lm_head.push(t);
+                    }
+                    TensorPlacement::Shared(SharedBoundaryKind::Engram) => {
+                        computed_engram.push(t);
+                        computed_total_engram_bytes = computed_total_engram_bytes
+                            .checked_add(t.byte_len)
+                            .ok_or(ShardError::ArithmeticOverflow("engram_bytes"))?;
                     }
                     TensorPlacement::Layer { layer_idx, role } => {
                         let idx = layer_idx as usize;
@@ -1897,6 +2036,19 @@ impl ModelManifest {
                                     .checked_add(t.byte_len)
                                     .ok_or(ShardError::ArithmeticOverflow("moe_routed_bytes"))?;
                                 computed_expert_ids[idx].insert(eid);
+                            }
+                            LayerTensorRole::FusedRoutedExperts => {
+                                computed_moe_routed_bytes[idx] = computed_moe_routed_bytes[idx]
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("moe_routed_bytes"))?;
+                            }
+                            LayerTensorRole::EngramTable => {
+                                computed_engram_bytes[idx] = computed_engram_bytes[idx]
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("engram_bytes"))?;
+                                computed_total_engram_bytes = computed_total_engram_bytes
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("total_engram_bytes"))?;
                             }
                         }
                     }
@@ -1975,6 +2127,9 @@ impl ModelManifest {
                 moe_routed_bytes: computed_moe_routed_bytes[idx],
                 moe_shared_bytes: computed_moe_shared_bytes[idx],
                 moe_router_bytes: computed_moe_router_bytes[idx],
+                engram_bytes: computed_engram_bytes[idx],
+                active_vram_bytes: computed_per_layer_bytes[idx]
+                    .saturating_sub(computed_engram_bytes[idx]),
                 is_moe: layer_is_moe,
                 num_routed_experts_present: num_experts,
             };
@@ -2007,10 +2162,27 @@ impl ModelManifest {
             }
         }
 
+        // Reconcile split storage vs active VRAM weight accounting.
+        let computed_active_vram_bytes =
+            computed_storage_bytes.saturating_sub(computed_total_engram_bytes);
+        if self.storage_total_bytes != computed_storage_bytes {
+            return Err(ShardError::ManifestValidation(format!(
+                "storage_total_bytes ({}) does not match expected tensors payload total ({computed_storage_bytes})",
+                self.storage_total_bytes
+            )));
+        }
+        if self.active_vram_weight_bytes != computed_active_vram_bytes {
+            return Err(ShardError::ManifestValidation(format!(
+                "active_vram_weight_bytes ({}) does not match non-Engram active weights total ({computed_active_vram_bytes})",
+                self.active_vram_weight_bytes
+            )));
+        }
+
         // Reconcile shared boundary tensor summaries.
         computed_embed.sort_by(|a, b| a.name.cmp(&b.name));
         computed_norm.sort_by(|a, b| a.name.cmp(&b.name));
         computed_lm_head.sort_by(|a, b| a.name.cmp(&b.name));
+        computed_engram.sort_by(|a, b| a.name.cmp(&b.name));
         let matches_refs = |actual: &[ExpectedTensor], expected: &[&ExpectedTensor]| -> bool {
             actual.len() == expected.len()
                 && actual.iter().zip(expected.iter()).all(|(a, b)| a == *b)
@@ -2028,6 +2200,11 @@ impl ModelManifest {
         if !matches_refs(&self.shared_tensors.lm_head, &computed_lm_head) {
             return Err(ShardError::ManifestValidation(
                 "shared_tensors.lm_head does not match lm_head shard expected_tensors".to_string(),
+            ));
+        }
+        if !matches_refs(&self.shared_tensors.engram, &computed_engram) {
+            return Err(ShardError::ManifestValidation(
+                "shared_tensors.engram does not match engram shard expected_tensors".to_string(),
             ));
         }
 
@@ -2055,6 +2232,17 @@ impl ModelManifest {
         }
         if self.tied_embeddings {
             flags |= MODEL_FLAG_TIED_EMBEDDINGS;
+        }
+        if self.recurrent_state_bytes_per_layer > 0 {
+            flags |= MODEL_FLAG_HAS_HYBRID_RECURRENT;
+        }
+        if !self.shared_tensors.engram.is_empty()
+            || self.per_layer_stats.iter().any(|s| s.engram_bytes > 0)
+        {
+            flags |= MODEL_FLAG_HAS_ENGRAM;
+        }
+        if self.state_width_multiplier > 1 || self.attn_res_blocks.is_some() {
+            flags |= MODEL_FLAG_HAS_WIDE_STATE;
         }
 
         let mut total_model_bytes: u64 = 0;

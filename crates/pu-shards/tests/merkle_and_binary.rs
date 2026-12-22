@@ -1,5 +1,6 @@
 use pu_shards::binary_manifest::{
-    MANIFEST_BINARY_VERSION_V1, MODEL_FLAG_HAS_MLA, MODEL_FLAG_IS_MOE, NONE_U16,
+    MANIFEST_BINARY_VERSION_V1, MODEL_FLAG_HAS_ENGRAM, MODEL_FLAG_HAS_HYBRID_RECURRENT,
+    MODEL_FLAG_HAS_MLA, MODEL_FLAG_HAS_WIDE_STATE, MODEL_FLAG_IS_MOE, NONE_U16,
 };
 use pu_shards::{
     compute_merkle_root, hash_chunk_leaf, hash_internal_node, proof_for_chunk, validate_chunk_size,
@@ -185,8 +186,9 @@ fn model_manifest_v1_exact_176_byte_roundtrip_and_negative_checks() {
     bad_res[175] = 1;
     assert!(ModelManifestV1::unpack(&bad_res).is_err());
 
-    // F5: Unknown dtype_id (0 and 65535) must be rejected on both pack and unpack.
-    for bad_dtype_id in [0u16, 17u16, u16::MAX] {
+    // F5: Unknown dtype_id (0, 20, and 65535) must be rejected on both pack and unpack,
+    // while OCP microscaling dtypes F4 (17), F6_E2M3 (18), F6_E3M2 (19) round-trip cleanly.
+    for bad_dtype_id in [0u16, 20u16, u16::MAX] {
         let mut raw = packed;
         raw[8..10].copy_from_slice(&bad_dtype_id.to_le_bytes());
         assert!(
@@ -200,6 +202,28 @@ fn model_manifest_v1_exact_176_byte_roundtrip_and_negative_checks() {
         bad_m.dtype_id = bad_dtype_id;
         assert!(matches!(bad_m.pack(), Err(ShardError::BinaryCodec(_))));
     }
+
+    // Valid 2026+ frontier MXFP4 + hybrid recurrent + Engram + wide-state flags round-trip.
+    let mxfp4_frontier = ModelManifestV1 {
+        dtype_id: pu_shards::TensorDtype::F4.to_code(),
+        flags: MODEL_FLAG_IS_MOE
+            | MODEL_FLAG_HAS_MLA
+            | MODEL_FLAG_HAS_HYBRID_RECURRENT
+            | MODEL_FLAG_HAS_ENGRAM
+            | MODEL_FLAG_HAS_WIDE_STATE,
+        num_layers: 80,
+        hidden_size: 8192,
+        num_routed_experts: 384,
+        num_experts_per_tok: 32,
+        kv_bytes_per_token_per_layer: 288,
+        ..m.clone()
+    };
+    let mxfp4_packed = mxfp4_frontier.pack().unwrap();
+    assert_eq!(mxfp4_packed.len(), 176);
+    assert_eq!(
+        ModelManifestV1::unpack(&mxfp4_packed).unwrap(),
+        mxfp4_frontier
+    );
 
     // F5: Zero structural/capacity fields must be rejected on unpack and pack.
     for (label, offset, zero_len) in [
@@ -410,9 +434,14 @@ fn shard_manifest_v1_exact_160_byte_roundtrip_and_negative_checks() {
         assert!(matches!(bad_s.pack(), Err(ShardError::BinaryCodec(_))));
     }
 
-    // F5: Shared boundary shard kinds (`Embed`, `Norm`, `LmHead`) with layer bounds `[0, 1)`
+    // F5: Shared boundary shard kinds (`Embed`, `Norm`, `LmHead`, `EngramTable`) with layer bounds `[0, 1)`
     // MUST fail pack & unpack, while `(NONE_U16, NONE_U16)` MUST succeed.
-    for shared_kind in [ShardKind::Embed, ShardKind::Norm, ShardKind::LmHead] {
+    for shared_kind in [
+        ShardKind::Embed,
+        ShardKind::Norm,
+        ShardKind::LmHead,
+        ShardKind::EngramTable,
+    ] {
         let mut raw_with_range = packed;
         raw_with_range[6..8].copy_from_slice(&shared_kind.to_u16().to_le_bytes());
         raw_with_range[8..10].copy_from_slice(&0u16.to_le_bytes());

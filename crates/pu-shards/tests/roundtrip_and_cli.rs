@@ -699,3 +699,294 @@ fn cli_bare_manifest_filename_from_store_working_directory() {
     );
     assert_safetensors_matches_original(&store_dir.join("bare_reassembled.safetensors"), &original);
 }
+
+/// 2026+ Frontier architecture round-trip & negative validation test:
+/// - Strictly manifest-driven non-V3 dimensions (`L=6`, `d=48`, `N=384` routed experts, `top_k=32`)
+/// - Wide-state boundaries (`mhc_expansion_rate=4`, `attn_res_blocks=2`, `model.mhc.*` + per-layer `mhc.*`)
+/// - Hybrid recurrent + KV attention (`KDA` linear_attn/kda layers + `MLA`/`CSA2` attention layers)
+/// - Split storage vs active VRAM (`model.engram.*` top-level table + per-layer `engram.*` table)
+/// - OCP microscaling MXFP4 (`F4` + `F8_E8M0` scales) and MXFP8 (`F8_E4M3` + `F8_E8M0` scales)
+/// - Fused 3D MoE experts + per-expert MoE layers
+/// - Negative checks: misaligned `F4`/`F6_E2M3` bit-lengths, zero `state_width_multiplier`,
+///   tampered `active_vram_weight_bytes` / `engram_bytes`, and mismatched `layer_types` length.
+#[test]
+fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf_frontier_2026");
+    let store_dir = tmp.path().join("store_frontier_2026");
+    let reassembled_path = tmp.path().join("frontier_2026_reassembled.safetensors");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["DeepseekV4FlashForCausalLM"],
+        "model_type": "deepseek_v4",
+        "num_hidden_layers": 6,
+        "hidden_size": 48,
+        "vocab_size": 64,
+        "num_attention_heads": 6,
+        "kv_lora_rank": 32,
+        "qk_rope_head_dim": 16,
+        "num_routed_experts": 384,
+        "num_experts_per_tok": 32,
+        "first_k_dense_replace": 1,
+        "mhc_expansion_rate": 4,
+        "attn_res_blocks": 2,
+        "recurrent_state_bytes_per_layer": 65536,
+        "csa_window_size": 4096,
+        "layer_types": [
+            "full_attention",
+            "kda_recurrent",
+            "csa2_attention",
+            "kda_recurrent",
+            "mla_attention",
+            "kda_recurrent"
+        ],
+        "engram_vocab_size": 1048576,
+        "engram_embed_dim": 48,
+        "torch_dtype": "mxfp8",
+        "tie_word_embeddings": false
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut tensors = BTreeMap::new();
+    let mut add = |name: &str, dtype: TensorDtype, shape: Vec<u64>, seed: u64| {
+        let len = dtype.checked_byte_len(&shape).unwrap() as usize;
+        tensors.insert(
+            name.to_string(),
+            (dtype, shape, deterministic_bytes(seed, len)),
+        );
+    };
+
+    // Shared boundaries + top-level wide-state adapter + top-level split-storage Engram table
+    add(
+        "model.embed_tokens.weight",
+        TensorDtype::BF16,
+        vec![64, 48],
+        1,
+    );
+    add("model.norm.weight", TensorDtype::F32, vec![48], 2);
+    add(
+        "model.mhc.collapse_proj.weight",
+        TensorDtype::BF16,
+        vec![4, 48],
+        3,
+    );
+    add("lm_head.weight", TensorDtype::BF16, vec![64, 48], 4);
+    add(
+        "model.engram.ngram_table.weight",
+        TensorDtype::F4,
+        vec![128, 48],
+        5,
+    );
+    add(
+        "model.engram.ngram_table.scales",
+        TensorDtype::F8_E8M0,
+        vec![128, 2],
+        6,
+    );
+
+    // Layer 0: dense prefix + wide-state mHC + MLA attention (MXFP8 weights + E8M0 scales)
+    add(
+        "model.layers.0.self_attn.kv_a_proj.weight",
+        TensorDtype::F8_E4M3,
+        vec![48, 48],
+        10,
+    );
+    add(
+        "model.layers.0.self_attn.kv_a_proj.scales",
+        TensorDtype::F8_E8M0,
+        vec![48, 2],
+        11,
+    );
+    add(
+        "model.layers.0.mhc.h_mix.weight",
+        TensorDtype::F32,
+        vec![4, 4],
+        12,
+    );
+    add(
+        "model.layers.0.mlp.gate_proj.weight",
+        TensorDtype::F4,
+        vec![64, 48],
+        13,
+    );
+    add(
+        "model.layers.0.mlp.gate_proj.scales",
+        TensorDtype::F8_E8M0,
+        vec![64, 2],
+        14,
+    );
+
+    // Layers 1..6: hybrid KDA recurrent + CSA2/MLA + MoE (fused 3D & per-expert MXFP4/MXFP8)
+    // + per-layer Engram table on layers 2 and 4.
+    for layer in 1..6u64 {
+        let base = 100 + layer * 30;
+        let attn_prefix = match layer {
+            1 | 3 | 5 => "kda",
+            2 => "csa",
+            _ => "self_attn",
+        };
+        add(
+            &format!("model.layers.{layer}.{attn_prefix}.q_proj.weight"),
+            TensorDtype::F8_E4M3,
+            vec![48, 48],
+            base + 1,
+        );
+        add(
+            &format!("model.layers.{layer}.attn_res.alpha"),
+            TensorDtype::F32,
+            vec![2, 48],
+            base + 2,
+        );
+        add(
+            &format!("model.layers.{layer}.mlp.gate.weight"),
+            TensorDtype::F32,
+            vec![384, 48],
+            base + 3,
+        );
+        add(
+            &format!("model.layers.{layer}.mlp.shared_experts.down_proj.weight"),
+            TensorDtype::F8_E4M3,
+            vec![48, 48],
+            base + 4,
+        );
+        if layer % 2 == 1 {
+            // Fused 3D routed experts in MXFP4 (`F4` + `F8_E8M0`)
+            add(
+                &format!("model.layers.{layer}.mlp.experts.gate_up_proj.weight"),
+                TensorDtype::F4,
+                vec![4, 32, 48],
+                base + 5,
+            );
+            add(
+                &format!("model.layers.{layer}.mlp.experts.gate_up_proj.scales"),
+                TensorDtype::F8_E8M0,
+                vec![4, 32, 2],
+                base + 6,
+            );
+        } else {
+            // Per-expert routed tensors (`experts.0`, `experts.383`)
+            for expert in [0u32, 383u32] {
+                add(
+                    &format!("model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"),
+                    TensorDtype::F4,
+                    vec![48, 32],
+                    base + 10 + u64::from(expert),
+                );
+            }
+            // Per-layer split-storage Engram table
+            add(
+                &format!("model.layers.{layer}.engram.table.weight"),
+                TensorDtype::F4,
+                vec![64, 48],
+                base + 20,
+            );
+        }
+    }
+
+    write_safetensors_from_slices(
+        &hf_dir.join("model.safetensors"),
+        &tensors,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    // Split -> verify -> stage-verify -> reassemble byte-for-byte.
+    let mut opts = SplitOptions::new(
+        &hf_dir,
+        &store_dir,
+        vec![
+            LayerRange::new(0, 2).unwrap(),
+            LayerRange::new(2, 4).unwrap(),
+            LayerRange::new(4, 6).unwrap(),
+        ],
+    );
+    opts.chunk_size = 512;
+    let manifest = split_model(&opts).unwrap();
+
+    assert_eq!(manifest.num_layers, 6);
+    assert_eq!(manifest.hidden_size, 48);
+    assert_eq!(manifest.num_routed_experts, 384);
+    assert_eq!(manifest.num_experts_per_tok, 32);
+    assert_eq!(manifest.dtype, "F8_E4M3");
+    assert_eq!(manifest.kv_bytes_per_token_per_layer, 48); // (32 + 16) * 8 bits / 8
+    assert_eq!(manifest.state_width_multiplier, 4);
+    assert_eq!(manifest.attn_res_blocks, Some(2));
+    assert_eq!(manifest.recurrent_state_bytes_per_layer, 65536);
+    assert_eq!(manifest.csa_window_size, Some(4096));
+    assert!(manifest.storage_total_bytes > manifest.active_vram_weight_bytes);
+    assert!(manifest
+        .shards
+        .iter()
+        .any(|s| s.kind == ShardKind::EngramTable));
+    assert_eq!(manifest.shared_tensors.engram.len(), 2);
+
+    // Layer 0 dense; layers 1..6 MoE (both fused and per-expert); layers 2 & 4 report split engram_bytes.
+    assert!(!manifest.per_layer_stats[0].is_moe);
+    for st in &manifest.per_layer_stats[1..6] {
+        assert!(st.is_moe);
+        assert!(st.attention_bytes > 0);
+        assert!(st.moe_routed_bytes > 0);
+    }
+    assert!(manifest.per_layer_stats[2].engram_bytes > 0);
+    assert_eq!(
+        manifest.per_layer_stats[2].active_vram_bytes,
+        manifest.per_layer_stats[2].total_bytes - manifest.per_layer_stats[2].engram_bytes
+    );
+
+    // Binary V1 manifest carries frontier flags in exact 176 B / 160 B records.
+    let (model_bin, shard_bins) = manifest.to_binary_v1().unwrap();
+    assert_eq!(model_bin.pack().unwrap().len(), MODEL_MANIFEST_V1_BYTES);
+    assert_eq!(shard_bins.len(), manifest.shards.len());
+    for sb in &shard_bins {
+        assert_eq!(sb.pack().unwrap().len(), SHARD_MANIFEST_V1_BYTES);
+    }
+
+    let manifest_path = store_dir.join("manifest.json");
+    let vrep = verify_manifest_file(&manifest_path).unwrap();
+    assert_eq!(vrep.verified_tensors, tensors.len());
+    let srep = verify_stage_range(&manifest_path, LayerRange::new(2, 4).unwrap()).unwrap();
+    assert_eq!(srep.verified_shards, 1);
+
+    let rrep = reassemble_model(&manifest_path, &reassembled_path).unwrap();
+    assert_eq!(rrep.tensor_count, tensors.len());
+    assert_safetensors_matches_original(&reassembled_path, &tensors);
+
+    // Negative checks:
+    // 1. Misaligned sub-byte F4/F6 shapes rejected fail-closed.
+    assert!(TensorDtype::F4.checked_byte_len(&[3]).is_err());
+    assert!(TensorDtype::F6_E2M3.checked_byte_len(&[1]).is_err());
+    assert_eq!(TensorDtype::F4.checked_byte_len(&[4, 2]).unwrap(), 4);
+    assert_eq!(TensorDtype::F6_E2M3.checked_byte_len(&[4]).unwrap(), 3);
+
+    // 2. Zero state_width_multiplier rejected in manifest validation.
+    let mut bad_state = manifest.clone();
+    bad_state.state_width_multiplier = 0;
+    assert!(bad_state.validate().is_err());
+
+    // 3. Tampered active_vram_weight_bytes / engram_bytes rejected in manifest validation.
+    let mut bad_vram = manifest.clone();
+    bad_vram.active_vram_weight_bytes += 1;
+    assert!(bad_vram.validate().is_err());
+
+    let mut bad_engram = manifest.clone();
+    bad_engram.per_layer_stats[2].engram_bytes = 0;
+    assert!(bad_engram.validate().is_err());
+
+    // 4. Mismatched config.json `layer_types` length rejected.
+    let bad_cfg = serde_json::json!({
+        "model_type": "deepseek_v4",
+        "num_hidden_layers": 6,
+        "hidden_size": 48,
+        "vocab_size": 64,
+        "num_attention_heads": 6,
+        "layer_types": ["full_attention", "kda_recurrent"]
+    });
+    assert!(
+        pu_shards::HfModelConfig::from_json_bytes(&serde_json::to_vec(&bad_cfg).unwrap()).is_err()
+    );
+}

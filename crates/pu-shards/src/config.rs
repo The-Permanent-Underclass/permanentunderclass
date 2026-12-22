@@ -112,6 +112,83 @@ where
     Option::<BoundedArchitecturesVec>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
 }
 
+/// Maximum cumulative string bytes across `config.json` `layer_types` entries (`INV-7`, `S2`).
+pub const MAX_CONFIG_LAYER_TYPES_BYTES: usize = 2 * 1024 * 1024;
+
+struct BoundedLayerTypesVec(Vec<String>);
+
+impl<'de> Deserialize<'de> for BoundedLayerTypesVec {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LayerTypesVisitor;
+
+        impl<'de> Visitor<'de> for LayerTypesVisitor {
+            type Value = BoundedLayerTypesVec;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "a JSON array of at most {MAX_MODEL_LAYERS} layer type strings"
+                )
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let max_len = MAX_MODEL_LAYERS as usize;
+                let mut out: Vec<String> = Vec::new();
+                let mut total_bytes: usize = 0;
+
+                while let Some(item) = seq.next_element::<BoundedConfigString>()? {
+                    if out.len() >= max_len {
+                        return Err(de::Error::custom(format!(
+                            "config.json layer_types length exceeds maximum allowed {max_len}"
+                        )));
+                    }
+                    let s = item.0;
+                    total_bytes = total_bytes.saturating_add(s.len());
+                    if total_bytes > MAX_CONFIG_LAYER_TYPES_BYTES {
+                        return Err(de::Error::custom(format!(
+                            "config.json layer_types string storage ({total_bytes} bytes) exceeds maximum allowed {MAX_CONFIG_LAYER_TYPES_BYTES} bytes"
+                        )));
+                    }
+                    if out.len() == out.capacity() {
+                        let old_cap = out.capacity();
+                        let new_cap = if old_cap == 0 {
+                            16.min(max_len)
+                        } else {
+                            old_cap.saturating_add((old_cap / 2).max(16)).min(max_len)
+                        };
+                        out.try_reserve_exact(new_cap - old_cap).map_err(|_| {
+                            de::Error::custom(format!(
+                                "memory allocation of {} bytes failed for config.json layer_types",
+                                new_cap.saturating_mul(std::mem::size_of::<String>())
+                            ))
+                        })?;
+                    }
+                    out.push(s);
+                }
+
+                Ok(BoundedLayerTypesVec(out))
+            }
+        }
+
+        deserializer.deserialize_seq(LayerTypesVisitor)
+    }
+}
+
+fn deserialize_bounded_layer_types<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<BoundedLayerTypesVec>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
+}
+
 /// Parsed Hugging Face `config.json` metadata needed for sharding and capacity planning.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HfModelConfig {
@@ -137,7 +214,7 @@ pub struct HfModelConfig {
     #[serde(default)]
     pub head_dim: Option<u32>,
 
-    // Optional MoE fields across DeepSeek-V2/V3, Qwen-MoE, Mixtral
+    // Optional MoE fields across DeepSeek-V2/V3/V4, Kimi K3, GLM-5, Qwen3.5/3.8 MoE, Mixtral
     #[serde(default)]
     pub num_routed_experts: Option<u32>,
     #[serde(default)]
@@ -149,11 +226,31 @@ pub struct HfModelConfig {
     #[serde(default)]
     pub first_k_dense_replace: Option<u32>,
 
-    // Optional Multi-head Latent Attention (MLA) fields (DeepSeek-V2/V3)
+    // Optional Multi-head Latent Attention (MLA) fields (DeepSeek-V2/V3/V4, Kimi K3)
     #[serde(default)]
     pub kv_lora_rank: Option<u32>,
     #[serde(default)]
     pub qk_rope_head_dim: Option<u32>,
+
+    // Optional 2026+ wide-state boundary fields (mHC hyper-connections / AttnRes)
+    #[serde(default, alias = "hyper_connection_streams")]
+    pub mhc_expansion_rate: Option<u32>,
+    #[serde(default)]
+    pub attn_res_blocks: Option<u32>,
+
+    // Optional 2026+ hybrid recurrent + KV state fields (KDA / CSA2 / GatedDeltaNet / Mamba)
+    #[serde(default)]
+    pub recurrent_state_bytes_per_layer: Option<u64>,
+    #[serde(default)]
+    pub csa_window_size: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_bounded_layer_types")]
+    pub layer_types: Option<Vec<String>>,
+
+    // Optional 2026+ split storage vs active VRAM fields (Engram lookup tables)
+    #[serde(default)]
+    pub engram_vocab_size: Option<u64>,
+    #[serde(default)]
+    pub engram_embed_dim: Option<u32>,
 
     #[serde(default)]
     pub tie_word_embeddings: Option<bool>,
@@ -254,6 +351,43 @@ impl HfModelConfig {
                 }
             }
         }
+        if self.mhc_expansion_rate == Some(0) {
+            return Err(ShardError::InvalidConfig(
+                "mhc_expansion_rate must be >= 1 when specified".to_string(),
+            ));
+        }
+        if self.attn_res_blocks == Some(0) {
+            return Err(ShardError::InvalidConfig(
+                "attn_res_blocks must be >= 1 when specified".to_string(),
+            ));
+        }
+        if self.csa_window_size == Some(0) {
+            return Err(ShardError::InvalidConfig(
+                "csa_window_size must be >= 1 when specified".to_string(),
+            ));
+        }
+        if let Some(layer_types) = &self.layer_types {
+            if layer_types.len() != self.num_hidden_layers as usize {
+                return Err(ShardError::InvalidConfig(format!(
+                    "layer_types length ({}) must match num_hidden_layers ({})",
+                    layer_types.len(),
+                    self.num_hidden_layers
+                )));
+            }
+            for (idx, lt) in layer_types.iter().enumerate() {
+                if lt.trim().is_empty() {
+                    return Err(ShardError::InvalidConfig(format!(
+                        "layer_types[{idx}] must not be empty"
+                    )));
+                }
+                if lt.len() > MAX_CONFIG_STRING_BYTES {
+                    return Err(ShardError::InvalidConfig(format!(
+                        "layer_types[{idx}] length ({} bytes) exceeds maximum allowed {MAX_CONFIG_STRING_BYTES} bytes",
+                        lt.len()
+                    )));
+                }
+            }
+        }
         if !self.has_mla() {
             if self.num_attention_heads == Some(0) {
                 return Err(ShardError::InvalidConfig(
@@ -300,10 +434,16 @@ impl HfModelConfig {
             .unwrap_or("")
             .to_ascii_lowercase();
         let combined = format!("{lower} {mt}");
-        if combined.contains("deepseek_v3") || combined.contains("deepseekv3") {
+        if combined.contains("deepseek_v4") || combined.contains("deepseekv4") {
+            8
+        } else if combined.contains("deepseek_v3") || combined.contains("deepseekv3") {
             4
         } else if combined.contains("deepseek") {
             3
+        } else if combined.contains("kimi") {
+            9
+        } else if combined.contains("glm") {
+            10
         } else if combined.contains("qwen") {
             2
         } else if combined.contains("llama") {
@@ -369,25 +509,52 @@ impl HfModelConfig {
 
     /// Exact KV-cache bytes per token per transformer layer.
     ///
-    /// - MLA (`kv_lora_rank` set): `(kv_lora_rank + qk_rope_head_dim) * dtype_bytes`
-    /// - Standard MHA/GQA: `2 * num_kv_heads * head_dim * dtype_bytes`
+    /// - MLA (`kv_lora_rank` set): `(kv_lora_rank + qk_rope_head_dim) * dtype_bits / 8`
+    /// - Standard MHA/GQA/CSA2: `2 * num_kv_heads * head_dim * dtype_bits / 8`
     pub fn kv_bytes_per_token_per_layer(&self, dtype: TensorDtype) -> Result<u64> {
-        let elem_bytes = dtype.byte_size();
-        if let Some(lora_rank) = self.kv_lora_rank.filter(|&r| r > 0) {
+        let elem_bits = dtype.bit_size();
+        let total_bits = if let Some(lora_rank) = self.kv_lora_rank.filter(|&r| r > 0) {
             let rope_dim = self.qk_rope_head_dim.unwrap_or(0);
             let total_dim = u64::from(lora_rank)
                 .checked_add(u64::from(rope_dim))
                 .ok_or(ShardError::ArithmeticOverflow("MLA kv dim"))?;
             total_dim
-                .checked_mul(elem_bytes)
-                .ok_or(ShardError::ArithmeticOverflow("MLA kv bytes"))
+                .checked_mul(elem_bits)
+                .ok_or(ShardError::ArithmeticOverflow("MLA kv bits"))?
         } else {
             let kv_heads = u64::from(self.effective_kv_heads());
             let head_dim = u64::from(self.effective_head_dim());
             2u64.checked_mul(kv_heads)
                 .and_then(|v| v.checked_mul(head_dim))
-                .and_then(|v| v.checked_mul(elem_bytes))
-                .ok_or(ShardError::ArithmeticOverflow("GQA kv bytes"))
+                .and_then(|v| v.checked_mul(elem_bits))
+                .ok_or(ShardError::ArithmeticOverflow("GQA kv bits"))?
+        };
+        if !total_bits.is_multiple_of(8) {
+            return Err(ShardError::InvalidConfig(format!(
+                "KV cache per-token bit width ({total_bits}) for dtype {dtype} is not byte-aligned"
+            )));
         }
+        Ok(total_bits / 8)
+    }
+
+    /// Effective wide-state boundary multiplier (`>= 1`; `mhc_expansion_rate` when configured).
+    pub fn state_width_multiplier(&self) -> u32 {
+        self.mhc_expansion_rate.unwrap_or(1)
+    }
+
+    /// Whether the config declares hybrid recurrent + KV attention layers (KDA/GatedDeltaNet/SSM).
+    pub fn has_hybrid_recurrent(&self) -> bool {
+        self.recurrent_state_bytes_per_layer.is_some_and(|b| b > 0)
+            || self.layer_types.as_ref().is_some_and(|types| {
+                types.iter().any(|t| {
+                    let lower = t.to_ascii_lowercase();
+                    lower.contains("linear")
+                        || lower.contains("kda")
+                        || lower.contains("delta")
+                        || lower.contains("recurrent")
+                        || lower.contains("ssm")
+                        || lower.contains("mamba")
+                })
+            })
     }
 }

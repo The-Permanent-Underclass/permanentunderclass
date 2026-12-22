@@ -278,7 +278,7 @@ impl<R> BoundedJsonReader<R> {
                 b"model_type" | b"torch_dtype" | b"dtype" if self.depth == 1 => {
                     KeyTag::ConfigString
                 }
-                b"architectures" if self.depth == 1 => KeyTag::ConfigArchitectures,
+                b"architectures" | b"layer_types" if self.depth == 1 => KeyTag::ConfigArchitectures,
                 _ => KeyTag::None,
             },
             JsonPolicy::HfIndex => match key {
@@ -657,8 +657,60 @@ impl<R: Read> Read for BoundedJsonReader<R> {
             return Err(std::io::Error::other(err.to_string()));
         }
         let n = self.inner.read(buf)?;
-        for &b in &buf[..n] {
-            self.scan_byte(b)?;
+        let slice = &buf[..n];
+        let mut i = 0;
+        while i < slice.len() {
+            // Fast path: scan contiguous unescaped string bytes in-place without copying
+            // `StringScan` per byte.
+            if let LexState::InString(ref mut scan) = self.lex {
+                if scan.escape == EscapeState::None {
+                    let start = i;
+                    while i < slice.len() {
+                        let b = slice[i];
+                        if b == b'"' || b == b'\\' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let run_len = i - start;
+                    if run_len > 0 {
+                        let run = &slice[start..i];
+                        if scan.preview_len < scan.preview.len() {
+                            let copy_len = (scan.preview.len() - scan.preview_len).min(run_len);
+                            scan.preview[scan.preview_len..scan.preview_len + copy_len]
+                                .copy_from_slice(&run[..copy_len]);
+                            scan.preview_len += copy_len;
+                        }
+                        scan.raw_bytes = scan.raw_bytes.saturating_add(run_len);
+                        scan.decoded_bytes = scan.decoded_bytes.saturating_add(run_len);
+                        if scan.decoded_bytes > scan.max_decoded {
+                            let snapshot = *scan;
+                            return Err(self.make_string_limit_error(
+                                &snapshot,
+                                format!(
+                                    "string length exceeds maximum allowed {} bytes",
+                                    snapshot.max_decoded
+                                ),
+                            ));
+                        }
+                        if scan.raw_bytes > scan.max_raw {
+                            let snapshot = *scan;
+                            return Err(self.make_string_limit_error(
+                                &snapshot,
+                                format!(
+                                    "raw JSON string token length exceeds maximum allowed {} bytes",
+                                    snapshot.max_raw
+                                ),
+                            ));
+                        }
+                        if i == slice.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.scan_byte(slice[i])?;
+            i += 1;
         }
         Ok(n)
     }
