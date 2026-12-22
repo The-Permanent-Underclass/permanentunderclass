@@ -4586,6 +4586,62 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                 reader_1.verify_lineage_chain([genesis_digest, res.child_checkpoint_digest], [spec])
             )
 
+    def test_s2_safetensors_preflight_rejects_overlapping_spans_and_write_refuses_symlinks(
+        self,
+    ) -> None:
+        """S2: safetensors preflight rejects overlapping/gapped spans before decode; writes refuse symlinks."""
+        from pu_diloco import checkpoint as ckpt_mod
+
+        expected_shapes = {"a": (4,), "b": (4,)}
+        # 1. Overlapping data_offsets [0, 16) for both tensors inside a 16-byte payload
+        overlap_header = json.dumps(
+            {
+                "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+                "b": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+            }
+        ).encode("utf-8")
+        overlap_raw = struct.pack("<Q", len(overlap_header)) + overlap_header + (b"\x00" * 16)
+        with mock.patch.object(
+            ckpt_mod, "_st_load", side_effect=AssertionError("decoder must not run")
+        ):
+            with self.assertRaisesRegex(CheckpointIntegrityError, "non-contiguous or overlapping"):
+                ckpt_mod.deserialize_tensors(
+                    overlap_raw, "safetensors", expected_shapes=expected_shapes
+                )
+
+        # 2. Trailing unreferenced bytes after contiguous spans
+        trailing_header = json.dumps(
+            {
+                "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+                "b": {"dtype": "F32", "shape": [4], "data_offsets": [16, 32]},
+            }
+        ).encode("utf-8")
+        trailing_raw = struct.pack("<Q", len(trailing_header)) + trailing_header + (b"\x00" * 40)
+        with mock.patch.object(
+            ckpt_mod, "_st_load", side_effect=AssertionError("decoder must not run")
+        ):
+            with self.assertRaisesRegex(CheckpointIntegrityError, "unreferenced trailing bytes"):
+                ckpt_mod.deserialize_tensors(
+                    trailing_raw, "safetensors", expected_shapes=expected_shapes
+                )
+
+        # 3. _write_and_fsync refuses pre-planted symlinks and existing files
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as ext_td:
+            ext_target = Path(ext_td) / "sentinel.txt"
+            ext_target.write_text("KEEP-INTACT", encoding="utf-8")
+            link_path = Path(td) / "planted.bin"
+            os.symlink(ext_target, link_path)
+            with self.assertRaises(CheckpointIntegrityError):
+                ckpt_mod._write_and_fsync(link_path, b"overwrite-attempt")
+            self.assertEqual(ext_target.read_text(encoding="utf-8"), "KEEP-INTACT")
+
+            fresh_path = Path(td) / "fresh.bin"
+            ckpt_mod._write_and_fsync(fresh_path, b"hello")
+            self.assertEqual(fresh_path.read_bytes(), b"hello")
+            with self.assertRaises(CheckpointIntegrityError):
+                ckpt_mod._write_and_fsync(fresh_path, b"second-write")
+            self.assertEqual(fresh_path.read_bytes(), b"hello")
+
 
 if __name__ == "__main__":
     unittest.main()

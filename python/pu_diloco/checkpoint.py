@@ -385,6 +385,7 @@ def _preflight_safetensors_header(
         )
 
     data_len = len(raw) - (8 + header_len)
+    spans: list[tuple[int, int, str]] = []
     for name, exp_shape in expected_shapes.items():
         meta = tensor_entries[name]
         if not isinstance(meta, dict):
@@ -416,6 +417,22 @@ def _preflight_safetensors_header(
                 f"Safetensors tensor {name!r} byte span [{start}, {end}) does not match "
                 f"expected {exp_bytes} bytes within {data_len}-byte payload"
             )
+        spans.append((start, end, name))
+
+    # Reject overlapping/aliased spans or unreferenced payload gaps before decoding
+    spans.sort(key=lambda item: (item[0], item[1]))
+    cursor = 0
+    for start, end, name in spans:
+        if start != cursor:
+            raise CheckpointIntegrityError(
+                f"Safetensors tensor {name!r} span [{start}, {end}) is non-contiguous or "
+                f"overlapping (expected offset {cursor})"
+            )
+        cursor = end
+    if cursor != data_len:
+        raise CheckpointIntegrityError(
+            f"Safetensors payload has unreferenced trailing bytes: covered {cursor} of {data_len} bytes"
+        )
 
 
 def _deserialize_tensors_fallback(
@@ -816,10 +833,34 @@ class CheckpointRecord:
 
 
 def _write_and_fsync(path: Path, data: bytes) -> None:
-    with open(path, "wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
+    """Create a brand-new regular file without following symlinks, write all bytes, and fsync."""
+    _validate_single_component(path.name)
+    dir_fd = _open_store_dir_fd(path.parent)
+    fd = -1
+    try:
+        try:
+            fd = os.open(
+                path.name,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW | _O_CLOEXEC,
+                0o600,
+                dir_fd=dir_fd,
+            )
+        except OSError as exc:
+            raise CheckpointIntegrityError(
+                f"Refused to create store file {path.name!r} (exists, symlink, or unreadable): {exc}"
+            ) from exc
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write while persisting {path.name!r}")
+            written += n
+        os.fsync(fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
 
 
 class CheckpointStore:
