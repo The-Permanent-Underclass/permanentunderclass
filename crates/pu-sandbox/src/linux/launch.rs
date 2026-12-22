@@ -52,7 +52,12 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
     let policy = Landlock::prepare(cfg, &worker, &scratch.root)?;
     let (ipc, endpoint) = UnixStream::pair()?;
     let (control, report) = UnixStream::pair()?;
-    let code = filter::compile(report.as_raw_fd(), worker.as_raw_fd(), policy.abi);
+    let code = filter::compile(
+        report.as_raw_fd(),
+        worker.as_raw_fd(),
+        policy.abi,
+        cfg.python.is_some(),
+    );
     let parent = std::process::id() as i32;
     let cwd = scratch.root.as_raw_fd();
     let nofile = libc::rlimit {
@@ -67,10 +72,18 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
         (libc::RLIMIT_NPROC, cfg.max_procs),
         (libc::RLIMIT_FSIZE, filter::FILE_BYTES),
     ];
-    let args = std::iter::once(&cfg.worker_bin)
-        .chain(&cfg.ro_shard_dirs)
-        .map(|p| CString::new(p.as_os_str().as_bytes()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut args = vec![CString::new(cfg.worker_bin.as_os_str().as_bytes())?];
+    if let Some(rt) = &cfg.python {
+        // Ignore environment, user site, .pth hooks and cwd; never write pyc.
+        args.push(c"-IBS".to_owned());
+        args.push(CString::new(
+            rt.worker_package.join("worker.py").as_os_str().as_bytes(),
+        )?);
+        args.push(CString::new(rt.site_packages.as_os_str().as_bytes())?);
+    }
+    for path in &cfg.ro_shard_dirs {
+        args.push(CString::new(path.as_os_str().as_bytes())?);
+    }
     let mut argv: Vec<usize> = args.iter().map(|s| s.as_ptr() as usize).collect();
     argv.push(0);
     let uid = unsafe { libc::geteuid() };

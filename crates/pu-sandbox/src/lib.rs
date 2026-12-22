@@ -57,9 +57,18 @@ pub use platform::*;
 /// A failed mmap alone does not signal the process or notify its parent.
 pub const MEMORY_LIMIT_EXIT: i32 = 71;
 
+/// Local, administrator-installed code only. Neither path comes from a
+/// model, shard store, remote request or inherited Python environment.
+#[derive(Clone)]
+pub struct PythonRuntime {
+    pub worker_package: PathBuf,
+    pub site_packages: PathBuf,
+}
+
 #[derive(Clone)]
 pub struct SandboxConfig {
     pub worker_bin: PathBuf,
+    pub python: Option<PythonRuntime>,
     pub ro_shard_dirs: Vec<PathBuf>,
     /// A new directory in a trusted supervisor-owned parent. Never reused.
     pub scratch_dir: PathBuf,
@@ -77,6 +86,7 @@ impl SandboxConfig {
     pub fn new(worker_bin: PathBuf, scratch_dir: PathBuf) -> Self {
         Self {
             worker_bin,
+            python: None,
             scratch_dir,
             ro_shard_dirs: Vec::new(),
             max_rss_bytes: 4 << 30,
@@ -107,7 +117,24 @@ impl SandboxConfig {
         {
             return Err(SandboxError::InvalidPolicy);
         }
-        for path in std::iter::once(&self.worker_bin).chain(&self.ro_shard_dirs) {
+        let runtime_dirs = self
+            .python
+            .iter()
+            .flat_map(|rt| [&rt.worker_package, &rt.site_packages]);
+        for dir in runtime_dirs.clone() {
+            if !dir.is_dir()
+                || self
+                    .ro_shard_dirs
+                    .iter()
+                    .any(|shard| dir.starts_with(shard) || shard.starts_with(dir))
+            {
+                return Err(SandboxError::InvalidPath);
+            }
+        }
+        for path in std::iter::once(&self.worker_bin)
+            .chain(&self.ro_shard_dirs)
+            .chain(runtime_dirs)
+        {
             if !path.is_absolute()
                 || path.parent().is_none()
                 || path.canonicalize().ok().as_ref().map(|p| p.as_os_str())

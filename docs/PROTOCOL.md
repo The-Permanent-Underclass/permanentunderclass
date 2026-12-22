@@ -74,4 +74,28 @@ The Rust supervisor communicates with the isolated ML worker over a local Unix d
 - Supervisor sends `LoadStage(manifest_slice, ro_paths)`, `ReserveKv(session_id, max_tokens)`, `Forward(attempt_id, tensors)`, `RewindKv(session_id, pos)`, `TrainStep(...)`, `FreeSession(session_id)`.
 - On cancel, timeout, or cap breach (`S10`), supervisor kills the worker process group immediately and reclaims all state.
 
+### Local inference opset 1
+
+Each request is `version:u16 = 1`, `opcode:u16`, then one `pu-proto` PU01 frame, all little-endian. A worker returns one PU01 frame. This local subset has five operations. The worker receives no peer-selected paths or source code.
+
+| Op | Request and successful reply |
+| --- | --- |
+| 2 `LoadStage` | `Hello` echoes the first 16 bytes of BLAKE3 over `stage.json`. Rust creates this private manifest slice with model ID, stage ID, half-open layer range, verified read-only shard paths and execution parameters. Both snapshots and shared weights pass `pu-shards` before launch. |
+| 3 `ReserveKv` | `ReserveKv` echoes `max_tokens` and metadata. Before the cursor exists, `seq_pos` carries `batch_size`. One assignment has one live session, capped at 256 MiB of state per stage. |
+| 4 `Forward` | `ForwardReq` → `ForwardResp`. Zero optional flags. FP32 `[batch, tokens, boundary_width]` and consecutive int32 positions. `boundary_width = hidden_size * state_width_multiplier`. Before embedding lookup the client checks the 64 MiB PU01 payload limit, 2²⁵ attention scores and 256 MiB of local FP32 logits per call. |
+| 7 `RewindKv` | `ReserveKv` echoes current cursor in `seq_pos`, new cursor in `max_tokens`. After acknowledgement all endpoints use `generation + 1` and the new logical cursor. Reject generation overflow with code 4. |
+| 8 `FreeSession` | `Cancel` is echoed only after dropping session state. |
+
+A rewind never copies KV rows. Advancing the generation prevents replay at an identical cursor and anchor. After `FreeSession`, the supervisor and workers retain only a replay high-water mark per nonce for the channel lifetime. Reuse requires a strictly greater `(generation, attempt_id)` pair in lexicographic order. A channel accepts at most 4,096 distinct nonces; it rejects further ones with code 4 rather than evicting replay protection.
+
+Each stage starts with 32 zero bytes. For every appended zero-based position `p`, its next anchor is `BLAKE3(previous || p:u32 || layer_start:u32 || layer_end:u32)`. The supervisor tracks both chains and checks the full echoed metadata and Unix millisecond deadline. Rewind restores the anchor at the new cursor. The client checks the last stage's chain. Anchors bind position, not activation correctness.
+
+The private client pipes start with one JSON readiness line containing worker PIDs and verified client weight locations. Subsequent requests use the same opset except `LoadStage`. Responses append three `u8` counters: active sessions, `FreeSession` acknowledgement bitmask (A=1, B=2), live sandbox reservations. `Error` codes are 1 unsupported op, 2 invalid input, 3 stale metadata or anchor, 4 cap exceeded, 5 terminal attempt failure. A partial stage transition never returns an activation. The supervisor frees surviving sessions and reaps both process groups before reporting code 5.
+
+The closed kernels implement causal Llama/Qwen2-style default RoPE, RMSNorm, GQA/MHA and SwiGLU. The supervisor checks `is_causal` in the digest-bound HF config and its optional `text_config` before worker launch. An omitted flag defaults to `true`. An explicit flag must be Boolean `true`.
+
+Before launch, Rust resolves `rope_parameters` and `rope_scaling` independently against the top-level `rope_theta` (default 10,000). Conflicting declarations, unsupported scaling and invalid FP32 bases fail admission. Both stage snapshots contain only the resolved `rope_theta`, never the HF aliases.
+
+Layouts separate growing and fixed state, storage bytes and active VRAM. Weights support FP32/BF16/FP16 and explicit row-wise MXFP4/MXFP8 blocks with one E8M0 scale per 32 values. Routed SwiGLU accepts up to 32 experts per token. An unimplemented residual mixer or recurrent transition fails stage load rather than running dense attention in its place.
+
 [Architecture](../ARCHITECTURE.md) · [Invariants](../INVARIANTS.md) · [Training](TRAINING.md) · [Security](../SECURITY.md)

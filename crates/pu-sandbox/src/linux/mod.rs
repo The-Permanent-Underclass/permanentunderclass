@@ -245,3 +245,44 @@ impl Drop for SandboxedWorker {
         let _ = self.shutdown();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pu_proto::SessionMeta;
+
+    #[test]
+    fn s5_replies_must_echo_the_entire_outstanding_rpc() {
+        let meta = SessionMeta {
+            session_nonce: [1; 16],
+            attempt_id: 4,
+            generation: 2,
+            stage_id: 1,
+            seq_pos: 5,
+            deadline_ms: 1234,
+        };
+        let request = Frame::Cancel { meta };
+        assert!(valid_reply(&request, &request));
+        for meta in [
+            SessionMeta {
+                attempt_id: 3,
+                ..meta
+            },
+            SessionMeta {
+                generation: 1,
+                ..meta
+            },
+            SessionMeta {
+                stage_id: 0,
+                ..meta
+            },
+            SessionMeta { seq_pos: 4, ..meta },
+            SessionMeta {
+                deadline_ms: 1235,
+                ..meta
+            },
+        ] {
+            assert!(!valid_reply(&request, &Frame::Cancel { meta }));
+        }
+    }
+}
