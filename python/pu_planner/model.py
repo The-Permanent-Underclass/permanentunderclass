@@ -101,7 +101,13 @@ class _Dimensions:
                 raise InputError("cannot derive head_dim")
             head = dim("head_dim", d // heads)
             self.kv_elements = 2 * kv_heads * head
-            self.attention.update(q_proj=(heads * head, d), k_proj=(kv_heads * head, d),
+            # Some GQA layers fuse a same-width output gate into Q. It
+            # changes projection storage, not the cached key/value width.
+            gated = config.get("attn_output_gate", False)
+            if type(gated) is not bool:
+                raise InputError("attn_output_gate must be boolean")
+            q_width = heads * head * (2 if gated else 1)
+            self.attention.update(q_proj=(q_width, d), k_proj=(kv_heads * head, d),
                                   v_proj=(kv_heads * head, d), o_proj=(d, heads * head))
             self.norms.update({"self_attn.q_norm": head, "self_attn.k_norm": head})
 
@@ -154,9 +160,27 @@ class _State:
     window_tokens: int | None = None
 
 
-def _states(options, dims, kv_dtype):
+def _states(config, dims, kv_dtype):
+    options = config.get("pu_planner", {})
     if "layer_states" not in options:
-        return (_State(dims.kv_elements * KV_BYTES[kv_dtype]),) * dims.layers
+        full = _State(dims.kv_elements * KV_BYTES[kv_dtype])
+        if "layer_types" not in config:
+            return (full,) * dims.layers
+        kinds = config["layer_types"]
+        if not isinstance(kinds, list) or len(kinds) != dims.layers:
+            raise InputError("expected one layer type per layer")
+        states = []
+        for kind in kinds:
+            if kind == "full_attention":
+                states.append(full)
+            elif kind == "sliding_attention":
+                window = integer(config.get("sliding_window"), "sliding_window", 1)
+                states.append(_State(full.kv_bytes_per_token, window_tokens=window))
+            else:
+                # A recurrent state has no universal dtype or layout. Never
+                # substitute a full-context KV cache for a different operator.
+                raise InputError("unknown cache layout; supply pu_planner.layer_states")
+        return tuple(states)
     rows = options["layer_states"]
     if not isinstance(rows, list) or len(rows) != dims.layers:
         raise InputError("expected one state layout per layer")
@@ -218,13 +242,42 @@ class Model:
         }
 
 
+def _linear_shape(config, name):
+    """Gated delta projections, including fused and separate gate layouts."""
+    key_heads = integer(config.get("linear_num_key_heads"), "linear_num_key_heads", 1)
+    value_heads = integer(config.get("linear_num_value_heads"), "linear_num_value_heads", 1)
+    key_dim = integer(config.get("linear_key_head_dim"), "linear_key_head_dim", 1)
+    value_dim = integer(config.get("linear_value_head_dim"), "linear_value_head_dim", 1)
+    d = config["hidden_size"]
+    values = value_heads * value_dim
+    qkv = 2 * key_heads * key_dim + values
+    if name == "conv1d.weight":
+        kernel = integer(config.get("linear_conv_kernel_dim"), "linear_conv_kernel_dim", 1)
+        return qkv, 1, kernel
+    shapes = {
+        "in_proj_qkv.weight": (qkv, d), "in_proj_z.weight": (values, d),
+        "in_proj_qkvz.weight": (qkv + values, d),
+        "in_proj_a.weight": (value_heads, d), "in_proj_b.weight": (value_heads, d),
+        "in_proj_ba.weight": (2 * value_heads, d), "out_proj.weight": (d, values),
+        "A_log": (value_heads,), "dt_bias": (value_heads,), "norm.weight": (value_dim,),
+    }
+    if name not in shapes:
+        raise InputError("unknown linear projection; supply tensor_bytes or tensor_shapes")
+    return shapes[name]
+
+
 def _shape(dims, layer, suffix, config):
     if layer is None:
         return (dims.d,) if suffix == "norm" else (dims.vocab, dims.d)
-    if not suffix.endswith(".weight_scale_inv"):
-        return dims.shape(layer, suffix)
+    scale = suffix.endswith(".weight_scale_inv")
+    name = suffix.removesuffix("_scale_inv") if scale else suffix
+    if name.startswith("linear_attn."):
+        shape = _linear_shape(config, name.removeprefix("linear_attn."))
+    else:
+        shape = dims.shape(layer, name)
+    if not scale:
+        return shape
     # DeepSeek block FP8 stores a separate FP32 inverse scale per tile.
-    shape = dims.shape(layer, suffix.removesuffix("_scale_inv"))
     block = config.get("quantization_config", {}).get("weight_block_size")
     if not isinstance(block, list) or len(block) != len(shape):
         raise InputError("invalid weight_block_size")
@@ -260,7 +313,7 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
         raise InputError("index missing layers")
     if any(value not in RATES for value in dtypes.values()):
         raise InputError("unsupported tensor dtype")
-    states = _states(options, dims, kv_dtype)
+    states = _states(config, dims, kv_dtype)
     boundaries = options.get("boundary_bytes_per_token", 2 * dims.d)
     if isinstance(boundaries, list):
         if len(boundaries) != dims.layers + 1:
@@ -278,6 +331,8 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
             layer, suffix = int(match[1]), match[2]
             if layer >= dims.layers:
                 raise InputError("layer outside configured range")
+            if suffix.startswith("linear_attn.") and "layer_states" not in options:
+                raise InputError("linear attention requires pu_planner.layer_states")
         else:
             layer = None
             suffix = _SHARED.get(key.removeprefix("model."))

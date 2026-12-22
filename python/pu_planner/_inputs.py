@@ -83,7 +83,14 @@ def read_json(path, *, from_index=False):
 def elements(shape):
     if not isinstance(shape, list):
         raise InputError("expected tensor shape array")
-    return math.prod(integer(dim, "tensor dimension", 1) for dim in shape)
+    # Stop multiplying as soon as the element count exceeds the format's
+    # 64-bit address space. A compact shape can otherwise grow a huge bigint.
+    count = 1
+    for dim in shape:
+        count *= integer(dim, "tensor dimension", 1)
+        if count.bit_length() > 64:
+            raise InputError("tensor element count exceeds 64 bits")
+    return count
 
 
 # Bits per on-disk element, not the planner's effective quantization rates.
@@ -108,7 +115,9 @@ def _header(path):
             raise InputError("truncated safetensors header")
         header = mapping(_decode(raw), "safetensors header")
 
-    header.pop("__metadata__", None)
+    metadata = mapping(header.pop("__metadata__", {}), "safetensors metadata")
+    if not all(isinstance(value, str) for value in metadata.values()):
+        raise InputError("expected string values in safetensors metadata")
     spans = []
     for name, info in header.items():
         info = mapping(info, "tensor descriptor")
@@ -116,7 +125,8 @@ def _header(path):
         if not isinstance(offsets, list) or len(offsets) != 2:
             raise InputError("invalid safetensors offsets")
         start, end = (integer(i, "offset") for i in offsets)
-        bits = _BITS.get(str(info.get("dtype")))
+        dtype = info.get("dtype")
+        bits = _BITS.get(dtype) if isinstance(dtype, str) else None
         if not bits or elements(info.get("shape")) * bits != (end - start) * 8:
             raise InputError("inconsistent safetensors dtype, shape or offsets")
         spans.append((start, end, name))
@@ -191,8 +201,12 @@ def tensor_metadata(index_path):
         path = _local(directory, filename, optional=True)
         if path is not None and path.suffix == ".safetensors":
             header = _header(path)
-            for name in names:
-                if name not in header or sizes.get(name, header[name]) != header[name]:
+            # Check both directions: ignoring an unindexed tensor would
+            # silently undercount the shard. Never print the set difference.
+            if header.keys() != set(names):
+                raise InputError("index disagrees with safetensors tensor list")
+            for name, size in header.items():
+                if sizes.get(name, size) != size:
                     raise InputError("index disagrees with safetensors header")
-                sizes[name] = header[name]
+                sizes[name] = size
     return weights, sizes, shapes, active, dtypes

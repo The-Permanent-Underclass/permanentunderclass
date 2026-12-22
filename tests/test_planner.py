@@ -431,6 +431,68 @@ class PlannerTests(unittest.TestCase):
             self.hardware(dict(bucket, pending_bytes=1))
             self.cli(*flags, "--strategy", strategy, code=1)
 
+    def test_hf_sliding_cache_respects_context_and_pending_memory(self):
+        self.small((40, 40))
+        config = dict(json.loads(self.config.read_text()), sliding_window=3,
+                      layer_types=["sliding_attention", "full_attention"])
+        self.config.write_text(json.dumps(config))
+        model = load_model(self.config, self.index)
+        self.assertEqual(model.summary(2, 2)["model_summary"]["layer_kv_bytes"], [32, 32])
+        self.assertEqual(model.summary(10, 2)["model_summary"]["layer_kv_bytes"], [48, 160])
+        self.hardware(dict(GPU, count=1, usable_memory_bytes=288))
+        flags = ("--batch-size", "2", "--ctx-len", "10")
+        stage, = self.cli(*flags)["stages"]
+        self.assertEqual(stage["kv_bytes"], 208)
+        self.assertEqual(stage["headroom_bytes"], 0)
+        self.hardware(dict(GPU, count=1, usable_memory_bytes=288, pending_bytes=1))
+        self.cli(*flags, code=1)
+        for invalid in (dict(config, sliding_window=0), dict(config, layer_types=["full_attention"]),
+                        dict(config, layer_types=["canary", "full_attention"])):
+            self.config.write_text(json.dumps(invalid))
+            self.cli(command="size", code=2)
+
+    def test_hybrid_gated_projections_and_recurrent_reservations(self):
+        text = dict(num_hidden_layers=2, hidden_size=512, vocab_size=65536,
+                    num_attention_heads=8, num_key_value_heads=2, head_dim=64,
+                    attn_output_gate=True, layer_types=["linear_attention", "full_attention"],
+                    linear_num_key_heads=3, linear_key_head_dim=32,
+                    linear_num_value_heads=6, linear_value_head_dim=48, linear_conv_kernel_dim=5)
+        layouts = [{"kv_elements_per_token": 0, "recurrent_bytes_per_sequence": 49152},
+                   {"kv_elements_per_token": 256}]
+        config = {"text_config": text, "pu_planner": {"layer_states": layouts}}
+        prefix = "model.language_model.layers."
+        values = 6 * 48
+        qkv = 2 * 3 * 32 + values
+        # The fused and unfused layouts store the same number of BF16 elements.
+        linear = 512 * (qkv + 2 * values + 2 * 6) + qkv * 5 + 2 * 6 + 48
+        gated = 512 * (2 * 8 * 64 + 2 * 2 * 64 + 8 * 64)
+        for projections in (("qkvz", "ba"), ("qkv", "z", "a", "b")):
+            names = ["in_proj_" + p + ".weight" for p in projections]
+            names.extend(("conv1d.weight", "out_proj.weight", "norm.weight", "A_log", "dt_bias"))
+            tensors = [prefix + "0.linear_attn." + name for name in names]
+            tensors.extend(prefix + "1.self_attn." + p + "_proj.weight" for p in "qkvo")
+            index = {"weight_map": dict.fromkeys(tensors, "w.safetensors")}
+            self.manifest(config, index)
+            self.hardware(GPU)
+            result = self.cli("--batch-size", "3", "--ctx-len", "17")
+            summary = result["model_summary"]
+            self.assertEqual(summary["layer_weight_bytes"], [2 * linear, 2 * gated])
+            self.assertEqual(summary["layer_recurrent_bytes"], [3 * 49152, 0])
+            self.assertEqual(summary["layer_kv_bytes"], [0, 3 * 17 * 256 * 2])
+            self.assertEqual(result["stages"][0]["total_required_bytes"],
+                             2 * (linear + gated) + 3 * (49152 + 17 * 256 * 2))
+
+        # Neither a layer type nor projection names determine the state dtype.
+        for types in (text["layer_types"], None):
+            self.manifest(dict(text, layer_types=types), index)
+            self.cli(command="size", code=2)
+        for invalid in (dict(text, attn_output_gate="canary"), dict(text, linear_key_head_dim=-1)):
+            self.manifest(dict(config, text_config=invalid), index)
+            self.cli(command="size", code=2)
+        index["weight_map"][prefix + "0.linear_attn.canary.weight"] = "w.safetensors"
+        self.manifest(config, index)
+        self.cli(command="size", code=2)
+
     def test_dp_ranks_equal_work_by_actual_cut_payload(self):
         self.small((40,) * 3)
         config = json.loads(self.config.read_text())
@@ -697,6 +759,39 @@ class PlannerTests(unittest.TestCase):
         shard.write_bytes(struct.pack("<Q", len(header)) + header + bytes(39))
         for command in ("size", "plan"):
             self.cli("--ctx-len", "1", command=command, code=2)
+
+    def test_unindexed_shard_tensors_and_invalid_metadata_stay_private(self):
+        self.small((40,))
+        name = "model.layers.0.mlp.up_proj.weight"
+        shard = self.root / "m.safetensors"
+        descriptor = {"dtype": "U8", "shape": [40], "data_offsets": [0, 40]}
+        header = {name: descriptor, "__metadata__": {"format": "pt", "source": "canary"}}
+
+        def write_header(entries, size):
+            raw = json.dumps(entries).encode()
+            shard.write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(size))
+
+        write_header(header, 40)
+        self.assertNotIn("canary", json.dumps(self.cli(command="size")))
+        unlisted = {"dtype": "U8", "shape": [1], "data_offsets": [40, 41]}
+        for entries, size in (({**header, "model.layers.0.canary.weight": unlisted}, 41),
+                              ({**header, "__metadata__": {"canary": [1]}}, 40)):
+            write_header(entries, size)
+            with self.assertRaises(ValueError) as caught:
+                load_model(self.config, self.index)
+            self.assertNotIn("canary", str(caught.exception))
+            for command in ("size", "plan"):
+                self.cli(command=command, code=2)
+
+    def test_tensor_element_count_is_bounded_before_sizing(self):
+        self.small((40,))
+        name = "model.layers.0.canary.weight"
+        shape = [1 << 32, 1 << 32]
+        self.index.write_text(json.dumps({"weight_map": {name: "w.safetensors"},
+                                          "tensor_shapes": {name: shape}}))
+        with self.assertRaisesRegex(ValueError, "element count"):
+            load_model(self.config, self.index)
+        self.cli(command="size", code=2)
 
     def test_library_and_cli_omit_rejected_manifest_filenames(self):
         self.small((40,))

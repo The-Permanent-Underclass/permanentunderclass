@@ -10,13 +10,15 @@ python3 -m pu_planner plan --config config.json --index model.safetensors.index.
   --weight-dtype int4_g128 --forbidden-cuts 1,2 --strategy dp --json
 ```
 
-`size` reports bytes in layer order, starting at layer 0. The default context is 4,096 tokens, batch 1, BF16 KV. `auto` infers the weight rate from quantization metadata or the configured dtype (default BF16). Tensor bytes from local safetensors headers or `tensor_bytes` take precedence over inferred sizes, even with an explicit weight dtype. The planner checks matching byte counts when both are present. It reads headers, not payloads. Each JSON input, sidecar and safetensors header is limited to 100,000,000 bytes before decoding. Inputs must be regular files. Shards and sidecars must sit beside the index and cannot be symlinks.
+`size` reports bytes in layer order, starting at layer 0. The default context is 4,096 tokens, batch 1, BF16 KV. `auto` infers the weight rate from quantization metadata or the configured dtype (default BF16). Tensor bytes from local safetensors headers or `tensor_bytes` take precedence over inferred sizes, even with an explicit weight dtype. The planner checks matching byte counts when both are present. Each local shard must contain exactly the tensors mapped to it by the index. The planner reads headers, not payloads. Header and sidecar shapes must have fewer than 2⁶⁴ elements. Each JSON input, sidecar and safetensors header is limited to 100,000,000 bytes before decoding. Inputs must be regular files. Shards and sidecars must sit beside the index and cannot be symlinks.
 
 For absent shards, supply `tensor_bytes` or `tensor_shapes` as a tensor-name map in the index, its `metadata` object, or sibling `tensor_bytes.json` / `tensor_shapes.json` files. Otherwise the planner derives individual tensor shapes from names and architecture dimensions. It rounds inferred bytes up per tensor. `metadata.total_size` never supplies missing layers.
 
 ## Manifest layouts
 
 HF dimensions can be under `text_config`. The router fan-out (`num_experts_per_tok`, or `top_k` for MoE) must be in `1..min(expert_count, 32)`. MLA projection sizes come from the declared head dimensions. Shared MoE projections use `shared_expert_intermediate_size` when present, otherwise `n_shared_experts` times the routed expert width. The optional `mlp.shared_expert_gate` projects to one scalar. Supply explicit shapes or byte counts for custom tensors.
+
+For GQA, `attn_output_gate: true` doubles the Q projection width without increasing KV storage. For `linear_attn` gated delta layers, set `linear_num_key_heads`, `linear_num_value_heads`, `linear_key_head_dim`, `linear_value_head_dim` and `linear_conv_kernel_dim` for depthwise convolution. The planner sizes either fused `in_proj_qkvz` / `in_proj_ba` or separate `in_proj_qkv`, `in_proj_z`, `in_proj_a` and `in_proj_b` weights.
 
 Two optional index maps use the same sidecar rules as `tensor_shapes`:
 
@@ -40,7 +42,9 @@ For wide residual streams or hybrid attention, add `pu_planner` to `config.json`
 
 Both fields are optional. `boundary_bytes_per_token` is a single byte count or `L + 1` counts, from ingress through egress. Include all mHC streams or AttnRes state. Each hop sends the selected count times batch size; the default is one BF16 hidden row.
 
-`layer_states` replaces uniform KV sizing with one record per layer. Specify the cached elements per token (zero for recurrent-only KDA), optional token window and fixed bytes per sequence. KV uses `--kv-dtype` and the smaller of context and window. Recurrent state scales with batch, not context. `layer_kv_bytes` and `layer_recurrent_bytes` give the resulting reservations. Scalar KV fields are `null` when their values vary by layer.
+Without `layer_states`, HF `layer_types` selects full-context KV for `full_attention` and caps `sliding_attention` at `sliding_window` tokens. Other layer types and `linear_attn` tensors require explicit `layer_states` because projection shapes do not specify recurrent state precision.
+
+`layer_states` overrides the default cache layout with one record per layer. Specify the cached elements per token (zero for recurrent-only KDA), optional token window and fixed bytes per sequence. KV uses `--kv-dtype` and the smaller of context and window. Recurrent state scales with batch, not context. `layer_kv_bytes` and `layer_recurrent_bytes` give the resulting reservations. Scalar KV fields are `null` when their values vary by layer.
 
 ## Fleet example
 
