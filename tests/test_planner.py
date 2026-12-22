@@ -1,0 +1,364 @@
+"""Offline frontier tensor indexes, real safetensors headers and CLI contracts."""
+
+import json
+import struct
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pu_planner import Infeasible, load_fleet, load_model, plan
+
+ROOT = Path(__file__).resolve().parents[1]
+GPU = {"class_name": "24GB_GPU", "memory_bytes": 24_000_000_000, "count": 21}
+APPLE = {"class_name": "M4Max_128GiB", "memory_bytes": 128 << 30, "count": 4,
+         "unified_memory": True, "mem_bw_gbps": 546, "compute_tflops": 38}
+LLAMA = {
+    "model_type": "llama", "num_hidden_layers": 80, "hidden_size": 8192,
+    "intermediate_size": 28672, "num_attention_heads": 64, "num_key_value_heads": 8,
+    "head_dim": 128, "vocab_size": 128256, "torch_dtype": "bfloat16",
+}
+DEEPSEEK = {
+    "model_type": "deepseek_v3", "num_hidden_layers": 61, "hidden_size": 7168,
+    "intermediate_size": 18432, "num_attention_heads": 128, "num_key_value_heads": 128,
+    "first_k_dense_replace": 3, "moe_intermediate_size": 2048, "n_routed_experts": 256,
+    "n_shared_experts": 1, "num_experts_per_tok": 8, "kv_lora_rank": 512,
+    "q_lora_rank": 1536, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64,
+    "v_head_dim": 128, "vocab_size": 262144, "torch_dtype": "bfloat16",
+    "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+}
+
+
+def frontier_index(config):
+    """Build every tensor name, including 58 * 256 independently sharded experts."""
+    weights = {}
+
+    def add(name, shard):
+        weights[name] = f"model-{shard:05d}-of-00163.safetensors"
+
+    add("model.embed_tokens.weight", 1)
+    add("model.norm.weight", 163)
+    add("lm_head.weight", 163)
+    attention = ("q_proj", "k_proj", "v_proj", "o_proj")
+    if config["model_type"] == "deepseek_v3":
+        attention = ("q_a_proj", "q_a_layernorm", "q_b_proj", "kv_a_proj_with_mqa",
+                     "kv_a_layernorm", "kv_b_proj", "o_proj")
+    for i in range(config["num_hidden_layers"]):
+        prefix = f"model.layers.{i}."
+        shard = 2 * i + 2
+        for module in ("input_layernorm", "post_attention_layernorm"):
+            add(prefix + module + ".weight", shard)
+        for module in attention:
+            add(prefix + "self_attn." + module + ".weight", shard)
+        groups = ["mlp"]
+        if i >= config.get("first_k_dense_replace", 80):
+            add(prefix + "mlp.gate.weight", shard)
+            add(prefix + "mlp.gate.e_score_correction_bias", shard)
+            groups = ["mlp.shared_experts"] + [f"mlp.experts.{e}" for e in range(256)]
+        for group in groups:
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                add(f"{prefix}{group}.{proj}.weight", shard + 1)
+    return {"weight_map": weights}
+
+
+class PlannerTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.config = self.root / "config.json"
+        self.index = self.root / "model.safetensors.index.json"
+        self.fleet = self.root / "fleet.json"
+
+    def manifest(self, config, index):
+        self.config.write_text(json.dumps(config))
+        self.index.write_text(json.dumps(index))
+
+    def hardware(self, *classes):
+        self.fleet.write_text(json.dumps({"classes": classes}))
+
+    def cli(self, *flags, command="plan", code=0):
+        args = [sys.executable, "-m", "pu_planner", command, "--config", self.config,
+                "--index", self.index, "--json", *flags]
+        if command == "plan":
+            args.extend(["--fleet", self.fleet])
+        run = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, code, run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        if code:
+            self.assertEqual(run.stdout, "")
+            self.assertTrue(run.stderr)
+            self.assertNotIn("canary", run.stderr)
+        else:
+            self.assertFalse(run.stderr)
+            return json.loads(run.stdout)
+
+    def assert_plan(self, output):
+        summary = output["model_summary"]
+        shared = output["shared_boundary_bytes"]
+        local = output["client_local_boundary"]
+        n = summary["num_hidden_layers"]
+        self.assertEqual(output["stage_count"], len(output["stages"]))
+        start = 0
+        for i, stage in enumerate(output["stages"]):
+            self.assertEqual(stage["stage_index"], i)
+            self.assertEqual(stage["layer_start"], start)
+            end = stage["layer_end"]
+            self.assertGreater(end, start)
+            weights = sum(summary["layer_weight_bytes"][start:end])
+            if start == 0 and not local:
+                weights += shared["embed"]
+            if end == n:
+                weights += shared["norm"] + (0 if local else shared["lm_head"])
+            kv = (end - start) * summary["kv_bytes_per_layer_tok"] * summary["ctx_len"] * summary["batch_size"]
+            self.assertEqual(stage["weight_bytes"], weights)
+            self.assertEqual(stage["kv_bytes"], kv)
+            self.assertEqual(stage["total_required_bytes"], weights + kv)
+            self.assertEqual(stage["headroom_bytes"], stage["available_bytes"] - weights - kv)
+            self.assertGreaterEqual(stage["headroom_bytes"], 0)
+            start = end
+        self.assertEqual(start, n)
+        self.assertNotRegex(json.dumps(output), r'"(peer_id|node_id|ip|onion|host|address)"')
+
+    def test_llama_70b_gqa_full_context(self):
+        self.manifest(LLAMA, frontier_index(LLAMA))
+        self.hardware(dict(GPU, count=1000))
+        output = self.cli("--ctx-len", "4096", "--batch-size", "32")
+        summary = output["model_summary"]
+        d = 8192
+        expected = 2 * (2 * d * d + 2 * d * 1024 + 3 * d * 28672 + 2 * d)
+        self.assertEqual(summary["layer_weight_bytes"], [expected] * 80)
+        self.assertEqual(summary["kv_bytes_per_layer_tok"], 4096)
+        self.assertEqual(summary["total_kv_bytes"], 80 * 512 * (1 << 20))
+        self.assertEqual(output["shared_boundary_bytes"], {
+            "embed": 2 * 128256 * d, "lm_head": 2 * 128256 * d, "norm": 2 * d})
+        self.assertTrue(output["client_local_boundary"])
+        self.assert_plan(output)
+        for stage in output["stages"]:
+            self.assertEqual(stage["workspace_bytes"], 1_000_000_000)
+            self.assertEqual(stage["available_bytes"], 24_000_000_000 - 2_500_000_000 - (128 << 20))
+        remote = self.cli("--remote-boundary", "--weight-dtype", "int8")
+        self.assertFalse(remote["client_local_boundary"])
+        self.assertEqual(remote["model_summary"]["layer_weight_bytes"], [expected * 17 // 32] * 80)
+        self.assert_plan(remote)
+
+    def test_deepseek_671b_mla_dense_prefix_and_mixed_fleet(self):
+        self.manifest(DEEPSEEK, frontier_index(DEEPSEEK))
+        flags = ("--ctx-len", "4096", "--batch-size", "32", "--kv-dtype", "fp8",
+                 "--weight-dtype", "int4_g128", "--forbidden-cuts", "1,2")
+        self.hardware(GPU)
+        output = self.cli(*flags, "--strategy", "largest-remainder")
+        self.assert_plan(output)
+        self.assertEqual(output["stage_count"], 21)
+        self.assertEqual([s["layer_end"] for s in output["stages"][:19]], list(range(3, 58, 3)))
+        summary = output["model_summary"]
+        self.assertEqual(summary["kv_bytes_per_layer_tok"], 576)
+        self.assertEqual(summary["layer_weight_bytes"], [300_858_624] * 3 + [5_933_444_484] * 58)
+        self.assertEqual(output["shared_boundary_bytes"]["embed"], 262144 * 7168 * 33 // 64)
+        self.hardware(GPU, APPLE)
+        mixed = self.cli(*flags)
+        self.assert_plan(mixed)
+        self.assertEqual(mixed["stage_count"], 4)
+        for stage in mixed["stages"]:
+            self.assertEqual(stage["class_name"], APPLE["class_name"])
+            self.assertEqual(stage["available_bytes"], (96 << 30) - 2_500_000_000)
+        self.hardware(GPU, dict(APPLE, count=3))
+        hybrid = self.cli(*flags)
+        self.assert_plan(hybrid)
+        self.assertEqual(hybrid["stage_count"], 7)
+        self.assertEqual(sum(s["class_name"] == APPLE["class_name"] for s in hybrid["stages"]), 3)
+        auto = self.cli(command="size")["model_summary"]
+        self.assertEqual(auto["kv_bytes_per_layer_tok"], 1152)
+        self.assertEqual(auto["weight_dtype"], "fp8")
+        self.assertEqual(auto["layer_weight_bytes"][3], 11_507_286_272)
+
+    def test_explicit_sizes_shapes_and_quantization(self):
+        a, b = (f"model.layers.{i}.custom.weight" for i in range(2))
+        config = dict(LLAMA, num_hidden_layers=2, quantization_config={"bits": 4, "group_size": 128})
+        self.manifest(config, {"metadata": {"total_size": 1000, "tensor_shapes": {a: [1, 129]}},
+                               "weight_map": {a: "w.safetensors", b: "w.safetensors"}})
+        (self.root / "tensor_bytes.json").write_text(json.dumps({b: 933}))
+        model = load_model(self.config, self.index)
+        self.assertEqual(model.layer_weight_bytes, (67, 933))
+        self.assertEqual(model.weight_dtype, "int4_g128")
+
+    def test_qwen_bias_and_mha_default(self):
+        config = dict(LLAMA, num_hidden_layers=1, torch_dtype="float16")
+        del config["num_key_value_heads"], config["head_dim"]
+        weights = {"model.layers.0.self_attn." + s: "w.safetensors"
+                   for s in ("q_proj.bias", "k_proj.bias", "q_norm.weight")}
+        self.manifest(config, {"weight_map": weights})
+        model = load_model(self.config, self.index)
+        self.assertEqual(model.layer_weight_bytes, (2 * (8192 * 2 + 128),))
+        self.assertEqual(model.kv_bytes_per_layer_tok, 32768)
+
+    def test_fp8_inverse_scales_and_packed_experts(self):
+        config = dict(DEEPSEEK, num_hidden_layers=1, first_k_dense_replace=0, num_local_experts=256)
+        del config["n_routed_experts"]
+        tensors = ["self_attn.q_a_proj.weight", "self_attn.q_a_proj.weight_scale_inv",
+                   "mlp.experts.gate_up_proj", "mlp.experts.down_proj"]
+        self.manifest(config, {"weight_map": {"model.layers.0." + k: "w.safetensors" for k in tensors}})
+        model = load_model(self.config, self.index)
+        expected = 7168 * 1536 + 56 * 12 * 4 + 3 * 256 * 7168 * 2048
+        self.assertEqual(model.layer_weight_bytes, (expected,))
+        config["quantization_config"]["weight_block_size"] = [0, 128]
+        self.config.write_text(json.dumps(config))
+        self.cli(command="size", code=2)
+
+    def test_safetensors_header_and_corruption(self):
+        path = self.root / "w.safetensors"
+        names = ["model.layers.0.self_attn.q_proj.weight", "model.norm.weight"]
+        self.manifest(dict(LLAMA, num_hidden_layers=1), {"weight_map": dict.fromkeys(names, path.name)})
+        header = json.dumps({names[0]: {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, 24]},
+                             names[1]: {"dtype": "BF16", "shape": [2], "data_offsets": [24, 28]}}).encode()
+        header += b" " * (-len(header) % 8)
+        data = struct.pack("<Q", len(header)) + header + struct.pack("<6f2H", *range(8))
+        path.write_bytes(data)
+        model = load_model(self.config, self.index, weight_dtype="int4_g128")
+        self.assertEqual(model.layer_weight_bytes, (24,))
+        self.assertEqual(model.shared_boundary_bytes["norm"], 4)
+        for invalid in (data[:-1], data.replace(b"[2, 3]", b"[3, 3]"), struct.pack("<Q", 2**63)):
+            path.write_bytes(invalid)
+            self.cli(command="size", code=2)
+        path.unlink()
+        path.symlink_to(self.config)
+        self.cli(command="size", code=2)
+
+    def small(self, weights=(40, 40, 40, 40)):
+        # MHA: one head of width 2, BF16 KV = 8 bytes per layer at context 1.
+        config = dict(num_hidden_layers=len(weights), hidden_size=2, vocab_size=4,
+                      num_attention_heads=1, intermediate_size=4)
+        sizes = {f"model.layers.{i}.mlp.up_proj.weight": w for i, w in enumerate(weights)}
+        self.manifest(config, {"weight_map": dict.fromkeys(sizes, "m.safetensors"), "tensor_bytes": sizes})
+        self.hardware(dict(GPU, count=2, usable_memory_bytes=96))
+
+    def test_single_stage_boundary_charge_and_custom_reserve(self):
+        self.small((40,))
+        index = json.loads(self.index.read_text())
+        for name in ("model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"):
+            index["weight_map"][name] = "m.safetensors"
+        self.index.write_text(json.dumps(index))
+        bucket = dict(GPU, count=1, memory_bytes=100, workspace_bytes=8, runtime_overhead_bytes=4,
+                      safety_reserve_bytes=4)
+        self.hardware(bucket)
+        local = self.cli("--ctx-len", "1")
+        remote = self.cli("--ctx-len", "1", "--remote-boundary")
+        for result in (local, remote):
+            self.assert_plan(result)
+        self.assertEqual(local["stages"][0]["headroom_bytes"], 32)
+        self.assertEqual(remote["stages"][0]["headroom_bytes"], 0)
+        self.hardware(dict(bucket, pending_bytes=1))
+        self.cli("--ctx-len", "1", "--remote-boundary", code=1)
+
+    def test_pending_exact_fit_and_exhaustion(self):
+        self.small()
+        for strategy in ("dp", "largest-remainder"):
+            flags = ("--ctx-len", "1", "--strategy", strategy)
+            self.hardware(dict(GPU, count=2, usable_memory_bytes=97, pending_bytes=0))
+            self.assert_plan(self.cli(*flags))
+            self.hardware(dict(GPU, count=2, usable_memory_bytes=97, pending_bytes=[1, 0]))
+            out = self.cli(*flags)
+            self.assert_plan(out)
+            self.assertEqual(sorted(s["headroom_bytes"] for s in out["stages"]), [0, 1])
+            for pending in ([0, 2], 2):
+                self.hardware(dict(GPU, count=2, usable_memory_bytes=97, pending_bytes=pending))
+                self.cli(*flags, code=1)
+
+    def test_illegal_cuts_and_insufficient_memory(self):
+        self.small()
+        for strategy in ("dp", "largest-remainder"):
+            self.cli("--ctx-len", "1", "--strategy", strategy, "--forbidden-cuts", "2", code=1)
+        self.hardware(dict(GPU, memory_bytes=1_000_000_000))
+        self.cli(code=1)
+
+    def test_proportional_remainders_and_cut_repair(self):
+        self.small((40,) * 7)
+        self.hardware(dict(GPU, count=1, usable_memory_bytes=600),
+                      dict(APPLE, count=1, usable_memory_bytes=300))
+        args = ("--ctx-len", "1", "--strategy", "largest-remainder")
+        self.assertEqual(self.cli(*args)["stages"][0]["layer_end"], 5)
+        fixed = self.cli(*args, "--forbidden-cuts", "5")
+        self.assert_plan(fixed)
+        self.assertIn(fixed["stages"][0]["layer_end"], (4, 6))
+
+    def test_dp_inventory_order_and_cost(self):
+        self.small((40, 120, 40))
+        self.hardware(dict(GPU, count=1, usable_memory_bytes=128),
+                      dict(APPLE, count=2, usable_memory_bytes=48))
+        model = load_model(self.config, self.index)
+        result = plan(model, load_fleet(self.fleet), ctx_len=1)
+        self.assertEqual([s["class_name"] for s in result["stages"]],
+                         [APPLE["class_name"], GPU["class_name"], APPLE["class_name"]])
+        self.hardware(dict(GPU, count=1, usable_memory_bytes=128),
+                      dict(APPLE, count=1, usable_memory_bytes=48))
+        with self.assertRaises(Infeasible):
+            plan(model, load_fleet(self.fleet), ctx_len=1)
+        self.hardware(dict(GPU, count=1, uplink_mbps=0.00001), APPLE)
+        fast = plan(model, load_fleet(self.fleet), ctx_len=1)
+        self.assertEqual(fast["stages"][0]["class_name"], APPLE["class_name"])
+
+    def test_dp_sendme_and_heterogeneous_pending_histogram(self):
+        self.small((40,) * 80)
+        self.hardware(dict(GPU, count=1000, usable_memory_bytes=4800,
+                           pending_bytes=list(range(1000)), uplink_mbps=40))
+        result = self.cli("--ctx-len", "1")
+        self.assert_plan(result)
+        self.assertEqual(result["stage_count"], 1)
+        stage = result["stages"][0]
+        self.assertEqual(stage["available_bytes"], 4800 - stage["pending_bytes"])
+        # 4 B per hidden state, two hops, RTT 200 ms, 500-cell stream credit.
+        hop = 0.1 + 4 / (500 * 498 / 0.2)
+        self.assertAlmostEqual(result["t_ring_ms"], 1000 * (2 * hop + 80 * 48 / 500e9))
+
+    def test_many_binding_inventories_do_not_reuse_the_fastest_class(self):
+        self.small((40,) * 14)
+        buckets = [dict(GPU, count=1, class_name=f"GPU_{bw}GBs", usable_memory_bytes=48,
+                        mem_bw_gbps=bw) for bw in range(200, 214)]
+        self.hardware(*buckets)
+        output = self.cli("--ctx-len", "1")
+        self.assert_plan(output)
+        self.assertCountEqual([s["class_name"] for s in output["stages"]],
+                              [s["class_name"] for s in buckets])
+
+    def test_dp_chooses_more_stages_if_one_slow_hop_costs_more(self):
+        self.small()
+        self.hardware(dict(GPU, count=1, usable_memory_bytes=192, uplink_mbps=0.00001),
+                      dict(APPLE, count=2, usable_memory_bytes=96))
+        result = self.cli("--ctx-len", "1")
+        self.assert_plan(result)
+        self.assertEqual([s["class_name"] for s in result["stages"]], [APPLE["class_name"]] * 2)
+
+    def test_malformed_fleet_and_identity_rejected(self):
+        self.small()
+        for key in ("peer_id", "node_id", "ip", "host", "address", "onion", "PEER_ID"):
+            self.hardware(dict(GPU, **{key: "canary"}))
+            self.cli(code=2)
+        for invalid in ({"classes": [GPU], "node_id": "canary"}, [dict(GPU, class_name="canary.onion")],
+                        [dict(GPU, class_name="192.0.2.1")], [dict(GPU, pending_bytes=[{"ip": "canary"}])],
+                        [dict(GPU, pending_bytes=-1)], [dict(GPU, count=True)], [dict(GPU, count=0)],
+                        [dict(GPU, uplink_mbps=-1)], [dict(GPU, usable_memory_bytes=10**15)], [{}], []):
+            self.fleet.write_text(json.dumps(invalid))
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                load_fleet(self.fleet)
+
+    def test_bad_args_and_malformed_or_incomplete_manifests(self):
+        self.small()
+        for flag, value in (("--ctx-len", "-1"), ("--batch-size", "0"), ("--forbidden-cuts", "4"),
+                            ("--kv-dtype", "int4"), ("--weight-dtype", "float")):
+            self.cli(flag, value, code=2)
+        for path in (self.index, self.config, self.fleet):
+            for text in ("{", "{}", '{"a":1,"a":2}', '[NaN]'):
+                self.small()
+                path.write_text(text)
+                self.cli(code=2)
+        self.small()
+        index = json.loads(self.index.read_text())
+        index["weight_map"][next(iter(index["weight_map"]))] = "../weights.safetensors"
+        self.index.write_text(json.dumps(index))
+        self.cli(code=2)
+        self.small()
+        config = json.loads(self.config.read_text())
+        config["num_hidden_layers"] += 1
+        self.config.write_text(json.dumps(config))
+        self.cli(code=2)

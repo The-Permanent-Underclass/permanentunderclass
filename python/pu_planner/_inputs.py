@@ -1,0 +1,145 @@
+"""Local JSON and header-only safetensors readers. Never open a remote model."""
+
+import json
+import math
+import os
+import struct
+from pathlib import Path
+
+
+def integer(value, field, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{field} must be an integer >= {minimum}")
+    return value
+
+
+def mapping(value, field):
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} must be an object")
+    return value
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _finite(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite JSON number")
+    return number
+
+
+def _decode(data):
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique,
+                      parse_float=_finite, parse_constant=_finite)
+
+
+def read_json(path):
+    return _decode(Path(path).read_bytes())
+
+
+def elements(shape):
+    if not isinstance(shape, list):
+        raise ValueError("expected tensor shape array")
+    return math.prod(integer(dim, "tensor dimension", 1) for dim in shape)
+
+
+# Bits per on-disk element, not the planner's effective quantization rates.
+_BITS = {
+    "F64": 64, "U64": 64, "I64": 64, "F32": 32, "U32": 32, "I32": 32,
+    "BF16": 16, "F16": 16, "I16": 16, "U16": 16, "I8": 8, "U8": 8,
+    "BOOL": 8, "F8_E4M3": 8, "F8_E5M2": 8, "F8_E8M0": 8, "F4": 4,
+}
+
+
+def _header(path):
+    with path.open("rb") as stream:
+        prefix = stream.read(8)
+        if len(prefix) != 8:
+            raise ValueError("truncated safetensors prefix")
+        length, = struct.unpack("<Q", prefix)
+        payload = os.fstat(stream.fileno()).st_size - 8 - length
+        if length > 100_000_000 or payload < 0:
+            raise ValueError("invalid safetensors header length")
+        header = mapping(_decode(stream.read(length)), "safetensors header")
+
+    header.pop("__metadata__", None)
+    spans = []
+    for name, info in header.items():
+        info = mapping(info, "tensor descriptor")
+        offsets = info.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            raise ValueError("invalid safetensors offsets")
+        start, end = (integer(i, "offset") for i in offsets)
+        bits = _BITS.get(str(info.get("dtype")))
+        if not bits or elements(info.get("shape")) * bits != (end - start) * 8:
+            raise ValueError("inconsistent safetensors dtype, shape or offsets")
+        spans.append((start, end, name))
+    cursor = 0
+    sizes = {}
+    for start, end, name in sorted(spans):
+        if start != cursor:
+            raise ValueError("overlap or hole in safetensors payload")
+        sizes[name] = end - start
+        cursor = end
+    if cursor != payload:
+        raise ValueError("safetensors payload length mismatch")
+    return sizes
+
+
+def _local(directory, filename):
+    # A weight_map is data, not authority to open arbitrary paths or URLs.
+    if not isinstance(filename, str) or not filename or any(c in filename for c in "/\\:\0"):
+        raise ValueError("expected a local shard filename")
+    path = directory / filename
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("expected regular file beside index")
+    return path
+
+
+def tensor_metadata(index_path):
+    index = mapping(read_json(index_path), "index")
+    weights = mapping(index.get("weight_map"), "weight_map")
+    if not weights:
+        raise ValueError("empty weight_map")
+    metadata = mapping(index.get("metadata", {}), "metadata")
+    if "total_size" in metadata:
+        integer(metadata["total_size"], "total_size", 1)
+    directory = Path(index_path).parent
+
+    def sidecar(key):
+        if key in index or key in metadata:
+            values = index.get(key, metadata.get(key))
+            if isinstance(values, str):
+                if not values.endswith(".json"):
+                    raise ValueError("expected a JSON tensor sidecar")
+                values = read_json(_local(directory, values))
+        else:
+            path = _local(directory, key + ".json")
+            values = read_json(path) if path.exists() else {}
+        if mapping(values, key).keys() - weights.keys():
+            raise ValueError("sidecar contains unknown tensors")
+        return values
+
+    sizes = {k: integer(v, "tensor_bytes", 1) for k, v in sidecar("tensor_bytes").items()}
+    shapes = {k: elements(v) for k, v in sidecar("tensor_shapes").items()}
+    shards = {}
+    for name, filename in weights.items():
+        if not isinstance(filename, str):
+            raise ValueError("invalid shard name")
+        shards.setdefault(filename, []).append(name)
+    for filename, names in shards.items():
+        path = _local(directory, filename)
+        if path.suffix == ".safetensors" and path.exists():
+            header = _header(path)
+            for name in names:
+                if name not in header or sizes.get(name, header[name]) != header[name]:
+                    raise ValueError("index disagrees with safetensors header")
+                sizes[name] = header[name]
+    return weights, sizes, shapes
