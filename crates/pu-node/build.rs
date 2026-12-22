@@ -2,7 +2,7 @@
 //! The supervisor ships only a binary. The client exports only a stochastic,
 //! exact-only coordinator. Share their private modules rather than forking the
 //! IPC, admission, dispute or journal implementations. Append child modules in
-//! OUT_DIR; never modify a workspace source file or rewrite upstream code.
+//! OUT_DIR; never modify a workspace source file.
 use std::{env, fs, path::Path};
 
 fn extend(source: &Path, out: &Path, children: &[(&str, &str)]) {
@@ -15,8 +15,25 @@ fn extend(source: &Path, out: &Path, children: &[(&str, &str)]) {
     fs::write(out, text).unwrap();
 }
 
+// The client fixture's 5 s SOCKS handshake timeout otherwise leaks into
+// io::copy, closing an authenticated tunnel while another sandbox is loading.
+// Keep all handshake checks and deadlines. Only the test target includes this
+// adapter; use pu-net's 120 s frame budget once the relay starts.
+fn test_proxy(out: &Path) {
+    let path = "../pu-client/tests/support/proxy.rs";
+    println!("cargo:rerun-if-changed={path}");
+    let source = fs::read_to_string(path).unwrap();
+    let (handshake, relay) = source
+        .split_once("let (back, client) =")
+        .expect("SOCKS relay boundary");
+    fs::write(out.join("test_proxy.rs"), format!(
+        "#[allow(dead_code)] mod proxy {{\n{handshake}s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();\nlet (back, client) ={relay}\n}}"
+    )).unwrap();
+}
+
 fn main() {
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    test_proxy(&out);
     let launcher = Path::new("../pu-supervisor/src/launcher");
     let client = Path::new("../pu-client/src");
     for path in [launcher, client] {

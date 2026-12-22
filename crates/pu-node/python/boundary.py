@@ -1,10 +1,9 @@
 """Private client pipes only. No HF imports, external models or network I/O."""
 import json
-import os
 import struct
 import sys
-os.environ.update(OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
 sys.path.insert(0, sys.argv[1])
+from pu_worker.cpu import profile
 from pu_worker.model import read_weights, take_weight, rms
 import torch
 
@@ -25,7 +24,7 @@ def run(src, dst):
         tokenizer = Tokenizer.from_file(cfg['tokenizer'])
         tokenizer.no_padding()
         tokenizer.no_truncation()
-    dst.write(b'R')
+    dst.write(b'R' + profile())
     dst.flush()
     while op := src.read(1):
         if op == b'T' and cfg['tokenizer']:

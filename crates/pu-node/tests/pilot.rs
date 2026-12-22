@@ -58,6 +58,9 @@ fn live_tor_public_pilot() {
     assert_eq!(bytes, fs::read(work.join("report.json")).unwrap());
     let r: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(r["evidence_tag"], "MEASURED");
+    assert_eq!(r["complete"], true);
+    assert_eq!(r["control_aborts"], 0);
+    assert_eq!(r["n"], r["requested_trials"]);
     assert_eq!(r["separate_client_tor"], true);
     assert_eq!(r["greedy_match_rate"], 1.0);
     assert!(r["max_logit_linf"].as_f64().unwrap() <= 1e-4);
@@ -108,6 +111,12 @@ fn live_tor_public_pilot() {
     let p = &r["perturbation"];
     let draws = p["single_draw"]["n"].as_u64().unwrap();
     assert!(draws >= 8);
+    assert_eq!(draws, 3 + r["tokens_per_trial"].as_u64().unwrap());
+    assert_eq!(
+        p["multi_draw"]["observed_lengths"],
+        serde_json::json!([draws])
+    );
+    assert_eq!(p["multi_draw"]["draws_per_trial"], draws);
     let selected = p["selections"].as_u64().unwrap();
     assert_eq!(
         p["single_draw"]["selection_rate"],

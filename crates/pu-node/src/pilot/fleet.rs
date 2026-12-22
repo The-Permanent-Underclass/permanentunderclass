@@ -20,24 +20,8 @@ impl Host {
         )?;
         Ok(())
     }
-    fn children(&self) -> Fallible<Vec<Pid>> {
-        // PDEATHSIG tracks the watcher thread, not the thread-group leader.
-        let mut children = vec![];
-        for task in fs::read_dir(format!("/proc/{}/task", self.process.0.id()))? {
-            if let Ok(line) = fs::read_to_string(task?.path().join("children")) {
-                for id in line.split_whitespace() {
-                    children.push(Pid::from_raw(id.parse()?).ok_or("pid")?);
-                }
-            }
-        }
-        Ok(children)
-    }
     fn worker(&self) -> Fallible<Pid> {
-        let children = self.children()?;
-        if children.len() != 1 {
-            return Err("worker".into());
-        }
-        Ok(children[0])
+        procfs::worker(&self.process.0).map_err(|_| "worker".into())
     }
 }
 impl Drop for Host {
@@ -288,6 +272,13 @@ impl<'a> Fleet<'a> {
         for line in events.lines() {
             let event: Value = serde_json::from_str(&line?)?;
             let time = Instant::now();
+            if sample.aborted {
+                return Err("event after abort".into());
+            }
+            if event.get("probe").is_some() || event["control_aborted"] == true {
+                sample.observe(event)?;
+                continue;
+            }
             if event["detected"] == true {
                 if detected.is_some() || fault.is_none() {
                     return Err("unexpected failover".into());
@@ -320,7 +311,8 @@ impl<'a> Fleet<'a> {
                 }
             }
         }
-        if !proc.0.wait()?.success() {
+        let status = proc.0.wait()?;
+        if status.code() != Some(i32::from(sample.aborted)) {
             return Err("client".into());
         }
         if trial == Trial::SilentOutage {
@@ -340,7 +332,7 @@ impl<'a> Fleet<'a> {
         // the killed watcher. Include all live children, not just the victim.
         for host in &mut self.hosts {
             if host.process.0.try_wait()?.is_none() {
-                pids.extend(host.children()?);
+                pids.extend(procfs::children(&host.process.0)?);
             }
         }
         pids.sort_unstable_by_key(|pid| pid.as_raw_nonzero());
@@ -350,7 +342,9 @@ impl<'a> Fleet<'a> {
         loop {
             pids.retain(|pid| {
                 let _ = waitpid(Some(*pid), WaitOptions::NOHANG);
-                Path::new(&format!("/proc/{}", pid.as_raw_nonzero())).exists()
+                Path::new(&format!("/proc/{}", pid.as_raw_nonzero()))
+                    .try_exists()
+                    .unwrap_or(true)
             });
             if pids.is_empty() || Instant::now() >= until {
                 break;

@@ -141,8 +141,15 @@ fn manifest_preserves_wide_hybrid_mx_layout_and_separate_storage() {
     assert!(model.check_range(LayerRange::new(0, 1).unwrap()).is_err());
     assert_eq!(model.width, 60);
     assert_eq!(model.kv_layout().unwrap(), (vec![8], 32));
-    assert_eq!(model.class(first).weight_quant, WeightQuant::Mxfp8);
-    assert_eq!(model.class(second).weight_quant, WeightQuant::Mxfp4);
+    let cpu = model::CpuProfile([1; 16]);
+    assert_eq!(model.class(first, cpu).weight_quant, WeightQuant::Mxfp8);
+    assert_eq!(model.class(second, cpu).weight_quant, WeightQuant::Mxfp4);
+    let mut other = cpu;
+    other.0[15] ^= 1;
+    assert_ne!(
+        cpu.class_id(model.class(first, cpu)),
+        other.class_id(model.class(first, other))
+    );
     let layout = client::Local::layout(&model, 64).unwrap();
     assert_eq!(layout.embedding.width, 60);
     assert_eq!(layout.layers[3].output.router.unwrap().top_k, 32);
@@ -219,10 +226,23 @@ fn sandboxed_mixed_mx_layer_preserves_all_32_actual_expert_picks() {
     };
     let model = model::Model::load(&args.common).unwrap();
     let assignment = worker::Assignment::prepare(&args, &model).unwrap();
-    let mut process = assignment
+    let (mut process, cpu) = assignment
         .launch_unless_stopped(&std::sync::atomic::AtomicBool::new(false))
         .unwrap()
         .unwrap();
+    let probe = Command::new("python3")
+        .args([
+            "-IBc",
+            concat!(
+                include_str!("../python/cpu.py"),
+                "\nimport sys; sys.stdout.buffer.write(profile())"
+            ),
+        ])
+        .env_remove("ATEN_CPU_CAPABILITY")
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    assert_eq!(cpu.0.as_slice(), probe.stdout);
     let m = SessionMeta {
         deadline_ms: worker::now() + Duration::from_secs(10).as_millis() as u64,
         ..meta()

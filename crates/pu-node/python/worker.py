@@ -6,7 +6,6 @@ from pathlib import Path
 import socket
 import sys
 
-os.environ.update(OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
 sys.path.extend((str(Path(__file__).parent), sys.argv[1]))
 root = Path(sys.argv[2])
 
@@ -27,6 +26,7 @@ except OSError as exc:
 else:
     raise RuntimeError
 
+from pu_worker.cpu import profile
 from pu_worker import worker, wire, model
 import torch
 
@@ -42,6 +42,12 @@ class Routing(torch.overrides.TorchFunctionMode):
 
 class Span(worker.Worker):
     def dispatch(self, version, op, request):
+        # Local Opcode::Hello is distinct from the LoadStage commitment echo.
+        if op == 1:
+            if (version != wire.OPSET_VERSION or request.kind != wire.HELLO
+                    or request.value != bytes(16) or self.stage is None):
+                return worker.reject(wire.ERR_INVALID)
+            return wire.Frame(wire.HELLO, value=profile())
         if op == wire.LOAD:
             reply = super().dispatch(version, op, request)
             if reply.kind == wire.HELLO:

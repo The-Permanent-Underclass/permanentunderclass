@@ -38,7 +38,25 @@ struct Stage {
 }
 
 impl RoutePlan {
-    fn admit(self, model: &Model, client: PeerId) -> Fallible<Vec<StagePool>> {
+    // Reject non-onion input before starting even the local interpreter.
+    fn check_addresses(&self) -> Fallible<()> {
+        for stage in &self.stages {
+            for peer in std::iter::once(&stage.primary)
+                .chain(&stage.checker)
+                .chain(&stage.standbys)
+            {
+                peer.onion.parse::<OnionV3Addr>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn admit(
+        self,
+        model: &Model,
+        client: PeerId,
+        cpu: model::CpuProfile,
+    ) -> Fallible<Vec<StagePool>> {
         let mut pools = Vec::new();
         let mut start = 0;
         for s in self.stages {
@@ -49,15 +67,18 @@ impl RoutePlan {
             }
             let span = &model.manifest.per_layer_stats[r.start as usize..r.end as usize];
             let storage_bytes = span.iter().map(|s| s.total_bytes).sum();
-            let class = model.class(r);
+            let class = model.class(r, cpu);
+            let class_id = cpu.class_id(class);
             let pin = |d: PeerDescriptor| -> Fallible<Donor> {
                 let address: OnionV3Addr = d.onion.parse()?;
                 if peer_key(&d.ed25519_pubkey)? != address.ed25519_pubkey()
                     || d.stage_range != r
-                    || d.arith_class_id != hex::encode(class.class_id())
                     || d.model_digest != hex::encode(model.digest)
                 {
                     return Err("pin".into());
+                }
+                if d.arith_class_id != class_id {
+                    return Err("ARITH_CLASS_MISMATCH".into());
                 }
                 let donor = Donor {
                     address,
@@ -102,7 +123,7 @@ pub(crate) struct Local<'a> {
     prompt: Vec<u32>,
 }
 impl<'a> Local<'a> {
-    fn load(args: &Client, model: &'a Model) -> Fallible<Self> {
+    fn load(args: &Client, model: &'a Model, boundary: model::Boundary) -> Fallible<Self> {
         let file = args
             .prompt_file
             .as_ref()
@@ -111,7 +132,6 @@ impl<'a> Local<'a> {
             .map(String::from_utf8)
             .transpose()?;
         let prompt = args.prompt_ids.as_ref().or(file.as_ref()).ok_or("prompt")?;
-        let boundary = model::Boundary::start(args, model)?;
         let context = boundary.context;
         let layout = Self::layout(model, context)?;
         let mut local = Self {
@@ -253,12 +273,7 @@ impl Driver<'_> {
             phase.transition(Committed)?;
             self.audit
                 .measurement
-                .reveal(
-                    token,
-                    &logits,
-                    journal.snapshot(),
-                    &self.audit.policy.counts,
-                )
+                .reveal(token, &logits, journal.snapshot())
                 .map_err(|_| ClientError::Runtime)?;
             phase.transition(Reconciled)?;
             if pos + 1 == limit {
@@ -275,9 +290,9 @@ impl Driver<'_> {
                 Ok(()) => return Ok(()),
                 Err(e) => e,
             };
-            if !matches!(fault, Fault::Local(_)) {
-                self.audit.measurement.detected()?;
-            }
+            self.audit
+                .measurement
+                .failed_attempt(matches!(fault, Fault::Local(_)))?;
             let failed = match fault {
                 Fault::Peer(id) => id,
                 Fault::Dispute(dispute) => loop {
@@ -354,9 +369,15 @@ pub fn run(args: Client) -> Fallible<()> {
     let plan: RoutePlan = serde_json::from_slice(&model::bounded(&args.route_plan, 1 << 20)?)?;
     let model = Model::load(&args.common)?;
     let identity = NodeIdentity::load(&args.common.identity_key)?;
-    let pools = plan.admit(&model, identity.peer_id())?;
-    let policy = Policy::new(args.verify_mode, args.spot_prob, pools.len().try_into()?)?;
-    let local = Local::load(&args, &model)?;
+    plan.check_addresses()?;
+    let policy = Policy::new(
+        args.verify_mode,
+        args.spot_prob,
+        plan.stages.len().try_into()?,
+    )?;
+    let (boundary, cpu) = model::Boundary::start(&args, &model)?;
+    let pools = plan.admit(&model, identity.peer_id(), cpu)?;
+    let local = Local::load(&args, &model, boundary)?;
     local.layout.validate(&pools)?;
     let measurement = Measurement::new(args.pilot_trial, &local.prompt, &model)?;
     let Some(mut journal) = journal(&args, &local)? else {

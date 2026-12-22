@@ -1,7 +1,7 @@
 use crate::{
     journal::Snapshot,
     model::{Boundary, Model},
-    verify::Counts,
+    verify::Probe,
     Fallible, Pilot,
 };
 use clap::ValueEnum;
@@ -17,6 +17,7 @@ use std::{
 };
 
 mod fleet;
+mod procfs;
 mod report;
 
 const PROMPT: [u32; 3] = [17, 83, 152];
@@ -107,19 +108,23 @@ impl Measurement {
         self.tested += 1;
         Ok(())
     }
-    pub fn detected(&self) -> Fallible<()> {
-        if self.trial.is_some() {
+    pub fn observe(&self, probe: Probe) -> Fallible<()> {
+        let event = json!({"probe":probe,"inverted":self.recovered,"tested":self.tested});
+        writeln!(io::stdout().lock(), "{event}")?;
+        Ok(())
+    }
+    pub fn failed_attempt(&self, local: bool) -> Fallible<()> {
+        if self.trial == Some(Trial::Control) {
+            // Already cancelled. A replay is not a new independent observation.
+            writeln!(io::stdout().lock(), "{{\"control_aborted\":true}}")?;
+            return Err("control aborted".into());
+        }
+        if self.trial.is_some() && !local {
             writeln!(io::stdout().lock(), "{{\"detected\":true}}")?;
         }
         Ok(())
     }
-    pub fn reveal(
-        &self,
-        token: u32,
-        logits: &[f32],
-        snapshot: &Snapshot,
-        counts: &Counts,
-    ) -> Fallible<()> {
+    pub fn reveal(&self, token: u32, logits: &[f32], snapshot: &Snapshot) -> Fallible<()> {
         if self.trial.is_none() {
             writeln!(io::stdout().lock(), "{token}")?;
         } else {
@@ -133,7 +138,7 @@ impl Measurement {
                 .zip(logits)
                 .map(|(x, y)| (x - y).abs())
                 .fold(0f32, f32::max);
-            let event = json!({"token":token,"cursor":cursor,"linf":linf,"inverted":self.recovered,"tested":self.tested,"counts":counts,"injected":self.injected});
+            let event = json!({"token":token,"cursor":cursor,"linf":linf,"injected":self.injected});
             writeln!(io::stdout().lock(), "{event}")?;
             if cursor == FAULT_AT && self.trial != Some(Trial::Control) {
                 io::stdin().read_exact(&mut [0])?;
@@ -237,7 +242,14 @@ pub fn run(args: Pilot) -> Fallible<()> {
     let mut results = Vec::new();
     for _ in 0..args.trials {
         for (trial, _) in ARMS {
-            results.push(fleet.measure(trial, &reference)?);
+            let sample = fleet.measure(trial, &reference)?;
+            let aborted = sample.aborted;
+            results.push(sample);
+            if aborted {
+                drop(fleet);
+                report::write(&args, &root, &reference, &results)?;
+                return Err("control aborted".into());
+            }
         }
     }
     drop(fleet);

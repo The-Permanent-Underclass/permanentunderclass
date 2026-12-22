@@ -156,9 +156,17 @@ impl Audit {
                                 if self.measurement.trial == Some(Trial::Control) {
                                     let fault = (stage == crate::pilot::TARGET)
                                         .then(|| perturbed(left.cut));
-                                    self.policy
+                                    // Persist the paired verdict on the private pilot pipe
+                                    // before the production gate can abort this row.
+                                    if let Some(probe) = self
+                                        .policy
                                         .probe(stage, &left, &right, fault.as_ref())
-                                        .map_err(|_| ClientError::Runtime)?;
+                                        .map_err(|_| ClientError::Runtime)?
+                                    {
+                                        self.measurement
+                                            .observe(probe)
+                                            .map_err(|_| ClientError::Runtime)?;
+                                    }
                                 }
                                 if self.measurement.inject(stage, pos) {
                                     modified = perturbed(left.cut);

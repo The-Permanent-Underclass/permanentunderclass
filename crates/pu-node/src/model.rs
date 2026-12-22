@@ -28,6 +28,19 @@ pub fn bounded(path: &Path, limit: u64) -> Fallible<Vec<u8>> {
     Ok(result)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CpuProfile(pub [u8; 16]);
+
+impl CpuProfile {
+    pub fn class_id(self, class: ArithmeticClass) -> String {
+        // pu-verify has a 32-bit flags field. Pin the entire worker fingerprint
+        // at admission, not just the selector used by the in-process verifier.
+        let mut h = blake3::Hasher::new_derive_key("pu-node CPU arithmetic class v1");
+        h.update(&class.class_id()).update(&self.0);
+        h.finalize().to_hex().to_string()
+    }
+}
+
 pub struct Model {
     pub store: PathBuf,
     pub config: PathBuf,
@@ -104,7 +117,7 @@ impl Model {
             0
         }
     }
-    pub fn class(&self, range: LayerRange) -> ArithmeticClass {
+    pub fn class(&self, range: LayerRange, cpu: CpuProfile) -> ArithmeticClass {
         let mut quant = WeightQuant::None;
         for shard in &self.manifest.shards {
             if shard.layer_range.is_some_and(|r| range.contains(r.start)) {
@@ -126,7 +139,7 @@ impl Model {
             dtype: DType::FP32,
             weight_quant: quant,
             kernel_abi_version: 1,
-            deterministic_flags: 1,
+            deterministic_flags: u32::from_le_bytes(cpu.0.first_chunk::<4>().copied().unwrap()),
         }
     }
 }
@@ -173,7 +186,7 @@ impl Drop for Boundary {
     }
 }
 impl Boundary {
-    pub fn start(args: &crate::Client, model: &Model) -> Fallible<Self> {
+    pub fn start(args: &crate::Client, model: &Model) -> Fallible<(Self, CpuProfile)> {
         let (context, eps) = worker::settings(model)?;
         if !eps.is_finite() || eps <= 0.0 {
             return Err("boundary".into());
@@ -225,7 +238,8 @@ impl Boundary {
         if this.read(1)? != b"R" {
             return Err("boundary".into());
         }
-        Ok(this)
+        let cpu = CpuProfile(this.read(16)?.try_into().map_err(|_| "profile")?);
+        Ok((this, cpu))
     }
     pub fn tokenize(&mut self, prompt: &str) -> Fallible<Vec<u32>> {
         if prompt.len() > 1 << 20 {

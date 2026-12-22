@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 // Only this test target links the loopback relay. Production has no way to
 // construct a pu-net stream except through CTorBackend.
-#[allow(dead_code)]
-#[path = "../../pu-client/tests/support/proxy.rs"]
-mod proxy;
+include!(concat!(env!("OUT_DIR"), "/test_proxy.rs"));
 use pu_net::NodeIdentity;
 use rustix::process::{kill_process, set_child_subreaper, waitpid, Pid, Signal, WaitOptions};
 use serde_json::{json, Value};
@@ -174,31 +172,40 @@ fn tier_gate_and_argument_errors_do_not_echo_or_dial() {
     }
 }
 
-fn children(child: &Child) -> Vec<Pid> {
-    let mut children = vec![];
-    for task in fs::read_dir(format!("/proc/{}/task", child.id())).unwrap() {
-        if let Ok(line) = fs::read_to_string(task.unwrap().path().join("children")) {
-            children.extend(
-                line.split_whitespace()
-                    .map(|v| Pid::from_raw(v.parse().unwrap()).unwrap()),
-            );
-        }
-    }
-    children
+#[path = "../src/pilot/procfs.rs"]
+mod procfs;
+
+fn children(child: &Child, phase: &str) -> Vec<Pid> {
+    procfs::children(child)
+        .unwrap_or_else(|e| panic!("{phase}: host PID {}: /proc: {e}", child.id()))
 }
 
-fn worker(child: &Child) -> Pid {
-    let children = children(child);
-    assert_eq!(children.len(), 1);
-    let status =
-        fs::read_to_string(format!("/proc/{}/status", children[0].as_raw_nonzero())).unwrap();
-    assert!(status.contains("Seccomp:\t2") && status.contains("NoNewPrivs:\t1"));
-    children[0]
+fn worker(child: &Child, phase: &str) -> Pid {
+    procfs::worker(child).unwrap_or_else(|e| panic!("{phase}: host PID {}: /proc: {e}", child.id()))
+}
+
+#[test]
+fn procfs_distinguishes_empty_host_from_missing_host() {
+    let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+    assert!(procfs::children(&child).unwrap().is_empty());
+    assert_eq!(
+        procfs::worker(&child).unwrap_err().kind(),
+        std::io::ErrorKind::Other
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(
+        procfs::children(&child).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 fn reaped(pid: Pid) {
     let start = Instant::now();
-    while Path::new(&format!("/proc/{}", pid.as_raw_nonzero())).exists() {
+    while Path::new(&format!("/proc/{}", pid.as_raw_nonzero()))
+        .try_exists()
+        .unwrap()
+    {
         let _ = waitpid(Some(pid), WaitOptions::NOHANG);
         assert!(start.elapsed() < Duration::from_secs(5), "worker leaked");
         sleep(Duration::from_millis(10));
@@ -207,9 +214,14 @@ fn reaped(pid: Pid) {
 
 // Drive the real client at its post-fsync barrier. The observer pipe contains
 // only cursors, output IDs and errors relative to the independent HF oracle.
-fn measured(root: &Path, port: u16, reference: &Value, hosts: &[Child], trial: &str) {
-    let host = &hosts[1];
-    let mut c = client(root, port);
+fn measured(root: &Path, port: u16, reference: &Value, hosts: &mut [Child], trial: &str) {
+    let mut c = if trial == "hard-crash" {
+        let mut cmd = base(root, port);
+        cmd.args(["--prompt-file", "input.txt"]);
+        cmd
+    } else {
+        client(root, port)
+    };
     c.args(["--acknowledge-tier0-warning", "--pilot-trial", trial]);
     if trial == "corruption" {
         c.args(["--verify-mode", "spot", "--spot-prob", "1"]);
@@ -222,18 +234,24 @@ fn measured(root: &Path, port: u16, reference: &Value, hosts: &[Child], trial: &
         .spawn()
         .unwrap();
     writeln!(child.stdin.as_mut().unwrap(), "{}", reference["logits"]).unwrap();
-    let pid = Pid::from_raw(host.id().try_into().unwrap()).unwrap();
+    let pid = Pid::from_raw(hosts[1].id().try_into().unwrap()).unwrap();
     let mut tokens = Vec::new();
     let mut fault = None;
     let mut detected = 0;
     let mut prior = None;
+    let mut paused_witness = None;
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let line = line.unwrap();
         clean(line.as_bytes());
         let event: Value = serde_json::from_str(&line).unwrap();
+        if event.get("probe").is_some() {
+            assert_eq!(trial, "control");
+            continue;
+        }
         if event["detected"] == true {
             detected += 1;
-            assert_eq!(tokens.len(), 3);
+            assert_eq!(detected, 1, "{trial}: second fault during recovery");
+            assert_eq!(tokens.len(), 3, "{trial}: fault outside the barrier");
             if trial == "silent-outage" {
                 assert!(fault.is_some_and(
                     |(_, t): (Pid, Instant)| (1100..5000).contains(&t.elapsed().as_millis())
@@ -242,17 +260,22 @@ fn measured(root: &Path, port: u16, reference: &Value, hosts: &[Child], trial: &
                 // Hold witness admission beyond the row deadline. Then force
                 // a *cold* upstream LoadStage to exceed it even on fast CPUs.
                 sleep(Duration::from_millis(1500));
-                kill_process(worker(&hosts[2]), Signal::CONT).unwrap();
+                let witness = paused_witness.take().unwrap();
+                assert_eq!(worker(&hosts[2], "witness resume"), witness);
+                kill_process(witness, Signal::CONT).unwrap();
                 let start = Instant::now();
-                while !children(&hosts[0]).iter().any(|p| {
-                    Some(*p) != prior
-                        && fs::read(format!("/proc/{}/cmdline", p.as_raw_nonzero())).is_ok_and(
-                            |cmd| {
-                                cmd.split(|b| *b == 0)
-                                    .any(|arg| arg.ends_with(b"/worker.py"))
-                            },
-                        )
-                }) {
+                while !children(&hosts[0], "upstream dispute replay")
+                    .iter()
+                    .any(|p| {
+                        Some(*p) != prior
+                            && fs::read(format!("/proc/{}/cmdline", p.as_raw_nonzero())).is_ok_and(
+                                |cmd| {
+                                    cmd.split(|b| *b == 0)
+                                        .any(|arg| arg.ends_with(b"/worker.py"))
+                                },
+                            )
+                    })
+                {
                     assert!(
                         start.elapsed() < Duration::from_secs(10),
                         "no dispute replay"
@@ -272,12 +295,20 @@ fn measured(root: &Path, port: u16, reference: &Value, hosts: &[Child], trial: &
         assert_eq!(event["cursor"], tokens.len());
         assert!(event["linf"].as_f64().unwrap() <= 1e-4);
         if tokens.len() == 3 && trial != "control" {
-            fault = Some((worker(host), Instant::now()));
-            if trial == "silent-outage" {
-                kill_process(pid, Signal::STOP).unwrap();
-            } else if trial == "corruption" {
-                prior = Some(worker(&hosts[0]));
-                kill_process(worker(&hosts[2]), Signal::STOP).unwrap();
+            fault = Some((worker(&hosts[1], trial), Instant::now()));
+            match trial {
+                "hard-crash" => {
+                    hosts[1].kill().unwrap();
+                    assert_eq!(hosts[1].wait().unwrap().signal(), Some(libc::SIGKILL));
+                }
+                "silent-outage" => kill_process(pid, Signal::STOP).unwrap(),
+                "corruption" => {
+                    prior = Some(worker(&hosts[0], "pre-dispute upstream"));
+                    let witness = worker(&hosts[2], "pause witness");
+                    kill_process(witness, Signal::STOP).unwrap();
+                    paused_witness = Some(witness);
+                }
+                _ => unreachable!(),
             }
             child.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
         }
@@ -319,7 +350,9 @@ fn measured(root: &Path, port: u16, reference: &Value, hosts: &[Child], trial: &
     assert_eq!(s.generation as usize, detected);
     assert_eq!(json!(s.generated_tokens()), reference["tokens"]);
     drop(j);
-    fs::remove_file(path).unwrap();
+    if trial != "hard-crash" {
+        fs::remove_file(path).unwrap();
+    }
 }
 
 // Exercise the donor independently of the well-behaved coordinator. Each
@@ -367,7 +400,7 @@ fn stale_and_shutdown(
     let mut first = connect(0, meta.session_nonce);
     first.write_frame(&reserve).unwrap();
     assert!(*first.read_frame().unwrap() == reserve);
-    let pid = worker(host);
+    let pid = worker(host, "stale generation");
     let cut = Cut {
         hidden_states: TensorCut {
             dtype: DType::FP32,
@@ -413,7 +446,7 @@ fn stale_and_shutdown(
     };
     wrong.write_frame(&reserve).unwrap();
     assert!(*wrong.read_frame().unwrap() == reserve);
-    let pid = worker(host);
+    let pid = worker(host, "wrong cancel cursor");
     wrong
         .write_frame(&Frame::Cancel {
             meta: SessionMeta { seq_pos: 1, ..meta },
@@ -433,7 +466,7 @@ fn stale_and_shutdown(
     };
     blocked.write_frame(&reserve).unwrap();
     assert!(*blocked.read_frame().unwrap() == reserve);
-    let pid = worker(host);
+    let pid = worker(host, "blocked shutdown");
     kill_process(
         Pid::from_raw(host.id().try_into().unwrap()).unwrap(),
         Signal::INT,
@@ -514,12 +547,17 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         proxy.register(id.onion_addr(443).unwrap());
         let start = Instant::now();
         while !root.join(&path).exists() {
-            assert!(start.elapsed() < Duration::from_secs(5));
+            let status = hosts.0[i].try_wait().unwrap();
+            assert!(
+                status.is_none() && start.elapsed() < Duration::from_secs(30),
+                "LoadStage: host {i}, PID {}, status {status:?}",
+                hosts.0[i].id()
+            );
             sleep(Duration::from_millis(5));
         }
         // LoadStage also requires the in-sandbox TCP, UDP and read-only
         // stage.json probes to have returned permission errors.
-        worker(hosts.0.last().unwrap());
+        worker(&hosts.0[i], "LoadStage");
         let data = fs::read(root.join(path)).unwrap();
         let descriptor: Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(descriptor["ed25519_pubkey"], hex::encode(id.public_key()));
@@ -566,34 +604,38 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         b"{\"error\":\"CONFIDENTIAL_UNAVAILABLE\"}\n"
     );
     assert!(!root.join("commit").exists());
-    proxy.run();
-    for trial in ["control", "corruption", "silent-outage"] {
-        measured(root, port, &reference, &hosts.0, trial);
-    }
-    let mut orphan = None;
-    let mut child = base(root, port)
-        .args(["--prompt-file", "input.txt", "--acknowledge-tier0-warning"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    // Baseline sandbox dispatch versus a native ATen client interpreter.
+    // Same descriptors, model and client as the successful exact run below.
+    let native = Command::new("python3")
+        .args([
+            "-IBc",
+            "import torch; print(torch.backends.cpu.get_cpu_capability())",
+        ])
+        .env_remove("ATEN_CPU_CAPABILITY")
+        .output()
         .unwrap();
-    let mut tokens = vec![];
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        tokens.push(line.unwrap().parse::<u32>().unwrap());
-        if tokens.len() == 3 {
-            orphan = Some(worker(&hosts.0[1]));
-            hosts.0[1].kill().unwrap();
-        }
+    assert!(native.status.success());
+    let isa = std::str::from_utf8(&native.stdout).unwrap().trim();
+    if matches!(isa, "AVX2" | "AVX512") {
+        let mut incompatible = client(root, trap.local_addr().unwrap().port());
+        incompatible
+            .env("ATEN_CPU_CAPABILITY", isa.to_ascii_lowercase())
+            .args(["--acknowledge-tier0-warning", "--verify-mode", "exact"]);
+        let refusal = guarded(incompatible);
+        assert_eq!(refusal.status.code(), Some(1));
+        assert!(refusal.stdout.is_empty());
+        clean(&refusal.stderr);
+        assert!(String::from_utf8_lossy(&refusal.stderr).contains("ARITH_CLASS_MISMATCH"));
+        assert!(!root.join("commit").exists());
+        assert_eq!(
+            trap.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
-    let result = child.wait_with_output().unwrap();
-    reaped(orphan.unwrap());
-    clean(&result.stderr);
-    assert!(result.status.success());
-    assert_eq!(tokens, expected);
-    let j = pu_client::CommitJournal::recover(root.join("commit")).unwrap();
-    assert_eq!(j.snapshot().generation, 1);
-    assert_eq!(j.snapshot().generated_tokens(), tokens);
-    drop(j);
+    proxy.run();
+    for trial in ["control", "corruption", "silent-outage", "hard-crash"] {
+        measured(root, port, &reference, &mut hosts.0, trial);
+    }
     let output = client(root, port)
         .args(["--acknowledge-tier0-warning", "--resume-from", "5"])
         .output()

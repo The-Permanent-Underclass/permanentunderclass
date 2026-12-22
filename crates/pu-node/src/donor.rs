@@ -79,7 +79,10 @@ pub fn run(args: DonorArgs) -> Fallible<()> {
     let backend = CTorBackend::from_cookie_file(config, &args.tor_cookie)?;
     let assignment = worker::Assignment::prepare(&args, &model)?;
     let (context, _) = worker::settings(&model)?;
-    let mut warm = assignment.launch_unless_stopped(&stop)?;
+    let Some((worker, cpu)) = assignment.launch_unless_stopped(&stop)? else {
+        return Ok(());
+    };
+    let mut warm = Some(worker);
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -88,7 +91,7 @@ pub fn run(args: DonorArgs) -> Fallible<()> {
         onion: listener.address().to_string(),
         ed25519_pubkey: hex::encode(identity.public_key()),
         stage_range: range,
-        arith_class_id: hex::encode(model.class(range).class_id()),
+        arith_class_id: cpu.class_id(model.class(range, cpu)),
         model_digest: hex::encode(model.digest),
         max_rss_bytes: args.max_rss_bytes,
     };
@@ -119,7 +122,8 @@ pub fn run(args: DonorArgs) -> Fallible<()> {
         let mut worker = match warm.take() {
             Some(w) if w.supervisor().active_reservations() > 0 => w,
             _ => match assignment.launch_unless_stopped(&stop)? {
-                Some(worker) => worker,
+                Some((worker, actual)) if actual == cpu => worker,
+                Some(_) => return Err("profile".into()),
                 None => break,
             },
         };

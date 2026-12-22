@@ -8,7 +8,10 @@ pub(crate) use super::{
     plan::span::{settings, snapshot},
     session::now,
 };
-use crate::{model::Model, DonorArgs, Fallible};
+use crate::{
+    model::{CpuProfile, Model},
+    DonorArgs, Fallible,
+};
 use pu_proto::{Cut, DType, Frame, SessionMeta, SessionQuota, TensorCut};
 use pu_sandbox::{Opcode, PythonRuntime, SandboxConfig, SandboxedWorker};
 use pu_shards::LayerRange;
@@ -36,6 +39,7 @@ pub(crate) fn package(dir: &Path) -> Fallible<PathBuf> {
     fs::create_dir(&pkg)?;
     for (file, source) in [
         ("__init__.py", ""),
+        ("cpu.py", include_str!("../python/cpu.py")),
         (
             "worker.py",
             include_str!("../../../python/pu_worker/worker.py"),
@@ -97,7 +101,7 @@ impl Assignment {
             site_packages: Path::new(packages).canonicalize()?,
         });
         config.ro_shard_dirs.push(weights);
-        config.allowed_opcodes = OPS;
+        config.allowed_opcodes = OPS.with(Opcode::Hello);
         config.max_rss_bytes = args.max_rss_bytes;
         config.max_wall_ms = args.max_wall_ms;
         Ok(Self {
@@ -107,7 +111,10 @@ impl Assignment {
         })
     }
 
-    pub fn launch_unless_stopped(&self, stop: &AtomicBool) -> Fallible<Option<SandboxedWorker>> {
+    pub fn launch_unless_stopped(
+        &self,
+        stop: &AtomicBool,
+    ) -> Fallible<Option<(SandboxedWorker, CpuProfile)>> {
         if stop.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -119,8 +126,8 @@ impl Assignment {
         // A signal can arrive during a cold LoadStage, before a peer stream
         // exists. Interrupt the IPC rather than waiting for its 30 s deadline.
         let kill = worker.cancellation();
-        let loaded = thread::scope(|scope| {
-            let task = scope.spawn(|| {
+        let profile = thread::scope(|scope| {
+            let task = scope.spawn(|| -> Option<CpuProfile> {
                 echo(
                     &mut worker,
                     Opcode::LoadStage,
@@ -128,7 +135,14 @@ impl Assignment {
                         nonce: self.stage.commitment,
                     },
                 )
-                .is_ok()
+                .ok()?;
+                let quota = SessionQuota::new(16);
+                let request = Frame::Hello { nonce: [0; 16] };
+                let reply = exchange(&mut worker, Opcode::Hello, &request, &quota).ok()?;
+                match *reply {
+                    Frame::Hello { nonce } if nonce != [0; 16] => Some(CpuProfile(nonce)),
+                    _ => None,
+                }
             });
             while !task.is_finished() {
                 if stop.load(Ordering::Acquire) {
@@ -137,15 +151,12 @@ impl Assignment {
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            task.join().unwrap_or(false)
+            task.join().ok().flatten()
         });
         if stop.load(Ordering::Acquire) {
             return Ok(None);
         }
-        if !loaded {
-            return Err("exchange".into());
-        }
-        Ok(Some(worker))
+        Ok(Some((worker, profile.ok_or("exchange")?)))
     }
 }
 

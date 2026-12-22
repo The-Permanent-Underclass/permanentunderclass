@@ -76,20 +76,20 @@ pub fn valid(model: &Model, cut: &Cut, meta: SessionMeta) -> bool {
             .all(|b| f32::from_le_bytes(*b).is_finite())
 }
 
-#[derive(Default, Serialize, serde::Deserialize)]
-pub struct Counts {
-    pub draws: u64,
-    pub selections: u64,
-    pub detected: u64,
-    pub clean: u64,
-    pub false_alarms: u64,
+/// One completed shadow draw. `None` means the draw missed the target,
+/// not that the verifier failed to detect a selected perturbation.
+#[derive(Serialize, serde::Deserialize)]
+pub struct Probe {
+    pub position: u32,
+    pub stage: u16,
+    pub clean_alarm: bool,
+    pub detection: Option<bool>,
 }
 
 pub struct Policy {
     spot: Option<SpotCheckPolicy>,
     secret: [u8; 32],
     experiment: SpotCheckPolicy,
-    pub counts: Counts,
 }
 impl Policy {
     pub fn new(mode: Mode, p: f64, stages: u16) -> Fallible<Self> {
@@ -98,7 +98,6 @@ impl Policy {
             spot: (mode == Mode::Spot).then_some(policy),
             secret: random()?,
             experiment: SpotCheckPolicy::wave(stages, 1)?,
-            counts: Counts::default(),
         })
     }
     // Every checker maintains its own cache, even on unselected positions.
@@ -150,28 +149,39 @@ impl Policy {
     // Matched clean/fault arms on the same real cut. Exactly one random
     // stage per wave, one fixed target. Never send the probe downstream.
     pub fn probe(
-        &mut self,
+        &self,
         stage: u16,
         a: &StepEvidence,
         b: &StepEvidence,
         fault: Option<&Cut>,
-    ) -> Fallible<()> {
-        // The caller injected the fault before the draw. Count unselected
-        // injections in the selection denominator, never in conditional TPR.
-        self.counts.draws += u64::from(fault.is_some());
+    ) -> Fallible<Option<Probe>> {
         if !self
             .experiment
             .select_step(&self.secret, a.meta.seq_pos.into(), stage)
         {
-            return Ok(());
+            return Ok(None);
         }
-        self.counts.clean += 1;
-        self.counts.false_alarms += u64::from(!self.compare(a, b)?);
-        if let Some(cut) = fault {
-            self.counts.selections += 1;
-            self.counts.detected += u64::from(!self.compare(&StepEvidence { cut, ..*a }, b)?);
-        }
-        Ok(())
+        self.compare_draw(stage, a, b, fault).map(Some)
+    }
+
+    pub fn compare_draw(
+        &self,
+        stage: u16,
+        a: &StepEvidence,
+        b: &StepEvidence,
+        fault: Option<&Cut>,
+    ) -> Fallible<Probe> {
+        let clean_alarm = !self.compare(a, b)?;
+        let detection = match fault {
+            Some(cut) => Some(!self.compare(&StepEvidence { cut, ..*a }, b)?),
+            None => None,
+        };
+        Ok(Probe {
+            position: a.meta.seq_pos,
+            stage,
+            clean_alarm,
+            detection,
+        })
     }
 }
 
