@@ -82,14 +82,16 @@ impl Peers {
         })
     }
 
-    fn serve(
+    fn serve_at(
         &self,
         root: &Path,
         donor: &Value,
         checker: bool,
         local: bool,
         generation: u32,
+        fault: (u32, bool),
     ) -> SessionMeta {
+        let (fault_pos, fault_first) = fault;
         let listener = if generation == 0 {
             &self.faulty
         } else {
@@ -113,7 +115,10 @@ impl Peers {
             let state = journal.snapshot();
             assert_eq!(state.generation, 1);
             assert_eq!(state.attempt_id, meta.attempt_id);
-            assert_eq!(state.generated_tokens().len(), 3);
+            assert_eq!(
+                state.generated_tokens().len(),
+                fault_pos.saturating_sub(3) as usize
+            );
             assert_eq!(state.banned_peers, [self.faulty_id]);
         }
         let address: OnionV3Addr = donor["onion"].as_str().unwrap().parse().unwrap();
@@ -137,7 +142,7 @@ impl Peers {
         link.write_frame(&worker.read_frame().unwrap()).unwrap();
         let end = donor["stage_range"]["end"].as_u64().unwrap() as u16;
         let rows = if generation == 0 {
-            FAULT_POS + 1
+            fault_pos + 1
         } else {
             max_tokens
         };
@@ -152,7 +157,14 @@ impl Peers {
             drop(request);
             for layer in meta.stage_id..end {
                 let reply = worker.read_frame().unwrap();
-                if generation == 0 && pos == FAULT_POS && layer + 1 == end {
+                let faulty = generation == 0
+                    && pos == fault_pos
+                    && if fault_first {
+                        layer == meta.stage_id
+                    } else {
+                        layer + 1 == end
+                    };
+                if faulty {
                     let changed = match &*reply {
                         Frame::ForwardResp { meta, cut } => Frame::ForwardResp {
                             meta: *meta,
@@ -174,6 +186,17 @@ impl Peers {
         assert!(matches!(*cancel, Frame::Cancel { meta } if meta.seq_pos == rows));
         worker.write_frame(&cancel).unwrap();
         meta
+    }
+
+    fn serve(
+        &self,
+        root: &Path,
+        donor: &Value,
+        checker: bool,
+        local: bool,
+        generation: u32,
+    ) -> SessionMeta {
+        self.serve_at(root, donor, checker, local, generation, (FAULT_POS, false))
     }
 
     pub fn exercise(self: Arc<Self>, root: &Path, port: u16, plan: &Value, expected: &[u32]) {
@@ -237,5 +260,57 @@ impl Peers {
             drop(journal);
             fs::remove_file(path).unwrap();
         }
+    }
+
+    pub fn exercise_unselected_early(
+        self: Arc<Self>,
+        root: &Path,
+        port: u16,
+        backing: &Value,
+        expected: &[u32],
+    ) {
+        let mut d = backing.clone();
+        d["onion"] = json!(self.faulty.address().to_string());
+        d["ed25519_pubkey"] = json!(hex::encode(self.faulty.address().ed25519_pubkey()));
+        let mut spare = backing.clone();
+        spare["onion"] = json!(self.standby.address().to_string());
+        spare["ed25519_pubkey"] = json!(hex::encode(self.standby.address().ed25519_pubkey()));
+        let route = json!({"stages":[{"primary":d,"standbys":[spare]}]});
+        fs::write(root.join("route.json"), route.to_string()).unwrap();
+        let peers = self.clone();
+        let backing = backing.clone();
+        let dir = root.to_owned();
+        let service = thread::spawn(move || {
+            let failed = peers.serve_at(&dir, &backing, false, false, 0, (0, true));
+            let replacement = peers.serve_at(&dir, &backing, false, false, 1, (0, true));
+            assert_ne!(failed.attempt_id, replacement.attempt_id);
+            assert_ne!(failed.session_nonce, replacement.session_nonce);
+        });
+        let result = client(root, port)
+            .args([
+                "--acknowledge-tier0-warning",
+                "--verify-mode",
+                "spot",
+                "--spot-prob",
+                "1e-300",
+            ])
+            .output()
+            .unwrap();
+        clean(&result.stderr);
+        assert!(result.status.success(), "unselected early fault failed");
+        service.join().unwrap();
+        let delivered: Vec<u32> = String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .map(|id| id.parse().unwrap())
+            .collect();
+        assert_eq!(delivered, expected);
+        let path = root.join("commit");
+        let journal = pu_client::CommitJournal::recover(&path).unwrap();
+        assert_eq!(journal.snapshot().generated_tokens(), expected);
+        assert_eq!(journal.snapshot().generation, 1);
+        assert_eq!(journal.snapshot().banned_peers, [self.faulty_id]);
+        drop(journal);
+        fs::remove_file(path).unwrap();
     }
 }

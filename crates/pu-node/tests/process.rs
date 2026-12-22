@@ -792,3 +792,64 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         assert!(stdout.is_empty());
     }
 }
+
+#[test]
+fn unselected_invalid_projection_rotates_standby_delivers_reference_once() {
+    set_child_subreaper(Pid::from_raw(1)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let expected: Vec<u32> = serde_json::from_value(fixture(root)["tokens"].clone()).unwrap();
+    let client = NodeIdentity::from_seed(&seed(KEY));
+    client.save(&root.join(KEY)).unwrap();
+    NodeIdentity::from_seed(&seed("cookie"))
+        .save(&root.join("cookie"))
+        .unwrap();
+    let mut proxy = proxy::Proxy::new();
+    let port = proxy.socks_port();
+    let name = DONORS[0];
+    let id = NodeIdentity::from_seed(&seed(name));
+    id.save(&root.join(name)).unwrap();
+    let path = root.join("primary.json");
+    let mut donor = Command::new(NODE)
+        .current_dir(root)
+        .args([
+            "donor",
+            "--manifest",
+            "store/manifest.json",
+            "--stage-range",
+            "0-4",
+            "--identity-key",
+            name,
+            "--client-pubkey",
+            &hex::encode(client.public_key()),
+            "--tor-socks",
+            &format!("127.0.0.1:{port}"),
+            "--tor-control",
+            &format!("127.0.0.1:{}", proxy.control_port()),
+            "--tor-cookie",
+            "cookie",
+            "--scratch-root",
+            ".",
+            "--peer-descriptor-out",
+        ])
+        .arg(&path)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    proxy.register(id.onion_addr(443).unwrap());
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(donor.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(30));
+        sleep(Duration::from_millis(5));
+    }
+    let backing: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let probes = projection::Peers::register(&mut proxy, &client);
+    proxy.run();
+    probes.exercise_unselected_early(root, port, &backing, &expected);
+    kill_process(
+        Pid::from_raw(donor.id().try_into().unwrap()).unwrap(),
+        Signal::TERM,
+    )
+    .unwrap();
+    assert!(donor.wait().unwrap().success());
+}

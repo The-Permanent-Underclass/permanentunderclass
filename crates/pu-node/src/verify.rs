@@ -1,13 +1,14 @@
 use crate::{model::Model, random, Fallible, Mode};
 use pu_net::PeerId;
 use pu_proto::{Cut, DType, SessionMeta};
-#[cfg(test)]
-use pu_verify::ArithmeticClass;
 use pu_verify::{
-    CalibEntryV1, CalibTableV1, ExactVerifier, JlSketch, SpotCheckPolicy, StepEvidence,
-    ToleranceVerifier, VerifyError, VerifyVerdict,
+    ArithmeticClass, CalibEntryV1, CalibTableV1, ExactVerifier, JlSketch, SpotCheckPolicy,
+    StepEvidence, ToleranceVerifier, VerifyError, VerifyVerdict,
 };
 use serde::Serialize;
+
+#[cfg(test)]
+mod tests;
 
 // Only a calculation on one authenticated response can identify a bad peer.
 // Pairwise disagreement still needs adjudication; policy errors stay local.
@@ -113,6 +114,33 @@ pub struct Policy {
     spot: Option<SpotCheckPolicy>,
     secret: [u8; 32],
     experiment: SpotCheckPolicy,
+    admitted: Option<Vec<ArithmeticClass>>,
+}
+fn pinned(a: &StepEvidence, b: &StepEvidence) -> Check<(CalibEntryV1, CalibTableV1)> {
+    let entry = CalibEntryV1::conservative(a.arith_class, b.arith_class)?;
+    let mut table = CalibTableV1::default();
+    table.insert(entry)?;
+    Ok((entry, table))
+}
+fn tolerance(
+    a: &StepEvidence,
+    b: &StepEvidence,
+    entry: CalibEntryV1,
+    table: &CalibTableV1,
+    left: &JlSketch,
+    right: &JlSketch,
+) -> Check<bool> {
+    let a = StepEvidence {
+        sketch: Some(left),
+        eps_tol_id: entry.eps_tol_id,
+        ..*a
+    };
+    let b = StepEvidence {
+        sketch: Some(right),
+        eps_tol_id: entry.eps_tol_id,
+        ..*b
+    };
+    Ok(ToleranceVerifier::verify(&a, &b, table)? == VerifyVerdict::Match)
 }
 impl Policy {
     pub fn new(mode: Mode, p: f64, stages: u16) -> Fallible<Self> {
@@ -121,7 +149,11 @@ impl Policy {
             spot: (mode == Mode::Spot).then_some(policy),
             secret: random()?,
             experiment: SpotCheckPolicy::wave(stages, 1)?,
+            admitted: None,
         })
+    }
+    pub fn admit(&mut self, classes: impl IntoIterator<Item = ArithmeticClass>) {
+        self.admitted = Some(classes.into_iter().collect());
     }
     // Every checker maintains its own cache, even on unselected positions.
     // The selection secret never leaves this client.
@@ -137,13 +169,25 @@ impl Policy {
         {
             return Ok(false);
         }
+        let Some(spot) = self.spot else {
+            return self.compare(a, b);
+        };
         if self
-            .spot
-            .is_some_and(|p| !p.select_step(&self.secret, a.meta.seq_pos.into(), stage))
+            .admitted
+            .as_ref()
+            .is_some_and(|classes| classes.get(usize::from(stage)) != Some(&a.arith_class))
         {
+            return Err(CheckError::Local);
+        }
+        // Pin/admit calibration and project the original primary row on every
+        // row; only the pairwise floating comparison is sampled.
+        let (entry, table) = pinned(a, b)?;
+        let left = sketch(a)?;
+        if !spot.select_step(&self.secret, a.meta.seq_pos.into(), stage) {
             return Ok(true);
         }
-        self.compare(a, b)
+        let right = sketch(b)?;
+        tolerance(a, b, entry, &table, &left, &right)
     }
     pub fn compare(&self, a: &StepEvidence, b: &StepEvidence) -> Check<bool> {
         if a.peer == b.peer {
@@ -152,22 +196,10 @@ impl Policy {
         if self.spot.is_none() {
             return Ok(ExactVerifier::verify(a, b)? == VerifyVerdict::Match);
         }
-        let entry = CalibEntryV1::conservative(a.arith_class, b.arith_class)?;
-        let mut table = CalibTableV1::default();
-        table.insert(entry)?;
+        let (entry, table) = pinned(a, b)?;
         let left = sketch(a)?;
         let right = sketch(b)?;
-        let a = StepEvidence {
-            sketch: Some(&left),
-            eps_tol_id: entry.eps_tol_id,
-            ..*a
-        };
-        let b = StepEvidence {
-            sketch: Some(&right),
-            eps_tol_id: entry.eps_tol_id,
-            ..*b
-        };
-        Ok(ToleranceVerifier::verify(&a, &b, &table)? == VerifyVerdict::Match)
+        tolerance(a, b, entry, &table, &left, &right)
     }
     // Matched clean/fault arms on the same real cut. Exactly one random
     // stage per wave, one fixed target. Never send the probe downstream.

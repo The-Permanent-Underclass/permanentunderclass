@@ -412,7 +412,7 @@ pub fn run(args: Client) -> Fallible<()> {
     let model = Rc::new(Model::load(&args.common)?);
     let identity = NodeIdentity::load(&args.common.identity_key)?;
     plan.check_addresses()?;
-    let policy = Policy::new(
+    let mut policy = Policy::new(
         args.verify_mode,
         args.spot_prob,
         plan.stages.len().try_into()?,
@@ -426,6 +426,7 @@ pub fn run(args: Client) -> Fallible<()> {
         &args.common.worker_python,
         local.layout.max_tokens,
     )?;
+    policy.admit(pools.iter().map(|pool| pool.primary.class));
     local.layout.validate(&pools)?;
     let measurement = Measurement::new(args.pilot_trial, &local.prompt, &model)?;
     let Some(mut journal) = journal(&args, &local)? else {
