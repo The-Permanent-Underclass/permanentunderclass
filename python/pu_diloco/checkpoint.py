@@ -126,7 +126,8 @@ def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
 
 _VALID_WEIGHT_FORMATS = ("safetensors", "pu-tensors-v1")
 _VALID_OUTER_FORMATS = ("empty", "safetensors", "pu-tensors-v1")
-_STAGING_NAME_RE = re.compile(r"^\.tmp-([0-9a-f]{16})-[0-9]+-[0-9a-f]{12}$")
+# Generated basenames are at most 45 ASCII bytes, including a 1–10 digit PID.
+_STAGING_NAME_RE = re.compile(r"\.tmp-([0-9a-f]{16})-[1-9][0-9]{0,9}-[0-9a-f]{12}")
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -1011,12 +1012,9 @@ class CheckpointStore:
         expected_child_digest: str | None = None,
     ) -> Path:
         """Validate that ``staging_name`` is a generated non-symlink child directly inside checkpoints_dir."""
-        _validate_single_component(staging_name)
-        match = _STAGING_NAME_RE.fullmatch(staging_name)
+        match = _STAGING_NAME_RE.fullmatch(staging_name) if type(staging_name) is str else None
         if match is None:
-            raise CheckpointIntegrityError(
-                f"Invalid staging directory basename {staging_name!r}: does not match generated staging format"
-            )
+            raise CheckpointIntegrityError("Invalid staging directory basename")
         if expected_child_digest is not None:
             try:
                 validate_hex_digest(expected_child_digest, "expected_child_digest")
@@ -1034,6 +1032,8 @@ class CheckpointStore:
                 st = os.stat(staging_name, dir_fd=dir_fd, follow_symlinks=False)
             except FileNotFoundError:
                 pass
+            except OSError as exc:
+                raise CheckpointIntegrityError("Cannot inspect staging directory") from exc
             else:
                 if stat.S_ISLNK(st.st_mode):
                     raise CheckpointIntegrityError(
@@ -1222,10 +1222,8 @@ class CheckpointStore:
                 f"max_metadata_bytes ({self.max_metadata_bytes} bytes)"
             )
 
-        # Ensure store checkpoints directory is a real directory before staging
-        os.close(_open_store_dir_fd(self.root_dir, ("checkpoints",)))
         staging_name = f".tmp-{child_digest[:16]}-{os.getpid()}-{secrets.token_hex(6)}"
-        tmp_dir = self.checkpoints_dir / staging_name
+        tmp_dir = self.resolve_staging_dir(staging_name, expected_child_digest=child_digest)
         tmp_dir.mkdir(parents=False, exist_ok=False)
         try:
             w_filename = "weights.safetensors" if weights_fmt == "safetensors" else "weights.bin"

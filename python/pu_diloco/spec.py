@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import Any
 
@@ -158,34 +158,6 @@ def _require_finite_float(
     return fval
 
 
-@dataclass(frozen=True, slots=True)
-class StageWeight:
-    """One row layout from a verified resident-stage manifest, including offloaded rows."""
-
-    dtype: str
-    row_elements: int
-    storage_rows: int
-    active_rows: int
-
-    def byte_counts(self) -> tuple[int, int]:
-        """Return storage and peak resident bytes. MX rows include one E8M0 scale per block."""
-        _require_strict_int(self.row_elements, "row_elements", min_value=1)
-        _require_strict_int(self.storage_rows, "storage_rows", min_value=1)
-        _require_strict_int(self.active_rows, "active_rows", min_value=0)
-        if self.active_rows > self.storage_rows or max(self.row_elements, self.storage_rows) >= 2**64:
-            raise ValidationError("Invalid stage weight geometry")
-        if type(self.dtype) is not str:
-            raise ValidationError("Expected a stage weight dtype")
-        if self.dtype in ("MXFP4", "MXFP8"):
-            # Blocks never straddle rows. The last block is zero-padded to 32 values.
-            row_bytes = ((self.row_elements + 31) // 32) * (17 if self.dtype == "MXFP4" else 33)
-        elif self.dtype in ("BF16", "FP16", "FP32"):
-            row_bytes = self.row_elements * (4 if self.dtype == "FP32" else 2)
-        else:
-            raise ValidationError("Unsupported stage weight dtype")
-        return self.storage_rows * row_bytes, self.active_rows * row_bytes
-
-
 @dataclass(frozen=True)
 class ExecutionLimits:
     """Local host admission caps enforced before training, evaluation, or replay allocations (INV-7)."""
@@ -227,69 +199,6 @@ class ExecutionLimits:
         _require_strict_int(self.max_model_heads, "max_model_heads", min_value=1)
         _require_strict_int(self.max_parameter_bytes, "max_parameter_bytes", min_value=1)
         _require_strict_int(self.max_gather_bytes, "max_gather_bytes", min_value=1)
-
-    def reserve_stage(
-        self,
-        *,
-        weights: tuple[StageWeight, ...],
-        max_storage_bytes: int,
-        batch_size: int,
-        seq_len: int,
-        boundary_width: int,
-        boundary_dtype: str,
-        recurrent_bytes_per_sequence: int,
-        kv_bytes_per_token: int,
-        num_experts: int = 0,
-        top_k: int = 0,
-    ) -> ExecutionLimits:
-        """Subtract a co-resident stage's manifest reservations before admitting training.
-
-        Use the full mHC/AttnRes cut width, not the backbone width. Supply stage totals
-        for fixed recurrent state (e.g. KDA) and growing cache (e.g. MLA/CSA2).
-        Active rows are a peak reservation, not the expert count selected per token.
-        Pass the returned limits to the runner or worker; never relax a training cap.
-        """
-        if type(weights) is not tuple or not 1 <= len(weights) <= 4096:
-            raise ValidationError("Expected 1 to 4096 stage weight layouts")
-        for name, value, minimum in (
-            ("max_storage_bytes", max_storage_bytes, 1), ("batch_size", batch_size, 1),
-            ("seq_len", seq_len, 1), ("boundary_width", boundary_width, 1),
-            ("recurrent_bytes_per_sequence", recurrent_bytes_per_sequence, 0),
-            ("kv_bytes_per_token", kv_bytes_per_token, 0),
-            ("num_experts", num_experts, 0), ("top_k", top_k, 0),
-        ):
-            if _require_strict_int(value, name, min_value=minimum) >= 2**64:
-                raise ValidationError(f"{name} must fit u64")
-        if type(boundary_dtype) is not str or boundary_dtype not in ("BF16", "FP32"):
-            raise ValidationError("Expected a BF16 or FP32 stage boundary")
-        if top_k > min(num_experts, 32) or (num_experts > 0 and top_k == 0):
-            raise ValidationError("Invalid top_k for stage expert count")
-
-        stored = resident = 0
-        for layout in weights:
-            if type(layout) is not StageWeight:
-                raise ValidationError("Expected a StageWeight layout")
-            storage_bytes, active_bytes = layout.byte_counts()
-            stored += storage_bytes
-            resident += active_bytes
-        if stored > max_storage_bytes:
-            raise ResourceLimitError("Stage exceeds local storage capacity")
-        tokens = batch_size * seq_len
-        state = batch_size * recurrent_bytes_per_sequence + tokens * kv_bytes_per_token
-        # One full cut plus int32 expert indices and FP32 routing weights per token.
-        cut = tokens * (boundary_width * (2 if boundary_dtype == "BF16" else 4) + 8 * top_k)
-        if (
-            resident >= self.max_parameter_bytes
-            or state >= self.max_attention_bytes
-            or state + cut >= self.max_activation_bytes
-        ):
-            raise ResourceLimitError("Stage exhausts local training memory")
-        return replace(
-            self,
-            max_parameter_bytes=self.max_parameter_bytes - resident,
-            max_attention_bytes=self.max_attention_bytes - state,
-            max_activation_bytes=self.max_activation_bytes - state - cut,
-        )
 
 
 DEFAULT_EXECUTION_LIMITS = ExecutionLimits()

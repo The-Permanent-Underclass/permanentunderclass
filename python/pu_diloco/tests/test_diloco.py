@@ -88,7 +88,6 @@ from pu_diloco.spec import (
     ResourceLimitError,
     RoundExpiredError,
     RoundSpec,
-    StageWeight,
     UncommittedWorkerError,
     ValidationError,
     ValidationGateError,
@@ -108,6 +107,11 @@ def setUpModule() -> None:
     # Avoid thread-pool overhead for tiny matrices. Mixed-thread tests override this.
     unittest.addModuleCleanup(torch.set_num_threads, torch.get_num_threads())
     torch.set_num_threads(1)
+
+
+def _store_files(store: CheckpointStore) -> dict[Path, bytes]:
+    """Snapshot the small test store, including optimizer state, edges and journals."""
+    return {p: p.read_bytes() for p in store.root_dir.rglob("*") if p.is_file()}
 
 
 def _fast_inner_cfg() -> dict:
@@ -859,34 +863,43 @@ class TestDiLoCoConvergenceAndByzantineDefenses(unittest.TestCase):
         inner_cfg = _fast_inner_cfg()
         workers = [f"worker-{i}" for i in range(4)]
 
-        with tempfile.TemporaryDirectory() as td:
-            report = run_diloco_training(
-                store_dir=td,
-                run_id="s9-idempotent",
-                worker_ids=workers,
-                num_rounds=1,
-                inner_steps_H=4,
-                compression="fp16",
-                model_config=cfg,
-                corpus=corpus,
-                model_seed=17,
-                inner_optimizer_config=inner_cfg,
-            )
-            committed_spec = report.round_specs[0]
-            committed_child = report.checkpoint_chain[1]
-            store = CheckpointStore(td)
-            before_child = store.load_checkpoint(committed_child)
+        for codec in ("fp16", "int8"):
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as td:
+                report = run_diloco_training(
+                    store_dir=td,
+                    run_id="s9-idempotent",
+                    worker_ids=workers,
+                    num_rounds=1,
+                    inner_steps_H=4,
+                    compression=codec,
+                    model_config=cfg,
+                    corpus=corpus,
+                    model_seed=17,
+                    inner_optimizer_config=inner_cfg,
+                )
+                committed = report.round_specs[0]
+                child = report.checkpoint_chain[1]
+                uncommitted = replace(committed, parent_checkpoint_digest=child, round_id=2)
+                store = CheckpointStore(td)
+                before = _store_files(store)
+                ledger = {(committed.parent_checkpoint_digest, committed.round_id): child}
+                self.assertEqual(store.read_committed_ledger(), ledger)
 
-            # Reload a fresh aggregator from the same store directory (simulating restart)
-            agg_reloaded = ByzantineResilientAggregator(store, cfg)
-            with self.assertRaises(DuplicateRoundError):
-                agg_reloaded.open_round(committed_spec)
-
-            # Committed child checkpoint remains completely unchanged
-            after_child = store.load_checkpoint(committed_child)
-            self.assertEqual(before_child.manifest, after_child.manifest)
-            for k in before_child.weights:
-                self.assertTrue(torch.equal(before_child.weights[k], after_child.weights[k]))
+                # A lost acknowledgement can be retried even after the window closes.
+                for offset in (-1, 0, 1):
+                    with self.subTest(offset_ms=offset):
+                        now = committed.deadline_epoch_ms + offset
+                        restarted = ByzantineResilientAggregator(
+                            CheckpointStore(td), cfg, corpus=corpus, clock_ms=lambda: now,
+                        )
+                        with self.assertRaises(DuplicateRoundError):
+                            restarted.open_round(committed)
+                        if offset >= 0:
+                            with self.assertRaises(RoundExpiredError):
+                                restarted.open_round(uncommitted)
+                        self.assertEqual(restarted.applied_rounds, ledger)
+                        self.assertEqual(_store_files(store), before)
+                self.assertTrue(store.verify_lineage_chain(report.checkpoint_chain, [committed]))
 
     def test_s9_validation_gate_blocks_catastrophic_coalition_and_preserves_parent(self) -> None:
         cfg = _fast_model_cfg()
@@ -4008,43 +4021,13 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                 )
             e2_path.write_text(orig_e2, encoding="utf-8")
 
-    def test_inv7_manifest_reservations_reduce_training_capacity_before_allocation(self) -> None:
-        # MX groups round up per row, not over the whole table. Only three rows
-        # of the offloaded lookup table are ever simultaneously resident.
-        stage = dict(
-            weights=(StageWeight("MXFP4", 33, 9, 9), StageWeight("MXFP8", 32, 1_000_000, 3)),
-            max_storage_bytes=9 * 34 + 1_000_000 * 33,
-            batch_size=2, seq_len=47, boundary_width=5 * 384, boundary_dtype="BF16",
-            recurrent_bytes_per_sequence=4096, kv_bytes_per_token=1536,
-            num_experts=73, top_k=32,
-        )
-        resident = 9 * 34 + 3 * 33
-        state = 2 * (4096 + 47 * 1536)
-        cut = 2 * 47 * (5 * 384 * 2 + 32 * 8)
-        cfg = _fast_model_cfg()
-        cap = cfg.expected_parameter_bytes() + resident
-        host = ExecutionLimits(max_parameter_bytes=cap)
-        limits = host.reserve_stage(**stage)
-        self.assertEqual(limits.max_parameter_bytes, cfg.expected_parameter_bytes())
-        self.assertEqual(limits.max_attention_bytes, host.max_attention_bytes - state)
-        self.assertEqual(limits.max_activation_bytes, host.max_activation_bytes - state - cut)
-        self.assertEqual(host.max_parameter_bytes, cap)
-        with self.assertRaises(ResourceLimitError):
-            host.reserve_stage(**dict(stage, max_storage_bytes=stage["max_storage_bytes"] - 1))
-        with self.assertRaises(ResourceLimitError):
-            replace(host, max_activation_bytes=state + cut).reserve_stage(**stage)
-        for change in (
-            dict(top_k=33), dict(top_k=True), dict(num_experts=31), dict(boundary_width=0),
-            dict(weights=(StageWeight("MXFP8", 32, 3, 4),)),
-            dict(weights=(StageWeight("unknown", 32, 3, 3),)),
-        ):
-            with self.assertRaises(ValidationError):
-                host.reserve_stage(**dict(stage, **change))
-
+    def test_inv7_training_parameter_budget_checked_before_checkpoint_load(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store, cfg, corpus, root = self._setup_genesis(td)
             spec = self._make_spec(root, corpus, ("a", "b", "c"))
-            short = replace(host, max_parameter_bytes=cap - 1).reserve_stage(**stage)
+            required = cfg.expected_parameter_bytes()
+            limits = ExecutionLimits(max_parameter_bytes=required)
+            short = replace(limits, max_parameter_bytes=required - 1)
             blocked = ByzantineResilientAggregator(store, cfg, corpus=corpus, execution_limits=short)
             with mock.patch.object(store, "load_checkpoint") as load:
                 with self.assertRaises(ResourceLimitError):
@@ -5753,6 +5736,32 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             journal.write_bytes(canonical_json_bytes(dict(record, round_id=2**64 - 1)))
             ByzantineResilientAggregator(store, _fast_model_cfg())
             self.assertFalse(journal.exists())
+
+    def test_bad_journal_staging_pid_rejected_before_lookup_on_every_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, _, root = self._setup_genesis(td)
+            ByzantineResilientAggregator(store, cfg)  # Create the store lock before snapshotting.
+            journal = store.root_dir / ".pending_commit.json"
+            child = "b" * 64
+            for pid in ("0", "01", "9" * 11, "9" * 300):
+                with self.subTest(pid=pid):
+                    name = f".tmp-{child[:16]}-{pid}-{'d' * 12}"
+                    journal.write_bytes(canonical_json_bytes({
+                        "version": 1, "parent_checkpoint_digest": root, "round_id": 1,
+                        "child_checkpoint_digest": child, "lineage_hash": "c" * 64,
+                        "staging_name": name, "ckpt_existed_before": False, "edge_existed_before": False,
+                    }))
+                    before = _store_files(store)
+                    for _ in range(2):
+                        with (
+                            mock.patch.object(os, "stat", wraps=os.stat) as stat,
+                            mock.patch.object(os, "open", wraps=os.open) as open_file,
+                            self.assertRaises(CheckpointIntegrityError),
+                        ):
+                            ByzantineResilientAggregator(CheckpointStore(td), cfg)
+                        for call in stat.call_args_list + open_file.call_args_list:
+                            self.assertNotEqual(Path(call.args[0]).name, name)
+                        self.assertEqual(_store_files(store), before)
 
     def test_eviction_ledger_rejects_ambiguous_version_and_round_keys(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1050,6 +1050,20 @@ class ByzantineResilientAggregator:
                 f"vs deadline_epoch_ms={spec.deadline_epoch_ms}"
             )
 
+    def _check_uncommitted_locked(
+        self, spec: RoundSpec, *, opening: bool = False,
+    ) -> dict[tuple[str, int], str]:
+        """Under the store lock, a durable commit takes precedence over expiry."""
+        ledger = self._load_ledger_locked()
+        key = (spec.parent_checkpoint_digest, spec.round_id)
+        if key in ledger:
+            raise DuplicateRoundError(
+                f"Round ({spec.parent_checkpoint_digest[:12]}..., round_id={spec.round_id}) "
+                f"was already committed as {ledger[key][:12]}..."
+            )
+        self._check_deadline(spec, opening=opening)
+        return ledger
+
     def open_round(self, round_spec: RoundSpec) -> None:
         """Start Phase 1 (commit window) for ``round_spec`` after strict admission checks."""
         if type(round_spec) is not RoundSpec:
@@ -1071,9 +1085,12 @@ class ByzantineResilientAggregator:
 
             # Re-run the bounded scalar schema on a private snapshot, without a JSON round trip.
             pinned_spec = replace(round_spec, worker_roster=roster, outer_optimizer_config=outer)
-            self._check_deadline(pinned_spec, opening=True)
             if len(pinned_spec.to_canonical_bytes()) > self.checkpoint_store.max_metadata_bytes:
                 raise ResourceLimitError("RoundSpec exceeds local max_metadata_bytes")
+            # Resolve retries before scanning the corpus or loading the parent.
+            with self._store_lock():
+                self._check_uncommitted_locked(pinned_spec, opening=True)
+
             outer_cfg = pinned_spec.outer_optimizer_config
             inner_cfg = pinned_spec.inner_optimizer_config
             min_quorum = int(outer_cfg.get("min_quorum", 3))
@@ -1129,15 +1146,10 @@ class ByzantineResilientAggregator:
                 ):
                     default_corpus.validate_round_disjoint(pinned_spec, execution_limits=self.execution_limits)
 
-            key = (pinned_spec.parent_checkpoint_digest, pinned_spec.round_id)
             with self._store_lock():
-                ledger = self._load_ledger_locked()
-                if key in ledger:
-                    raise DuplicateRoundError(
-                        f"Round ({pinned_spec.parent_checkpoint_digest[:12]}..., round_id={pinned_spec.round_id}) "
-                        f"was already committed as {ledger[key][:12]}..."
-                    )
-                edge = self.checkpoint_store.edge_path(*key)
+                # Another coordinator may have committed during admission checks.
+                ledger = self._check_uncommitted_locked(pinned_spec, opening=True)
+                edge = self.checkpoint_store.edge_path(pinned_spec.parent_checkpoint_digest, pinned_spec.round_id)
                 if edge.exists() or edge.is_symlink():
                     raise CheckpointIntegrityError("Existing lineage edge is missing from committed ledger")
                 evicted_for_run = self._read_evictions_locked().get(pinned_spec.run_id, {})
@@ -1591,14 +1603,7 @@ class ByzantineResilientAggregator:
         contributor_tuple = tuple(contributors)
 
         with self._store_lock():
-            # Enforce one consistent deadline policy at conditional commit BEFORE staging/writing
-            self._check_deadline(spec)
-            ledger = self._load_ledger_locked()
-            if key in ledger:
-                raise DuplicateRoundError(
-                    f"Round ({spec.parent_checkpoint_digest[:12]}..., round_id={spec.round_id}) "
-                    f"was already committed as {ledger[key][:12]}..."
-                )
+            ledger = self._check_uncommitted_locked(spec)
 
             edge_path = self.checkpoint_store.edge_path(spec.parent_checkpoint_digest, spec.round_id)
             if edge_path.exists() or edge_path.is_symlink():
@@ -1831,14 +1836,8 @@ class ByzantineResilientAggregator:
             evicted_snap = set(active.evicted_workers)
 
         try:
-            key = (spec.parent_checkpoint_digest, spec.round_id)
             with self._store_lock():
-                self._check_deadline(spec)
-                ledger = self._load_ledger_locked()
-                if key in ledger:
-                    raise DuplicateRoundError(
-                        f"Round ({spec.parent_checkpoint_digest[:12]}..., round_id={spec.round_id}) already applied"
-                    )
+                ledger = self._check_uncommitted_locked(spec)
                 self.checkpoint_store.verify_committed_parent(
                     spec.parent_checkpoint_digest,
                     committed_ledger=ledger,
