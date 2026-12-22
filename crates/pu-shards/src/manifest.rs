@@ -1526,7 +1526,14 @@ impl LayerInventory {
                         "fused expert count ({count}) exceeds num_routed_experts ({pool}) at layer {idx}"
                     )));
                 }
-                if let Some(rows) = presence.router_rows {
+            }
+            if let Some(rows) = presence.router_rows {
+                if u64::from(top_k) > rows {
+                    return Err(invalid(format!(
+                        "num_experts_per_tok ({top_k}) exceeds router rows ({rows}) at layer {idx}"
+                    )));
+                }
+                if let Some(count) = presence.fused_axis {
                     // Unlike explicitly indexed experts, a standard fused
                     // stack maps each router output directly to that row.
                     if rows != u64::from(count) || (pool != 0 && rows != u64::from(pool)) {
@@ -2663,6 +2670,36 @@ mod tests {
         assert!(
             matches!(check(3, 3), Err(ShardError::InvalidConfig(msg)) if msg.contains("observed routed expert count (2)"))
         );
+    }
+
+    #[test]
+    fn native_fp8_router_limits_fanout_even_for_opaque_experts() {
+        for dtype in [TensorDtype::F8_E4M3, TensorDtype::F8_E5M2] {
+            let check = |rows| {
+                let mut inventory = LayerInventory::new(1, ShardError::InvalidConfig)?;
+                inventory.record(
+                    0,
+                    LayerTensorRole::MoeRouter,
+                    "model.layers.0.mlp.gate.weight",
+                    dtype,
+                    &[rows, 4],
+                    rows * 4,
+                )?;
+                inventory.record(
+                    0,
+                    LayerTensorRole::FusedRoutedExperts,
+                    "model.layers.0.mlp.experts.up_proj.weight",
+                    TensorDtype::F4,
+                    &[8, 4],
+                    16,
+                )?;
+                inventory.finish(0, 2, 0)
+            };
+            assert!(check(2).is_ok());
+            assert!(
+                matches!(check(1), Err(ShardError::InvalidConfig(msg)) if msg.contains("router rows (1)"))
+            );
+        }
     }
 
     #[test]

@@ -34,7 +34,18 @@ fn input(root: &Path, cfg: &Value, names: &[&str]) -> SplitOptions {
         .iter()
         .map(|name| blake3::hash(name.as_bytes()))
         .collect();
+    let rows = cfg["text_config"]["num_experts"]
+        .as_u64()
+        .or_else(|| cfg["n_routed_experts"].as_u64())
+        .unwrap_or(4) as usize;
+    let router = vec![0x3c; rows * 4 * 2];
     let tensors = names.iter().zip(&payloads).map(|(&name, hash)| {
+        if name.ends_with(".mlp.gate.weight") {
+            return (
+                name,
+                TensorView::new(Dtype::BF16, vec![rows, 4], &router).unwrap(),
+            );
+        }
         let (dtype, shape) = if name.ends_with(".scales") {
             (Dtype::F8_E8M0, vec![4, 8])
         } else if name.contains(".experts.") {
@@ -546,6 +557,39 @@ fn qwen_stack(router: usize, up: usize, down: usize) -> [(&'static str, Vec<usiz
 }
 
 #[test]
+fn indexed_experts_cannot_supply_missing_router_scores() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = qwen_config(2);
+    let mut weights = [
+        ("model.layers.0.mlp.gate.weight", 1, 16),
+        ("model.layers.0.mlp.experts.0.up_proj.weight", 8, 16),
+        ("model.layers.0.mlp.experts.1.up_proj.weight", 8, 16),
+    ];
+    let opts = fp16_input(root, &cfg, &weights);
+    let reason = "num_experts_per_tok (2) exceeds router rows (1) at layer 0";
+    assert!(matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg)) if msg == reason));
+    assert!(!opts.output_dir.exists());
+    reject_split_cli(&opts);
+
+    // Publish the same bytes at top-1; change only the fanout in the manifest.
+    cfg["num_experts_per_tok"] = json!(1);
+    let opts = fp16_input(root, &cfg, &weights);
+    let mut model = split_model(&opts).unwrap();
+    assert_eq!(model.per_layer_stats[0].num_routed_experts_present, 2);
+    check_layout_control(&opts, &model);
+    model.num_experts_per_tok = 2;
+    reject_layout(&opts, &model, reason);
+
+    weights[0].1 = 2;
+    let mut opts = fp16_input(root, &qwen_config(2), &weights);
+    opts.output_dir = root.join("two-rows");
+    let model = split_model(&opts).unwrap();
+    assert_eq!(model.to_binary_v1().unwrap().0.num_experts_per_tok, 2);
+    check_layout_control(&opts, &model);
+}
+
+#[test]
 fn qwen_fused_stack_bounds_fanout_independently_of_declared_pool() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -695,6 +739,63 @@ fn llama_gqa_cache_reservation_is_bound_to_both_projection_widths() {
             if msg.contains("num_kv_heads * head_dim")));
     }
     verify_cli(&options.output_dir.join("changed.json"), false);
+}
+
+#[test]
+fn native_fp8_kv_weights_bind_the_fp16_cache_reservation() {
+    for dtype in [Dtype::F8_E4M3, Dtype::F8_E5M2] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let opts = SplitOptions::new(
+            root,
+            root.join("store"),
+            vec![LayerRange::new(0, 1).unwrap()],
+        );
+        let mut cfg = json!({
+            "model_type": "llama", "num_hidden_layers": 1, "hidden_size": 16,
+            "vocab_size": 32, "num_attention_heads": 4, "num_key_value_heads": 1,
+            "head_dim": 4, "torch_dtype": "float16"
+        });
+        let weights = [
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                TensorView::new(dtype, vec![8, 16], &[1; 128]).unwrap(),
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                TensorView::new(dtype, vec![8, 16], &[2; 128]).unwrap(),
+            ),
+        ];
+        fs::write(
+            root.join("model.safetensors"),
+            serialize(weights, None).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+        let reason = "num_kv_heads * head_dim";
+        assert!(
+            matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg)) if msg.contains(reason))
+        );
+        assert!(!opts.output_dir.exists());
+        reject_split_cli(&opts);
+
+        cfg["num_key_value_heads"] = json!(2);
+        fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+        let mut model = split_model(&opts).unwrap();
+        assert_eq!(
+            model.to_binary_v1().unwrap().0.kv_bytes_per_token_per_layer,
+            32
+        );
+        assert_eq!(
+            model.stage_state_bytes(opts.ranges[0], 4096).unwrap(),
+            131_072
+        );
+        check_layout_control(&opts, &model);
+
+        model.num_kv_heads = 1;
+        model.kv_bytes_per_token_per_layer = 16;
+        reject_layout(&opts, &model, reason);
+    }
 }
 
 #[test]

@@ -88,10 +88,14 @@ pub enum TensorDtype {
 }
 
 impl TensorDtype {
-    /// Ordinary HF linear weights expose logical axes. Do not infer them
-    /// from integer, microscaled or packed storage dimensions.
-    pub(crate) const fn is_unpacked_float(self) -> bool {
+    pub(crate) const fn is_unquantized_float(self) -> bool {
         matches!(self, Self::F16 | Self::BF16 | Self::F32 | Self::F64)
+    }
+
+    /// Native FP8 linear weights preserve one element per coordinate, unlike
+    /// packed storage. E8M0 encodes scales, not projection weights.
+    pub(crate) const fn is_unpacked_float(self) -> bool {
+        self.is_unquantized_float() || matches!(self, Self::F8_E4M3 | Self::F8_E5M2)
     }
 
     /// Exact element width in bits (matches `safetensors::Dtype::bitsize`).

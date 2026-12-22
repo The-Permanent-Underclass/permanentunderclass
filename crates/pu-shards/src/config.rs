@@ -433,9 +433,30 @@ impl KvLayout {
         dtype: TensorDtype,
         shape: &[u64],
     ) -> std::result::Result<(), &'static str> {
-        // Only infer from ordinary, unpacked HF linear weights. Quantized
-        // storage axes, scale tensors and adapter weights are not evidence.
-        if !dtype.is_unpacked_float() {
+        // Native FP8 preserves the output axis of separate HF K/V matrices.
+        // Do not extrapolate that layout to fused QKV or latent projections.
+        let separate_kv = name
+            .strip_suffix(".k_proj.weight")
+            .or_else(|| name.strip_suffix(".v_proj.weight"))
+            .is_some_and(|module| {
+                module.ends_with(".self_attn")
+                    || module.ends_with(".attn")
+                    || module.ends_with(".attention")
+            });
+        if separate_kv && dtype.is_unpacked_float() {
+            // V1 cannot encode both GQA and MLA widths.
+            if self.rank.is_some() {
+                return Err("separate K/V projections contradict the V1 MLA cache layout");
+            }
+            let [rows, cols] = shape else {
+                return Err("K/V projection must be a matrix");
+            };
+            if *cols != u64::from(self.hidden_size) || *rows == 0 {
+                return Err("invalid K/V projection shape for hidden_size");
+            }
+            return self.record_kv_width(*rows);
+        }
+        if !dtype.is_unquantized_float() {
             return Ok(());
         }
         // The classified NeoX path denotes interleaved MHA: one Q, K and V
@@ -463,28 +484,6 @@ impl KvLayout {
                 }
                 _ => {}
             }
-        }
-        // Identify separate decoder K/V maps from the weights, not the
-        // declared cache layout. V1 cannot encode both GQA and MLA widths.
-        if name
-            .strip_suffix(".k_proj.weight")
-            .or_else(|| name.strip_suffix(".v_proj.weight"))
-            .is_some_and(|module| {
-                module.ends_with(".self_attn")
-                    || module.ends_with(".attn")
-                    || module.ends_with(".attention")
-            })
-        {
-            if self.rank.is_some() {
-                return Err("separate K/V projections contradict the V1 MLA cache layout");
-            }
-            let [rows, cols] = shape else {
-                return Err("K/V projection must be a matrix");
-            };
-            if *cols != u64::from(self.hidden_size) || *rows == 0 {
-                return Err("invalid K/V projection shape for hidden_size");
-            }
-            return self.record_kv_width(*rows);
         }
         let norm = name.ends_with(".kv_a_layernorm.weight");
         if !norm && !name.ends_with(".kv_a_proj_with_mqa.weight") {
@@ -899,6 +898,34 @@ mod tests {
         layout.observe(value, TensorDtype::F32, &[8, 16]).unwrap();
         layout.check_gqa_width(2, 4).unwrap();
         assert!(layout.check_gqa_width(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn native_fp8_records_each_kv_axis_but_not_scales_or_adapters() {
+        for dtype in [TensorDtype::F8_E4M3, TensorDtype::F8_E5M2] {
+            for proj in ["k_proj", "v_proj"] {
+                let base = format!("model.layers.0.self_attn.{proj}");
+                let mut layout = KvLayout::new(16, None, None);
+                for suffix in [
+                    "weight_scale_inv",
+                    "scales",
+                    "lora_A.weight",
+                    "adapter.weight",
+                ] {
+                    layout
+                        .observe(&format!("{base}.{suffix}"), dtype, &[1, 16])
+                        .unwrap();
+                }
+                let name = format!("{base}.weight");
+                layout
+                    .observe(&name, TensorDtype::F8_E8M0, &[1, 16])
+                    .unwrap();
+                assert_eq!(layout.gqa_width, None);
+                layout.observe(&name, dtype, &[8, 16]).unwrap();
+                layout.check_gqa_width(2, 4).unwrap();
+                assert!(layout.check_gqa_width(1, 4).is_err());
+            }
+        }
     }
 
     #[test]

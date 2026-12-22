@@ -155,6 +155,8 @@ fn indexed_moe(root: &Path) {
         "num_routed_experts":256, "num_experts_per_tok":16, "first_k_dense_replace":3
     });
     fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let router_rows = config["num_routed_experts"].as_u64().unwrap() as usize;
+    let router = vec![1; router_rows * 2];
     let mut weight_map = BTreeMap::new();
     for (file, layers) in [("a.safetensors", 0..31), ("b.safetensors", 31..61)] {
         let mut names = Vec::new();
@@ -176,6 +178,12 @@ fn indexed_moe(root: &Path) {
             .map(|name| blake3::hash(name.as_bytes()))
             .collect();
         let views = names.iter().zip(&payloads).map(|(name, data)| {
+            if name.ends_with(".mlp.gate.weight") {
+                return (
+                    name.as_str(),
+                    TensorView::new(Dtype::F8_E4M3, vec![router_rows, 2], &router).unwrap(),
+                );
+            }
             let (dtype, shape) = if name.ends_with("weight_scale_inv") {
                 (Dtype::F32, vec![1, 1])
             } else {
