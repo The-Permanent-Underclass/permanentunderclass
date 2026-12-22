@@ -774,7 +774,7 @@ fn split_model_with_limits(
     let mut range_buckets: Vec<Vec<usize>> =
         crate::try_default_vec(options.ranges.len(), "range buckets")?;
 
-    let mut inventory = LayerInventory::new(n_layers)?;
+    let mut inventory = LayerInventory::new(n_layers, ShardError::InvalidConfig)?;
     let mut kv = KvLayout::new(
         loaded.config.hidden_size,
         loaded.config.kv_lora_rank,
@@ -811,7 +811,14 @@ fn split_model_with_limits(
                     kv.observe(name, tref.descriptor.dtype, &tref.descriptor.shape)
                         .map_err(|msg| ShardError::InvalidConfig(msg.into()))?;
                 }
-                inventory.record(layer_idx, role, name, byte_len)?;
+                inventory.record(
+                    layer_idx,
+                    role,
+                    name,
+                    tref.descriptor.dtype,
+                    &tref.descriptor.shape,
+                    byte_len,
+                )?;
 
                 // Ranges are validated, contiguous and sorted, and layer_idx < num_layers.
                 let range_pos = options.ranges.partition_point(|r| r.end <= layer_idx);
@@ -831,7 +838,6 @@ fn split_model_with_limits(
         declared_routed_experts,
         declared_top_k,
         declared_first_k_dense,
-        ShardError::InvalidConfig,
     )?;
     let mut per_layer_bytes = crate::try_default_vec(n_layers, "split layer byte table")?;
     for (bytes, stat) in per_layer_bytes.iter_mut().zip(&per_layer_stats) {

@@ -325,12 +325,23 @@ fn verify_cli(path: &Path, valid: bool) {
 }
 
 fn fp16_input(root: &Path, cfg: &Value, matrices: &[(&str, usize, usize)]) -> SplitOptions {
-    let tensors = matrices.iter().map(|&(name, rows, cols)| {
-        let data = &[0x3c; 1024][..rows * cols * 2];
-        (
-            name,
-            TensorView::new(Dtype::F16, vec![rows, cols], data).unwrap(),
-        )
+    fp16_weights(
+        root,
+        cfg,
+        matrices
+            .iter()
+            .map(|&(name, rows, cols)| (name, vec![rows, cols])),
+    )
+}
+
+fn fp16_weights<'a>(
+    root: &Path,
+    cfg: &Value,
+    weights: impl IntoIterator<Item = (&'a str, Vec<usize>)>,
+) -> SplitOptions {
+    let tensors = weights.into_iter().map(|(name, shape)| {
+        let data = &[0x3c; 2048][..shape.iter().product::<usize>() * 2];
+        (name, TensorView::new(Dtype::F16, shape, data).unwrap())
     });
     fs::write(root.join("config.json"), cfg.to_string()).unwrap();
     fs::write(
@@ -415,6 +426,210 @@ fn qwen_router_and_shared_expert_cannot_supply_routed_fanout() {
             .verified_shards,
         2
     );
+}
+
+fn check_layout_control(options: &SplitOptions, manifest: &ModelManifest) {
+    let path = options.output_dir.join("manifest.json");
+    verify_cli(&path, true);
+    assert_eq!(load_manifest_file(&path).unwrap(), *manifest);
+    manifest.to_binary_v1().unwrap().0.pack().unwrap();
+    let output = options.output_dir.join("rebuilt.safetensors");
+    reassemble_model(&path, &output).unwrap();
+    let bytes = fs::read(options.input_dir.join("model.safetensors")).unwrap();
+    let expected = SafeTensors::deserialize(&bytes).unwrap();
+    let bytes = fs::read(output).unwrap();
+    let actual = SafeTensors::deserialize(&bytes).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (name, tensor) in expected.tensors() {
+        let rebuilt = actual.tensor(&name).unwrap();
+        assert_eq!(rebuilt.dtype(), tensor.dtype());
+        assert_eq!(rebuilt.shape(), tensor.shape());
+        assert_eq!(rebuilt.data(), tensor.data());
+    }
+}
+
+fn reject_layout(options: &SplitOptions, manifest: &ModelManifest, reason: &str) {
+    let sizing = manifest
+        .stage_state_bytes(options.ranges[0], 4096)
+        .unwrap_err();
+    for err in rejection_errors(options, manifest)
+        .into_iter()
+        .chain([sizing])
+    {
+        assert!(
+            matches!(&err, ShardError::ManifestValidation(msg) if msg.contains(reason)),
+            "{err}"
+        );
+    }
+    verify_cli(&options.output_dir.join("changed.json"), false);
+}
+
+#[test]
+fn neox_fused_qkv_binds_mha_cache_width_before_publication_and_sizing() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cfg = json!({
+        "architectures": ["GPTNeoXForCausalLM"], "model_type": "gpt_neox",
+        "num_hidden_layers": 1, "hidden_size": 16, "vocab_size": 32,
+        "num_attention_heads": 4, "torch_dtype": "float16"
+    });
+    let weights = [
+        (
+            "gpt_neox.layers.0.attention.query_key_value.weight",
+            vec![48, 16],
+        ),
+        ("gpt_neox.layers.0.attention.query_key_value.bias", vec![48]),
+        ("gpt_neox.layers.0.attention.dense.weight", vec![16, 16]),
+    ];
+    for fields in [
+        json!({"num_key_value_heads": 1, "head_dim": 4}),
+        json!({"num_key_value_heads": 1, "head_dim": 16}),
+        json!({"kv_lora_rank": 2, "qk_rope_head_dim": 2}),
+    ] {
+        let mut bad = cfg.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let opts = fp16_weights(root, &bad, weights.clone());
+        assert!(matches!(
+            split_model(&opts),
+            Err(ShardError::InvalidConfig(_))
+        ));
+        reject_split_cli(&opts);
+    }
+    for (i, shape) in [(0, vec![24, 16]), (0, vec![48, 8]), (1, vec![16])] {
+        let mut malformed = weights.clone();
+        malformed[i].1 = shape;
+        let opts = fp16_weights(root, &cfg, malformed);
+        assert!(
+            matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg)) if msg.contains("GPT-NeoX QKV"))
+        );
+        assert!(!opts.output_dir.exists());
+    }
+    let opts = fp16_weights(root, &cfg, weights);
+    let control = split_model(&opts).unwrap();
+    assert_eq!((control.num_kv_heads, control.head_dim), (4, 4));
+    assert_eq!(control.kv_bytes_per_token_per_layer, 64);
+    assert_eq!(
+        control.stage_state_bytes(opts.ranges[0], 4096).unwrap(),
+        262_144
+    );
+    check_layout_control(&opts, &control);
+
+    // Neither forged cache tuple changes the descriptors, bytes or digests.
+    let mut bad = control.clone();
+    bad.num_kv_heads = 1;
+    bad.kv_bytes_per_token_per_layer = 16;
+    reject_layout(&opts, &bad, "num_kv_heads * head_dim");
+    let mut mla = control;
+    mla.has_mla = true;
+    mla.kv_lora_rank = Some(2);
+    mla.qk_rope_head_dim = Some(2);
+    mla.kv_bytes_per_token_per_layer = 8;
+    reject_layout(&opts, &mla, "GPT-NeoX QKV");
+}
+
+fn qwen_config(count: usize) -> Value {
+    json!({
+        "architectures": ["Qwen3MoeForCausalLM"], "num_hidden_layers": 1,
+        "hidden_size": 16, "vocab_size": 32, "num_attention_heads": 4,
+        "num_experts": count, "num_experts_per_tok": count, "torch_dtype": "float16"
+    })
+}
+
+fn qwen_stack(router: usize, up: usize, down: usize) -> [(&'static str, Vec<usize>); 3] {
+    [
+        ("model.layers.0.mlp.gate.weight", vec![router, 16]),
+        ("model.layers.0.mlp.experts.gate_up_proj", vec![up, 32, 16]),
+        ("model.layers.0.mlp.experts.down_proj", vec![down, 16, 16]),
+    ]
+}
+
+#[test]
+fn qwen_fused_stack_bounds_fanout_independently_of_declared_pool() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cfg = qwen_config(2);
+    for (stack, reason) in [
+        (qwen_stack(2, 1, 1), "fused expert count (1)"),
+        (qwen_stack(2, 1, 2), "inconsistent fused expert axes"),
+        (qwen_stack(2, 2, 1), "inconsistent fused expert axes"),
+        (qwen_stack(1, 2, 2), "router rows"),
+    ] {
+        let opts = fp16_weights(root, &cfg, stack);
+        assert!(
+            matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg)) if msg.contains(reason))
+        );
+        reject_split_cli(&opts);
+    }
+    let opts = fp16_weights(root, &qwen_config(1), qwen_stack(2, 1, 1));
+    assert!(
+        matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg)) if msg.contains("router rows"))
+    );
+    assert!(!opts.output_dir.exists());
+    for count in [1, 2] {
+        let mut opts = fp16_weights(root, &qwen_config(count), qwen_stack(count, count, count));
+        opts.output_dir = root.join(format!("store-{count}"));
+        let mut model = split_model(&opts).unwrap();
+        check_layout_control(&opts, &model);
+        if count == 1 {
+            model.num_routed_experts = 0;
+            model.validate().unwrap();
+            model.num_experts_per_tok = 2;
+            for pool in [2, 0] {
+                model.num_routed_experts = pool;
+                reject_layout(&opts, &model, "fused expert count (1)");
+            }
+        } else {
+            model.num_experts_per_tok = 1;
+            model.num_routed_experts = 1;
+            reject_layout(&opts, &model, "exceeds num_routed_experts");
+        }
+    }
+}
+
+#[test]
+fn supplemental_fused_axis_must_agree_even_when_totals_and_hashes_match() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = qwen_config(2);
+    cfg["num_experts_per_tok"] = json!(1);
+    let weights = qwen_stack(2, 2, 2);
+    let opts = fp16_weights(root, &cfg, weights.clone());
+    let mut manifest = split_model(&opts).unwrap();
+    let mut primary = fp16_weights(root, &cfg, weights[..2].iter().cloned());
+    primary.output_dir = opts.output_dir.join("primary");
+    manifest.shards = split_model(&primary).unwrap().shards;
+    let main = &mut manifest.shards[0];
+    main.relative_path = format!("primary/{}", main.relative_path);
+    main.chunks_index_path = format!("primary/{}", main.chunks_index_path);
+    // Both down projections have 512 elements and support top-1 in isolation.
+    for (label, shape) in [("valid", vec![2, 16, 16]), ("mismatch", vec![1, 16, 32])] {
+        let mut extra = fp16_weights(root, &cfg, [(weights[2].0, shape)]);
+        extra.output_dir = opts.output_dir.join(label);
+        let mut shard = split_model(&extra).unwrap().shards.remove(0);
+        shard.kind = ShardKind::RoutedExpert;
+        shard.shard_id = "down".into();
+        shard.relative_path = format!("{label}/{}", shard.relative_path);
+        shard.chunks_index_path = format!("{label}/{}", shard.chunks_index_path);
+        let mut supplemented = manifest.clone();
+        supplemented.shards.push(shard);
+        if label == "valid" {
+            let path = opts.output_dir.join("supplemented.json");
+            fs::write(&path, serde_json::to_vec(&supplemented).unwrap()).unwrap();
+            assert_eq!(verify_manifest_file(&path).unwrap().verified_tensors, 3);
+            assert_eq!(
+                verify_stage_range(&path, opts.ranges[0])
+                    .unwrap()
+                    .verified_shards,
+                2
+            );
+        } else {
+            reject_layout(&opts, &supplemented, "inconsistent fused expert axes");
+            supplemented.shards.reverse();
+            reject_layout(&opts, &supplemented, "inconsistent fused expert axes");
+        }
+    }
 }
 
 #[test]

@@ -88,6 +88,12 @@ pub enum TensorDtype {
 }
 
 impl TensorDtype {
+    /// Ordinary HF linear weights expose logical axes. Do not infer them
+    /// from integer, microscaled or packed storage dimensions.
+    pub(crate) const fn is_unpacked_float(self) -> bool {
+        matches!(self, Self::F16 | Self::BF16 | Self::F32 | Self::F64)
+    }
+
     /// Exact element width in bits (matches `safetensors::Dtype::bitsize`).
     pub const fn bit_size(self) -> u64 {
         match self {

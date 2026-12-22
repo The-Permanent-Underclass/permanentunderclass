@@ -335,6 +335,7 @@ pub(crate) struct KvLayout {
     rank: Option<u32>,
     rope_dim: Option<u32>,
     gqa_width: Option<u64>,
+    neox_mha: bool,
 }
 
 impl KvLayout {
@@ -345,7 +346,16 @@ impl KvLayout {
             rank,
             rope_dim: rank.and(rope_dim),
             gqa_width: None,
+            neox_mha: false,
         }
+    }
+
+    fn record_kv_width(&mut self, width: u64) -> std::result::Result<(), &'static str> {
+        if self.gqa_width.is_some_and(|previous| previous != width) {
+            return Err("inconsistent K/V projection output widths");
+        }
+        self.gqa_width = Some(width);
+        Ok(())
     }
 
     pub(crate) fn check_gqa_width(
@@ -400,13 +410,17 @@ impl KvLayout {
         };
         self.check_gqa_width(heads, dim)
             .map_err(|msg| ShardError::InvalidConfig(msg.into()))?;
-        if cfg
-            .num_attention_heads
-            .is_some_and(|queries| !queries.is_multiple_of(heads))
-        {
-            return Err(ShardError::InvalidConfig(
-                "GQA query heads must divide into equal KV groups".into(),
-            ));
+        if let Some(queries) = cfg.num_attention_heads {
+            if self.neox_mha && queries != heads {
+                return Err(ShardError::InvalidConfig(
+                    "GPT-NeoX QKV requires equal query and KV head counts".into(),
+                ));
+            }
+            if !queries.is_multiple_of(heads) {
+                return Err(ShardError::InvalidConfig(
+                    "GQA query heads must divide into equal KV groups".into(),
+                ));
+            }
         }
         cfg.num_key_value_heads = Some(heads);
         cfg.head_dim = Some(dim);
@@ -421,11 +435,34 @@ impl KvLayout {
     ) -> std::result::Result<(), &'static str> {
         // Only infer from ordinary, unpacked HF linear weights. Quantized
         // storage axes, scale tensors and adapter weights are not evidence.
-        if !matches!(
-            dtype,
-            TensorDtype::F16 | TensorDtype::BF16 | TensorDtype::F32 | TensorDtype::F64
-        ) {
+        if !dtype.is_unpacked_float() {
             return Ok(());
+        }
+        // The classified NeoX path denotes interleaved MHA: one Q, K and V
+        // per head. Other fused QKV modules can have unequal widths.
+        if let Some((_, field)) = name
+            .strip_prefix("gpt_neox.layers.")
+            .and_then(|rest| rest.split_once('.'))
+        {
+            let hidden = u64::from(self.hidden_size);
+            match field {
+                "attention.query_key_value.weight" => {
+                    if shape != [3 * hidden, hidden] {
+                        return Err(
+                            "GPT-NeoX QKV weight must have shape [3 * hidden_size, hidden_size]",
+                        );
+                    }
+                    if self.rank.is_some() {
+                        return Err("GPT-NeoX QKV contradicts the V1 MLA cache layout");
+                    }
+                    self.neox_mha = true;
+                    return self.record_kv_width(hidden);
+                }
+                "attention.query_key_value.bias" if shape != [3 * hidden] => {
+                    return Err("GPT-NeoX QKV bias must have shape [3 * hidden_size]");
+                }
+                _ => {}
+            }
         }
         // Identify separate decoder K/V maps from the weights, not the
         // declared cache layout. V1 cannot encode both GQA and MLA widths.
@@ -447,11 +484,7 @@ impl KvLayout {
             if *cols != u64::from(self.hidden_size) || *rows == 0 {
                 return Err("invalid K/V projection shape for hidden_size");
             }
-            if self.gqa_width.is_some_and(|width| width != *rows) {
-                return Err("inconsistent K/V projection output widths");
-            }
-            self.gqa_width = Some(*rows);
-            return Ok(());
+            return self.record_kv_width(*rows);
         }
         let norm = name.ends_with(".kv_a_layernorm.weight");
         if !norm && !name.ends_with(".kv_a_proj_with_mqa.weight") {
@@ -866,6 +899,38 @@ mod tests {
         layout.observe(value, TensorDtype::F32, &[8, 16]).unwrap();
         layout.check_gqa_width(2, 4).unwrap();
         assert!(layout.check_gqa_width(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn neox_width_only_comes_from_the_standard_unpacked_projection() {
+        let name = "gpt_neox.layers.7.attention.query_key_value.weight";
+        let mut layout = KvLayout::new(24, None, None);
+        for dtype in [TensorDtype::U8, TensorDtype::F4, TensorDtype::F8_E4M3] {
+            layout.observe(name, dtype, &[12, 3]).unwrap();
+        }
+        for other in [
+            "model.layers.7.attention.query_key_value.weight",
+            "gpt_neox.layers.7.attention.adapter.query_key_value.weight",
+            "gpt_neox.layers.7.attention.query_key_value.weight_scale_inv",
+        ] {
+            layout.observe(other, TensorDtype::BF16, &[12, 3]).unwrap();
+        }
+        assert_eq!(layout.gqa_width, None);
+        for shape in [&[72][..], &[71, 24], &[72, 23], &[3, 24, 24]] {
+            assert!(layout.observe(name, TensorDtype::F16, shape).is_err());
+        }
+        layout.observe(name, TensorDtype::BF16, &[72, 24]).unwrap();
+        layout.check_gqa_width(6, 4).unwrap();
+        assert!(layout.check_gqa_width(2, 4).is_err());
+        assert!(layout
+            .observe(
+                "model.layers.8.self_attn.k_proj.weight",
+                TensorDtype::F32,
+                &[8, 24]
+            )
+            .is_err());
+        let mut mla = KvLayout::new(24, Some(8), Some(4));
+        assert!(mla.observe(name, TensorDtype::F32, &[72, 24]).is_err());
     }
 
     #[test]
