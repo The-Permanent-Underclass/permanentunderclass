@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from heapq import nsmallest
 from itertools import accumulate
 
@@ -128,7 +128,15 @@ def _equivalent_slots(problem, fleet):
         if rank:
             key = (rank, slot.mem_bw_gbps, slot.compute_tflops, _hop(problem.payload, slot.uplink_mbps))
             groups.setdefault(key, Counter())[slot] = count
-    return {next(iter(group)): group for group in groups.values()}
+    # Round planning capacity down to the largest span it can actually host.
+    # This also coalesces residual inventories across performance classes in
+    # the capacity DP. Restore the original records before reporting bytes.
+    representatives = {}
+    for (rank, *_), group in groups.items():
+        slot = next(iter(group))
+        budget = demands[rank - 1] + slot.pending_bytes
+        representatives[replace(slot, usable_bytes=budget)] = group
+    return representatives
 
 
 # Fixed inventory budget, independent of fleet size. At most 12 counters
@@ -175,17 +183,103 @@ def _shortest(problem, fleet, edges, strides):
     return min(paths[problem.length].values(), key=lambda p: p.cost, default=None)
 
 
+def _capacity_cuts(problem, slots):
+    """Find a feasible partition independent of speed or slot order.
+
+    At most one slot per atomic block can be useful, so retain just the
+    largest such capacities. For each residual capacity multiset, keep only
+    the furthest reachable prefix: any shorter prefix's continuation can be
+    trimmed to start there. All demands are positive, including KV.
+    """
+    cuts = problem.cuts
+    prefix = [problem.required(0, c) for c in cuts]
+    capacities = tuple(s.available for s in reversed(slots[:len(cuts) - 1]))
+    frontier = {capacities: (0,)}
+    while frontier:
+        following = {}
+        for remaining, path in frontier.items():
+            start = path[-1]
+            if sum(remaining) < prefix[-1] - prefix[start]:
+                continue
+            last = start
+            for i, capacity in enumerate(remaining):
+                # Extend to the furthest legal cut. For equal reach, consume
+                # the smallest fit: the larger slot can replace it anywhere.
+                end = bisect_right(prefix, prefix[start] + capacity) - 1
+                if end == last:
+                    continue
+                if end == len(cuts) - 1:
+                    return [cuts[j] for j in (*path, end)]
+                last = end
+                rest = remaining[:i] + remaining[i + 1:]
+                if rest not in following or following[rest][-1] < end:
+                    following[rest] = (*path, end)
+        frontier = following
+    return None
+
+
+def _fit_cuts(problem, fleet, cuts):
+    """Assign the most demanding spans first, then optimize in that order.
+
+    Fitting slots form nested sets. Choosing the cheapest fit for the largest
+    outstanding span cannot strand a smaller span: their slots can be swapped.
+    """
+    stock = fleet.copy()
+    order = [None] * (len(cuts) - 1)
+    demands = [problem.required(a, b) for a, b in zip(cuts, cuts[1:])]
+    for i in sorted(range(len(demands)), key=demands.__getitem__, reverse=True):
+        weights = problem.weights[cuts[i + 1]] - problem.weights[cuts[i]]
+        slot = min((s for s in stock if s.available >= demands[i]),
+                   key=lambda s: problem.seconds(s, weights, demands[i]), default=None)
+        if slot is None:
+            return None
+        order[i] = slot
+        stock[slot] -= 1
+        if not stock[slot]:
+            del stock[slot]
+    return _ordered(problem, order)
+
+
+def _repair(problem, fleet, path):
+    """Shortlist timed orders, then check capacity without ordering constraints."""
+    # No path can use more copies of a capacity than there are legal blocks.
+    # Prefer the fastest classes for the model's overall weight/KV mix.
+    total = problem.required(0, problem.length)
+    ranked = sorted(fleet, key=lambda s: (-s.available, problem.seconds(s, problem.weights[-1], total)))
+    slots = []
+    room = 0
+    for slot in ranked:
+        if not slots or slots[-1].available != slot.available:
+            room = len(problem.cuts) - 1
+        copies = min(fleet[slot], room)
+        slots.extend([slot] * copies)
+        room -= copies
+
+    # Try to preserve the timed DP's cuts even when it overdraws a class.
+    cuts = []
+    while path:
+        cuts.append(path.end)
+        path = path.previous
+    candidates = (_fit_cuts(problem, fleet, cuts[::-1]),
+                  _ordered(problem, slots), _ordered(problem, reversed(slots)))
+    best = min((p for p in candidates if p), key=lambda p: p.cost, default=None)
+    if best:
+        return best
+    # Neither capacity order nor the timed cuts prove infeasibility.
+    cuts = _capacity_cuts(problem, slots)
+    return _fit_cuts(problem, fleet, cuts) if cuts else None
+
+
 def _ring_dp(problem, fleet):
     """Add inventory constraints only when the minimum-time path exceeds stock.
 
     A relaxed optimum that fits is also optimal with all counts enforced.
-    For many binding inventories shortlist both capacity orders with skips
-    rather than growing the state space or enumerating cycles.
+    Bound the timing shortlist, not the feasibility decision.
     """
     edges = _shortlists(problem, fleet)
     strides = {}
     states = 1
-    while states <= _STATE_LIMIT:
+    while True:
         path = _shortest(problem, fleet, edges, strides)
         demand = Counter()
         current = path
@@ -195,15 +289,17 @@ def _ring_dp(problem, fleet):
         overdrawn = [s for s in demand if demand[s] > fleet[s]]
         if not overdrawn:
             return path
+        if not strides:
+            # If even the entire timing shortlist lacks the required bytes,
+            # no amount of counter refinement can yield a stocked path on it.
+            listed = {s for _, _, choices in edges for _, s in choices}
+            if sum(s.available * fleet[s] for s in listed) < problem.required(0, problem.length):
+                return _repair(problem, fleet, path)
         for slot in overdrawn:
             strides[slot] = states
             states *= fleet[slot] + 1
             if states > _STATE_LIMIT:
-                break
-    slots = [s for s in sorted(fleet, key=lambda s: -s.available)
-             for _ in range(min(fleet[s], len(problem.cuts) - 1))]
-    candidates = (_ordered(problem, slots), _ordered(problem, reversed(slots)))
-    return min((p for p in candidates if p), key=lambda p: p.cost, default=None)
+                return _repair(problem, fleet, path)
 
 
 def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",

@@ -156,6 +156,9 @@ class Model:
 def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16"):
     """Read a local model; explicit byte counts take precedence over inferred shapes."""
     config = mapping(read_json(config_path), "config")
+    # HF exports unset optional fields as null. Required dimensions still
+    # go through the same validation as missing keys.
+    config = {name: value for name, value in config.items() if value is not None}
     dims = _Dimensions(config)
     dtype = _dtype(config, weight_dtype)
     if kv_dtype not in KV_BYTES:

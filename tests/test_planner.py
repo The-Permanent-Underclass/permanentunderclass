@@ -193,6 +193,19 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(model.layer_weight_bytes, (2 * (8192 * 2 + 128),))
         self.assertEqual(model.kv_bytes_per_layer_tok, 32768)
 
+    def test_null_hf_defaults_do_not_mask_missing_dimensions(self):
+        config = dict(LLAMA, num_hidden_layers=1, head_dim=None, num_key_value_heads=None,
+                      kv_lora_rank=None, qk_rope_head_dim=None, quantization_config=None)
+        self.manifest(config, frontier_index(config))
+        model = load_model(self.config, self.index)
+        self.assertEqual(model.kv_bytes_per_layer_tok, 2 * 64 * 128 * 2)
+        self.assertEqual(model.weight_dtype, "bf16")
+        for bad in (dict(config, hidden_size=None), dict(config, kv_lora_rank=512),
+                    dict(config, head_dim=0), dict(config, quantization_config=False)):
+            self.config.write_text(json.dumps(bad))
+            with self.subTest(config=bad), self.assertRaises(ValueError):
+                load_model(self.config, self.index)
+
     def test_fp8_inverse_scales_and_packed_experts(self):
         config = dict(DEEPSEEK, num_hidden_layers=1, first_k_dense_replace=0, num_local_experts=256)
         del config["n_routed_experts"]
@@ -320,6 +333,51 @@ class PlannerTests(unittest.TestCase):
         self.assert_plan(output)
         self.assertCountEqual([s["class_name"] for s in output["stages"]],
                               [s["class_name"] for s in buckets])
+
+    def test_repartition_after_timing_shortlist_exhaustion(self):
+        # Remote ends need 64 B each, every other layer 48 B. Only a large
+        # slot can host either end or the indivisible [15, 17) block. The
+        # relaxed timing path uses 17 large slots, but only 14 exist.
+        self.small((40,) * 32)
+        index = json.loads(self.index.read_text())
+        for name in ("model.embed_tokens.weight", "lm_head.weight"):
+            index["weight_map"][name] = "m.safetensors"
+        self.index.write_text(json.dumps(index))
+        large = [dict(GPU, count=1, class_name=f"large_{i}", usable_memory_bytes=96,
+                      mem_bw_gbps=1000 + i) for i in range(14)]
+        small = dict(GPU, count=6, class_name="small", usable_memory_bytes=50,
+                     pending_bytes=[2] * 6)
+        for strategy in ("dp", "largest-remainder"):
+            args = ("--ctx-len", "1", "--strategy", strategy, "--remote-boundary",
+                    "--forbidden-cuts", "16")
+            self.hardware(*large, small)
+            output = self.cli(*args)
+            self.assert_plan(output)
+            stages = output["stages"]
+            self.assertEqual(len(stages), 20)
+            self.assertCountEqual([s["class_name"] for s in stages],
+                                  [s["class_name"] for s in large] + ["small"] * 6)
+            self.assertIn((15, 17), [(s["layer_start"], s["layer_end"]) for s in stages])
+            # Aggregate bytes still suffice. Losing a single small slot leaves
+            # only 29 interior layer positions after charging both boundaries.
+            self.hardware(*large, dict(small, pending_bytes=[2] * 5 + [3]))
+            self.cli(*args, code=1)
+
+    def test_thousand_performance_buckets_reserve_interior_capacity(self):
+        self.small((40,) * 39 + (80,) + (40,) * 40)
+        self.hardware(dict(GPU, count=1, class_name="large", usable_memory_bytes=88),
+                      *(dict(GPU, count=1, class_name=f"small_{i}", usable_memory_bytes=80,
+                             pending_bytes=i % 32, mem_bw_gbps=1000 + i) for i in range(999)))
+        output = self.cli("--ctx-len", "1")
+        self.assert_plan(output)
+        stages = output["stages"]
+        self.assertEqual(stages[39]["class_name"], "large")
+        self.assertEqual(len({s["class_name"] for s in stages}), 80)
+        for stage in stages:
+            if stage["class_name"] != "large":
+                pending = int(stage["class_name"].split("_")[1]) % 32
+                self.assertEqual(stage["pending_bytes"], pending)
+                self.assertEqual(stage["available_bytes"], 80 - pending)
 
     def test_dp_chooses_more_stages_if_one_slow_hop_costs_more(self):
         self.small()

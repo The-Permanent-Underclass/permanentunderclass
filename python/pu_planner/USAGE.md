@@ -38,6 +38,8 @@ Use hardware labels, not hostnames. The planner accepts only aggregate fields. I
 
 `dp` minimizes estimated decode time over legal cuts and shortlisted buckets. Stage time is the larger of resident weight-plus-KV read time and matrix compute time (two FLOPs per parameter per batch row). Defaults: 500 GB/s and 50 TFLOP/s. Each stage pays one outgoing hop; the client adds one ingress hop. The link model uses BF16 hidden rows, 200 ms RTT and the minimum of class uplink, 4 MB/s circuit, 10 MB/s guard and 500 × 498 bytes per RTT of SENDME credit. `uplink_mbps` uses decimal MB/s.
 
-The DP introduces counters only for overdrawn hardware buckets. Above 4,096 inventory states it shortlists ascending and descending capacity orders with optional skips. `largest-remainder` apportions layers by net capacity, then minimizes deviations from those quotas under byte and cut constraints. If that order cannot fit, it retries with the ring planner.
+The timing DP adds counters only for overdrawn hardware buckets. If the shortlist lacks capacity or needs more than 4,096 inventory states, the planner compares three orders: largest spans assigned first to their fastest fitting classes, ascending capacity, and descending capacity. Each order allows skips and new cuts. If none fits, a separate capacity DP tracks the furthest legal prefix for each remaining set of capacities. It can reserve large slots for interior blocks or both remote boundaries regardless of class speed.
 
-Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no feasible plan in the search, `2` invalid input.
+`largest-remainder` apportions layers by net capacity, then minimizes deviations from those quotas under byte and cut constraints. If that order cannot fit, it retries with the ring planner.
+
+Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no byte-feasible legal split, `2` invalid input.
