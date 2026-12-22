@@ -8,7 +8,7 @@ use crate::classify::{classify_tensor, LayerRange, TensorPlacement};
 use crate::error::{Result, ShardError};
 use crate::manifest::{ModelManifest, ShardEntry, MAX_MANIFEST_JSON_BYTES};
 use crate::merkle::{validate_chunk_size, StreamingMerkleRoot, CHUNK_DOMAIN};
-use crate::path_safety::{open_standalone_regular_file_anchored, read_file_bounded, CheckedDir};
+use crate::path_safety::{open_standalone_regular_file_anchored, BoundedReader, CheckedDir};
 use crate::safetensors_io::{
     parse_safetensors_header_bytes_opts, SafetensorsHeader, MAX_SAFETENSORS_HEADER_BYTES,
 };
@@ -42,11 +42,30 @@ pub(crate) struct VerifiedShardHandle {
 /// Load and strictly validate `manifest.json` while anchoring the store root directory
 /// without following any symlinks along any path component (`INV-2`, `INV-7`, `S2`).
 pub(crate) fn load_manifest_anchored(manifest_path: &Path) -> Result<(CheckedDir, ModelManifest)> {
-    let (store_dir, full_path, mut file, file_len) =
+    let (store_dir, full_path, file, file_len) =
         open_standalone_regular_file_anchored(manifest_path)?;
-    let bytes = read_file_bounded(&mut file, file_len, MAX_MANIFEST_JSON_BYTES, &full_path)?;
-    let manifest: ModelManifest = serde_json::from_slice(&bytes)
-        .map_err(|e| ShardError::json(full_path.display().to_string(), e))?;
+    if file_len > MAX_MANIFEST_JSON_BYTES {
+        return Err(ShardError::FileTooLarge {
+            path: full_path,
+            size: file_len,
+            max: MAX_MANIFEST_JSON_BYTES,
+        });
+    }
+    let mut reader = BufReader::with_capacity(
+        VERIFY_READ_BUF_BYTES,
+        BoundedReader::new(file, MAX_MANIFEST_JSON_BYTES),
+    );
+    let parsed_res: std::result::Result<ModelManifest, serde_json::Error> =
+        serde_json::from_reader(&mut reader);
+    let bounded = reader.into_inner();
+    if bounded.exceeded() {
+        return Err(ShardError::FileTooLarge {
+            path: full_path,
+            size: bounded.read_bytes(),
+            max: MAX_MANIFEST_JSON_BYTES,
+        });
+    }
+    let manifest = parsed_res.map_err(|e| ShardError::json(full_path.display().to_string(), e))?;
     manifest.validate()?;
     Ok((store_dir, manifest))
 }
@@ -574,15 +593,16 @@ where
     after_idx_pass_hook()?;
 
     // 2. Pass A: Stream every chunk with fixed 64 KiB buffer, checking every chunk digest
-    //    against `chunks.idx` and finalizing against `expected_root` BEFORE parsing the header.
-    //    Simultaneously capture the exact bounded header bytes from this root-authenticated stream
-    //    so header parsing NEVER reads unauthenticated bytes from disk (`INV-2`, `R07`, `S2`).
+    //    against `chunks.idx` and finalizing against `expected_root` BEFORE allocating ANY
+    //    header buffer driven by the 8-byte length prefix (`INV-2`, `INV-7`, `R07`, `S2`).
+    //    Simultaneously compute a stack-only BLAKE3 digest of `[0..8+captured_header_len)` so
+    //    the subsequent bounded header read is cryptographically bound to this root-verified stream.
     let mut read_buf = vec![0u8; VERIFY_READ_BUF_BYTES];
     let mut len_buf = [0u8; 8];
     let mut header_len_known = false;
     let mut captured_header_len: u64 = 0;
     let mut header_target_end: Option<u64> = None;
-    let mut header_bytes: Vec<u8> = Vec::new();
+    let mut header_section_hasher = blake3::Hasher::new();
     {
         shard_file
             .seek(SeekFrom::Start(0))
@@ -611,14 +631,12 @@ where
                     actual: shard.total_bytes - remaining + (n as u64),
                 });
             }
-            // Verify chunk stream FIRST so corrupt bytes fail with ChunkHashMismatch before
-            // growing `header_bytes`.
             verifier.update(&read_buf[..n])?;
 
             let slice_start = file_pos;
             let slice_end = file_pos + (n as u64);
 
-            // Capture header length prefix `[0..8)`.
+            // Capture header length prefix `[0..8)` into stack array (zero heap allocation).
             if slice_start < 8 {
                 let copy_end = slice_end.min(8);
                 let dst_start = slice_start as usize;
@@ -634,31 +652,20 @@ where
                     if let Some(end) = 8u64.checked_add(captured_header_len) {
                         if end <= shard.total_bytes {
                             header_target_end = Some(end);
+                            header_section_hasher.update(&len_buf);
                         }
                     }
                 }
             }
 
-            // Capture bounded header bytes `[8..8+header_len)` from the exact stream verified above,
-            // capping Vec growth at `captured_header_len` so we never overshoot by 2x.
+            // Hash `[8..8+captured_header_len)` in-stream with zero heap allocation.
             if let Some(target_end) = header_target_end {
                 if slice_end > 8 && slice_start < target_end {
                     let cap_start = slice_start.max(8);
                     let cap_end = slice_end.min(target_end);
                     let buf_off = (cap_start - slice_start) as usize;
                     let buf_len = (cap_end - cap_start) as usize;
-                    let needed = header_bytes.len() + buf_len;
-                    if header_bytes.capacity() < needed {
-                        let max_cap = usize::try_from(captured_header_len)
-                            .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
-                        let next_cap = header_bytes
-                            .capacity()
-                            .saturating_mul(2)
-                            .max(needed)
-                            .min(max_cap);
-                        header_bytes.reserve_exact(next_cap - header_bytes.len());
-                    }
-                    header_bytes.extend_from_slice(&read_buf[buf_off..buf_off + buf_len]);
+                    header_section_hasher.update(&read_buf[buf_off..buf_off + buf_len]);
                 }
             }
 
@@ -679,9 +686,8 @@ where
         verifier.finalize(&expected_root)?;
     }
 
-    after_pass_a_hook()?;
-
-    // Validate header framing from the root-authenticated bytes captured during Pass A.
+    // Validate header framing ONLY AFTER the full shard stream (including chunk 0 containing
+    // `len_buf` and every chunk containing the header) has been authenticated against `expected_root`.
     if shard.total_bytes < 8 {
         return Err(ShardError::InvalidSafetensorsHeader(format!(
             "file '{}' is too short ({} bytes, minimum 8)",
@@ -709,19 +715,60 @@ where
             shard.total_bytes
         )));
     }
-    if (header_bytes.len() as u64) != captured_header_len {
-        return Err(ShardError::InvalidSafetensorsHeader(format!(
-            "captured header length {} != declared {}",
-            header_bytes.len(),
-            captured_header_len
-        )));
+
+    let pass_a_header_digest = *header_section_hasher.finalize().as_bytes();
+
+    // Fallibly allocate and read the authenticated header bytes from the same open descriptor,
+    // verifying their exact BLAKE3 digest against `pass_a_header_digest` so concurrent in-place
+    // mutations cannot substitute unauthenticated header bytes (`INV-2`, `INV-7`, `S2`).
+    let header_len_usize = usize::try_from(captured_header_len)
+        .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
+    let mut header_bytes = Vec::new();
+    header_bytes
+        .try_reserve_exact(header_len_usize)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: captured_header_len,
+            context: format!("verified safetensors header {}", shard_path.display()),
+        })?;
+    header_bytes.resize(header_len_usize, 0);
+
+    shard_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| ShardError::io(shard_path, e))?;
+    let mut recheck_len_buf = [0u8; 8];
+    let len_read = read_up_to(shard_file, &mut recheck_len_buf, shard_path)?;
+    if len_read < 8 {
+        return Err(ShardError::FileSizeMismatch {
+            path: shard_path.to_path_buf(),
+            expected: shard.total_bytes,
+            actual: len_read as u64,
+        });
+    }
+    let hdr_read = read_up_to(shard_file, &mut header_bytes, shard_path)?;
+    if hdr_read < header_len_usize {
+        return Err(ShardError::FileSizeMismatch {
+            path: shard_path.to_path_buf(),
+            expected: shard.total_bytes,
+            actual: 8u64.saturating_add(hdr_read as u64),
+        });
+    }
+    let mut recheck_hasher = blake3::Hasher::new();
+    recheck_hasher.update(&recheck_len_buf);
+    recheck_hasher.update(&header_bytes);
+    let recheck_digest = *recheck_hasher.finalize().as_bytes();
+    if recheck_len_buf != len_buf || recheck_digest != pass_a_header_digest {
+        return Err(ShardError::PayloadIntegrityMismatch {
+            shard_id: shard.shard_id.clone(),
+            tensor: "<header>".to_string(),
+            expected: hex::encode(pass_a_header_digest),
+            actual: hex::encode(recheck_digest),
+        });
     }
 
+    after_pass_a_hook()?;
+
     let header_section_digest = if collect_tensor_digests {
-        let mut h = blake3::Hasher::new();
-        h.update(&len_buf);
-        h.update(&header_bytes);
-        Some(*h.finalize().as_bytes())
+        Some(pass_a_header_digest)
     } else {
         None
     };

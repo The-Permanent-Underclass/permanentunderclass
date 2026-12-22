@@ -184,6 +184,111 @@ fn model_manifest_v1_exact_176_byte_roundtrip_and_negative_checks() {
     let mut bad_res = packed;
     bad_res[175] = 1;
     assert!(ModelManifestV1::unpack(&bad_res).is_err());
+
+    // F5: Unknown dtype_id (0 and 65535) must be rejected on both pack and unpack.
+    for bad_dtype_id in [0u16, 17u16, u16::MAX] {
+        let mut raw = packed;
+        raw[8..10].copy_from_slice(&bad_dtype_id.to_le_bytes());
+        assert!(
+            matches!(
+                ModelManifestV1::unpack(&raw),
+                Err(ShardError::BinaryCodec(_))
+            ),
+            "expected BinaryCodec for unknown dtype_id={bad_dtype_id}"
+        );
+        let mut bad_m = m.clone();
+        bad_m.dtype_id = bad_dtype_id;
+        assert!(matches!(bad_m.pack(), Err(ShardError::BinaryCodec(_))));
+    }
+
+    // F5: Zero structural/capacity fields must be rejected on unpack and pack.
+    for (label, offset, zero_len) in [
+        ("hidden_size", 16usize, 4usize),
+        ("vocab_size", 20, 4),
+        ("kv_bytes_per_token_per_layer", 52, 4),
+        ("total_model_bytes", 56, 8),
+    ] {
+        let mut raw = packed;
+        raw[offset..offset + zero_len].fill(0);
+        assert!(
+            matches!(
+                ModelManifestV1::unpack(&raw),
+                Err(ShardError::BinaryCodec(_))
+            ),
+            "expected BinaryCodec when {label}=0"
+        );
+    }
+
+    // F5: first_k_dense_replace > num_layers rejected.
+    let mut bad_dense = packed;
+    bad_dense[40..44].copy_from_slice(&62u32.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&bad_dense),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    // F5: MLA kv_bytes_per_token_per_layer = 1 with BF16 (2 B/elem) is impossible -> rejected.
+    let mut bad_mla_kv = packed;
+    bad_mla_kv[52..56].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&bad_mla_kv),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    // F5: num_routed_experts > 0 without MODEL_FLAG_IS_MOE rejected.
+    let mut bad_moe_flag = packed;
+    bad_moe_flag[10..12].copy_from_slice(&MODEL_FLAG_HAS_MLA.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&bad_moe_flag),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    // F5: Non-MLA model checks exact 2 * num_kv_heads * head_dim * dtype_bytes.
+    let non_mla = ModelManifestV1 {
+        version: MANIFEST_BINARY_VERSION_V1,
+        arch_id: 1,
+        dtype_id: 1, // F32 (4 bytes)
+        flags: 0,
+        num_layers: 32,
+        hidden_size: 4096,
+        vocab_size: 32_000,
+        num_kv_heads: 8,
+        head_dim: 128,
+        num_routed_experts: 0,
+        num_experts_per_tok: 0,
+        first_k_dense_replace: 0,
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        shard_count: 4,
+        kv_bytes_per_token_per_layer: 2 * 8 * 128 * 4,
+        total_model_bytes: 1_000_000,
+        model_id_hash: [0x11; 32],
+        config_digest: [0x22; 32],
+        shards_root: [0x33; 32],
+    };
+    let non_mla_packed = non_mla.pack().unwrap();
+    assert_eq!(ModelManifestV1::unpack(&non_mla_packed).unwrap(), non_mla);
+
+    // Tamper non-MLA kv_bytes_per_token_per_layer to 1 -> rejected.
+    let mut bad_non_mla_kv = non_mla_packed;
+    bad_non_mla_kv[52..56].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&bad_non_mla_kv),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    // Tamper non-MLA num_kv_heads=0 or head_dim=0 -> rejected.
+    let mut zero_kv_heads = non_mla_packed;
+    zero_kv_heads[24..28].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&zero_kv_heads),
+        Err(ShardError::BinaryCodec(_))
+    ));
+    let mut zero_head_dim = non_mla_packed;
+    zero_head_dim[28..32].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&zero_head_dim),
+        Err(ShardError::BinaryCodec(_))
+    ));
 }
 
 #[test]
@@ -237,6 +342,96 @@ fn shard_manifest_v1_exact_160_byte_roundtrip_and_negative_checks() {
     bad_range[8..10].copy_from_slice(&8u16.to_le_bytes());
     bad_range[10..12].copy_from_slice(&8u16.to_le_bytes());
     assert!(ShardManifestV1::unpack(&bad_range).is_err());
+
+    // F5: Layer-scoped shard kinds with absent bounds (NONE_U16, NONE_U16) MUST fail pack & unpack.
+    for layer_kind in [
+        ShardKind::LayerRange,
+        ShardKind::RoutedExpert,
+        ShardKind::SharedExpert,
+        ShardKind::Attn,
+        ShardKind::DenseMlp,
+    ] {
+        let mut raw = packed;
+        raw[6..8].copy_from_slice(&layer_kind.to_u16().to_le_bytes());
+        raw[8..10].copy_from_slice(&NONE_U16.to_le_bytes());
+        raw[10..12].copy_from_slice(&NONE_U16.to_le_bytes());
+        assert!(
+            matches!(
+                ShardManifestV1::unpack(&raw),
+                Err(ShardError::BinaryCodec(_))
+            ),
+            "expected BinaryCodec for {layer_kind:?} with absent layer bounds"
+        );
+
+        let mut bad_s = s.clone();
+        bad_s.kind = layer_kind;
+        bad_s.layer_start = NONE_U16;
+        bad_s.layer_end = NONE_U16;
+        assert!(matches!(bad_s.pack(), Err(ShardError::BinaryCodec(_))));
+    }
+
+    // F5: Shared boundary shard kinds (`Embed`, `Norm`, `LmHead`) with layer bounds `[0, 1)`
+    // MUST fail pack & unpack, while `(NONE_U16, NONE_U16)` MUST succeed.
+    for shared_kind in [ShardKind::Embed, ShardKind::Norm, ShardKind::LmHead] {
+        let mut raw_with_range = packed;
+        raw_with_range[6..8].copy_from_slice(&shared_kind.to_u16().to_le_bytes());
+        raw_with_range[8..10].copy_from_slice(&0u16.to_le_bytes());
+        raw_with_range[10..12].copy_from_slice(&1u16.to_le_bytes());
+        assert!(
+            matches!(
+                ShardManifestV1::unpack(&raw_with_range),
+                Err(ShardError::BinaryCodec(_))
+            ),
+            "expected BinaryCodec for {shared_kind:?} with layer bounds [0, 1)"
+        );
+
+        let mut bad_s = s.clone();
+        bad_s.kind = shared_kind;
+        bad_s.layer_start = 0;
+        bad_s.layer_end = 1;
+        assert!(matches!(bad_s.pack(), Err(ShardError::BinaryCodec(_))));
+
+        // Valid shared boundary shard with absent bounds and expert_id=NONE_U16.
+        let valid_shared = ShardManifestV1 {
+            kind: shared_kind,
+            layer_start: NONE_U16,
+            layer_end: NONE_U16,
+            expert_id: NONE_U16,
+            ..s.clone()
+        };
+        let valid_bytes = valid_shared.pack().unwrap();
+        assert_eq!(ShardManifestV1::unpack(&valid_bytes).unwrap(), valid_shared);
+
+        // Shared boundary shard with non-NONE expert_id rejected.
+        let mut bad_exp = valid_bytes;
+        bad_exp[12..14].copy_from_slice(&3u16.to_le_bytes());
+        assert!(matches!(
+            ShardManifestV1::unpack(&bad_exp),
+            Err(ShardError::BinaryCodec(_))
+        ));
+    }
+
+    // F5: Non-RoutedExpert layer shard with expert_id != NONE_U16 rejected;
+    // RoutedExpert with valid range and expert_id = 7 accepted.
+    let mut bad_layer_exp = packed;
+    bad_layer_exp[12..14].copy_from_slice(&7u16.to_le_bytes());
+    assert!(matches!(
+        ShardManifestV1::unpack(&bad_layer_exp),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    let valid_routed = ShardManifestV1 {
+        kind: ShardKind::RoutedExpert,
+        layer_start: 1,
+        layer_end: 2,
+        expert_id: 7,
+        ..s
+    };
+    let routed_bytes = valid_routed.pack().unwrap();
+    assert_eq!(
+        ShardManifestV1::unpack(&routed_bytes).unwrap(),
+        valid_routed
+    );
 }
 
 #[test]

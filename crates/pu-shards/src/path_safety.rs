@@ -7,11 +7,32 @@ use crate::error::{Result, ShardError};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum allowed manifest-supplied relative path byte length (`PATH_MAX` cap; `INV-7`, `S2`).
+pub const MAX_REL_PATH_BYTES: usize = 4_096;
+
+/// Maximum allowed single path component byte length (`NAME_MAX` cap; `INV-7`, `S2`).
+pub const MAX_PATH_COMPONENT_BYTES: usize = 255;
+
+/// Maximum allowed directory nesting depth for relative paths (`INV-7`, `S2`).
+pub const MAX_REL_PATH_DEPTH: usize = 64;
+
 /// Windows reserved device names (case-insensitive stem check).
 const WINDOWS_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+fn truncate_path_for_error(path: &str) -> String {
+    const MAX_DISPLAY: usize = 256;
+    if path.len() <= MAX_DISPLAY {
+        return path.to_string();
+    }
+    let mut end = MAX_DISPLAY;
+    while end > 0 && !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes)", &path[..end], path.len())
+}
 
 /// File type reported by symlink-free metadata inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,10 +84,60 @@ fn validate_single_component_name(name: &str, full_context: &Path) -> Result<()>
     Ok(())
 }
 
-/// Read an opened file up to `max_bytes` fail-closed (`INV-7`, `S2`).
+/// Streaming byte-bounded reader that stops immediately if the underlying stream yields more
+/// than `max_bytes`, protecting against concurrent file growth without buffering the full file (`INV-7`, `S2`).
+pub(crate) struct BoundedReader<R> {
+    inner: R,
+    max_bytes: u64,
+    read_bytes: u64,
+    exceeded: bool,
+}
+
+impl<R> BoundedReader<R> {
+    pub(crate) fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            max_bytes,
+            read_bytes: 0,
+            exceeded: false,
+        }
+    }
+
+    pub(crate) const fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    pub(crate) const fn read_bytes(&self) -> u64 {
+        self.read_bytes
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.exceeded {
+            return Err(std::io::Error::other("file exceeded maximum allowed size"));
+        }
+        let remaining_allowed = self.max_bytes.saturating_sub(self.read_bytes);
+        let probe_limit = remaining_allowed.saturating_add(1);
+        let max_read = (buf.len() as u64).min(probe_limit) as usize;
+        if max_read == 0 {
+            return Ok(0);
+        }
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.max_bytes {
+            self.exceeded = true;
+            return Err(std::io::Error::other("file exceeded maximum allowed size"));
+        }
+        Ok(n)
+    }
+}
+
+/// Read an opened file up to `max_bytes` fail-closed with fallible allocation (`INV-7`, `S2`).
 ///
-/// Checks `opened_len > max_bytes` BEFORE reading or allocating, and bounds the read
-/// with `take(max_bytes + 1)` so concurrent file growth cannot cause unbounded memory use.
+/// Checks `opened_len > max_bytes` BEFORE reading or allocating, uses `try_reserve_exact` so
+/// tight memory limits return a controlled error instead of aborting, and caps reads at
+/// `max_bytes + 1` so concurrent file growth cannot cause unbounded memory use.
 pub(crate) fn read_file_bounded(
     file: &mut File,
     opened_len: u64,
@@ -80,79 +151,129 @@ pub(crate) fn read_file_bounded(
             max: max_bytes,
         });
     }
-    let limit = max_bytes
-        .checked_add(1)
-        .ok_or(ShardError::ArithmeticOverflow("bounded read limit"))?;
-    let initial_cap = opened_len.min(1024 * 1024) as usize;
-    let mut buf = Vec::with_capacity(initial_cap);
-    file.take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|e| ShardError::io(path, e))?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(ShardError::FileTooLarge {
-            path: path.to_path_buf(),
-            size: buf.len() as u64,
-            max: max_bytes,
-        });
+    let opened_usize = usize::try_from(opened_len)
+        .map_err(|_| ShardError::ArithmeticOverflow("bounded read opened_len usize"))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(opened_usize)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: opened_len,
+            context: format!("reading {}", path.display()),
+        })?;
+
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ShardError::io(path, e)),
+        };
+        let new_len = (buf.len() as u64)
+            .checked_add(n as u64)
+            .ok_or(ShardError::ArithmeticOverflow("bounded read total"))?;
+        if new_len > max_bytes {
+            return Err(ShardError::FileTooLarge {
+                path: path.to_path_buf(),
+                size: new_len,
+                max: max_bytes,
+            });
+        }
+        if buf.capacity() < buf.len() + n {
+            buf.try_reserve_exact(n)
+                .map_err(|_| ShardError::MemoryLimitExceeded {
+                    requested_bytes: new_len,
+                    context: format!("growing buffer for {}", path.display()),
+                })?;
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
 }
 
 /// Validate a manifest-supplied relative path against traversal, absolute paths,
-/// backslashes, control characters, NUL bytes, and Windows reserved device names (`S2`).
+/// backslashes, control characters, NUL bytes, Windows reserved device names, and
+/// path byte-length / component-length / nesting-depth bounds BEFORE allocating (`INV-7`, `S2`).
 pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
     if rel.is_empty() {
         return Err(ShardError::UnsafePath {
-            path: rel.to_string(),
+            path: String::new(),
             reason: "path must not be empty".to_string(),
+        });
+    }
+
+    if rel.len() > MAX_REL_PATH_BYTES {
+        return Err(ShardError::UnsafePath {
+            path: truncate_path_for_error(rel),
+            reason: format!(
+                "path length {} exceeds maximum allowed {MAX_REL_PATH_BYTES} bytes",
+                rel.len()
+            ),
         });
     }
 
     if rel.chars().any(char::is_control) {
         return Err(ShardError::UnsafePath {
-            path: rel.to_string(),
+            path: truncate_path_for_error(rel),
             reason: "path contains NUL or control characters".to_string(),
         });
     }
 
     if rel.contains('\\') {
         return Err(ShardError::UnsafePath {
-            path: rel.to_string(),
+            path: truncate_path_for_error(rel),
             reason: "backslashes are forbidden".to_string(),
         });
     }
 
     if rel.starts_with('/') || rel.ends_with('/') {
         return Err(ShardError::UnsafePath {
-            path: rel.to_string(),
+            path: truncate_path_for_error(rel),
             reason: "leading or trailing slash is forbidden".to_string(),
         });
     }
 
     if rel.contains(':') {
         return Err(ShardError::UnsafePath {
-            path: rel.to_string(),
+            path: truncate_path_for_error(rel),
             reason: "colons are forbidden".to_string(),
         });
     }
 
-    let mut normalized = PathBuf::new();
+    // Validate depth, component lengths, traversal, and reserved names in one zero-allocation
+    // pass BEFORE constructing `PathBuf`.
+    let mut depth: usize = 0;
     for segment in rel.split('/') {
+        depth += 1;
+        if depth > MAX_REL_PATH_DEPTH {
+            return Err(ShardError::UnsafePath {
+                path: truncate_path_for_error(rel),
+                reason: format!("path depth exceeds maximum allowed {MAX_REL_PATH_DEPTH}"),
+            });
+        }
         if segment.is_empty() {
             return Err(ShardError::UnsafePath {
-                path: rel.to_string(),
+                path: truncate_path_for_error(rel),
                 reason: "empty path component (double slash)".to_string(),
+            });
+        }
+        if segment.len() > MAX_PATH_COMPONENT_BYTES {
+            return Err(ShardError::UnsafePath {
+                path: truncate_path_for_error(rel),
+                reason: format!(
+                    "component length {} exceeds maximum allowed {MAX_PATH_COMPONENT_BYTES} bytes",
+                    segment.len()
+                ),
             });
         }
         if segment == "." || segment == ".." {
             return Err(ShardError::UnsafePath {
-                path: rel.to_string(),
+                path: truncate_path_for_error(rel),
                 reason: format!("dot traversal component '{segment}' is forbidden"),
             });
         }
         if segment.ends_with('.') || segment.ends_with(' ') {
             return Err(ShardError::UnsafePath {
-                path: rel.to_string(),
+                path: truncate_path_for_error(rel),
                 reason: format!("component '{segment}' ends with dot or space"),
             });
         }
@@ -161,11 +282,14 @@ pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
         let upper = stem.to_ascii_uppercase();
         if WINDOWS_RESERVED.contains(&upper.as_str()) {
             return Err(ShardError::UnsafePath {
-                path: rel.to_string(),
+                path: truncate_path_for_error(rel),
                 reason: format!("component '{segment}' uses reserved device name '{upper}'"),
             });
         }
+    }
 
+    let mut normalized = PathBuf::with_capacity(rel.len());
+    for segment in rel.split('/') {
         normalized.push(segment);
     }
 
@@ -176,7 +300,7 @@ pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
             .any(|c| !matches!(c, Component::Normal(_)))
     {
         return Err(ShardError::UnsafePath {
-            path: rel.to_string(),
+            path: truncate_path_for_error(rel),
             reason: "path contains non-normal component".to_string(),
         });
     }
@@ -706,39 +830,28 @@ mod imp {
             Ok((full, file, meta.len()))
         }
 
-        /// Open a regular file at validated relative path `rel` under this anchored directory.
+        /// Open a regular file at validated relative path `rel` under this anchored directory,
+        /// walking components lazily without collecting the full path into a vector (`INV-7`, `S2`).
         pub fn open_regular_rel(&self, rel: &str) -> Result<(PathBuf, File, u64)> {
-            let rel_path = validate_safe_rel_path(rel)?;
-            let comps: Vec<&str> = rel_path
-                .components()
-                .map(|c| match c {
-                    Component::Normal(s) => s.to_str().ok_or_else(|| ShardError::UnsafePath {
-                        path: rel.to_string(),
-                        reason: "non-UTF-8 relative component".to_string(),
-                    }),
-                    _ => Err(ShardError::UnsafePath {
-                        path: rel.to_string(),
-                        reason: "non-normal relative component".to_string(),
-                    }),
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            let Some((&file_name, parent_dirs)) = comps.split_last() else {
-                return Err(ShardError::UnsafePath {
-                    path: rel.to_string(),
-                    reason: "relative path is empty".to_string(),
+            let _ = validate_safe_rel_path(rel)?;
+            let mut segments = rel.split('/').peekable();
+            let mut cur: Option<CheckedDir> = None;
+            while let Some(seg) = segments.next() {
+                if segments.peek().is_none() {
+                    return match cur {
+                        Some(dir) => dir.open_regular_name(seg),
+                        None => self.open_regular_name(seg),
+                    };
+                }
+                cur = Some(match cur {
+                    Some(dir) => dir.open_subdir(seg)?,
+                    None => self.open_subdir(seg)?,
                 });
-            };
-
-            if parent_dirs.is_empty() {
-                return self.open_regular_name(file_name);
             }
-
-            let mut cur = self.open_subdir(parent_dirs[0])?;
-            for &sub in &parent_dirs[1..] {
-                cur = cur.open_subdir(sub)?;
-            }
-            cur.open_regular_name(file_name)
+            Err(ShardError::UnsafePath {
+                path: String::new(),
+                reason: "relative path is empty".to_string(),
+            })
         }
 
         /// Create an owner-only (`0o700`) per-run private staging directory anchored inside `self`
@@ -1261,30 +1374,19 @@ mod imp {
         }
 
         pub fn open_regular_rel(&self, rel: &str) -> Result<(PathBuf, File, u64)> {
-            let rel_path = validate_safe_rel_path(rel)?;
+            let _ = validate_safe_rel_path(rel)?;
             let mut cur = Self::open_existing(&self.path)?;
-            let comps: Vec<&str> = rel_path
-                .components()
-                .map(|c| match c {
-                    Component::Normal(s) => s.to_str().ok_or_else(|| ShardError::UnsafePath {
-                        path: rel.to_string(),
-                        reason: "non-UTF-8 relative component".to_string(),
-                    }),
-                    _ => Err(ShardError::UnsafePath {
-                        path: rel.to_string(),
-                        reason: "non-normal relative component".to_string(),
-                    }),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let (&file_name, parent_dirs) =
-                comps.split_last().ok_or_else(|| ShardError::UnsafePath {
-                    path: rel.to_string(),
-                    reason: "empty relative path".to_string(),
-                })?;
-            for &sub in parent_dirs {
-                cur = cur.open_subdir(sub)?;
+            let mut segments = rel.split('/').peekable();
+            while let Some(seg) = segments.next() {
+                if segments.peek().is_none() {
+                    return cur.open_regular_name(seg);
+                }
+                cur = cur.open_subdir(seg)?;
             }
-            cur.open_regular_name(file_name)
+            Err(ShardError::UnsafePath {
+                path: String::new(),
+                reason: "empty relative path".to_string(),
+            })
         }
 
         pub(crate) fn create_private_staging_dir(&self, prefix: &str) -> Result<PrivateStagingDir> {
@@ -1354,40 +1456,73 @@ mod imp {
     }
 }
 
-/// Verify ALL ancestors of `root` and every path component of `rel` under `root` are not symlinks.
+/// Verify ALL ancestors of `root` and every path component of `rel` under `root` are not symlinks,
+/// enforcing relative path bounds and walking lazily without collecting into a vector (`INV-7`, `S2`).
 /// Returns the joined full path on success.
 pub fn check_no_symlinks(root: &Path, rel: &Path) -> Result<PathBuf> {
-    let mut cur_dir = CheckedDir::open_existing(root)?;
-    let comps: Vec<&str> = rel
-        .components()
-        .map(|c| match c {
-            Component::Normal(s) => s.to_str().ok_or_else(|| ShardError::UnsafePath {
-                path: rel.display().to_string(),
-                reason: "non-UTF-8 component during symlink check".to_string(),
-            }),
-            _ => Err(ShardError::UnsafePath {
-                path: rel.display().to_string(),
-                reason: "non-normal component during symlink check".to_string(),
-            }),
-        })
-        .collect::<Result<Vec<_>>>()?;
+    if rel.as_os_str().len() > MAX_REL_PATH_BYTES {
+        return Err(ShardError::UnsafePath {
+            path: truncate_path_for_error(&rel.to_string_lossy()),
+            reason: format!(
+                "relative path length {} exceeds maximum allowed {MAX_REL_PATH_BYTES} bytes",
+                rel.as_os_str().len()
+            ),
+        });
+    }
 
-    if comps.is_empty() {
+    let mut cur_dir = CheckedDir::open_existing(root)?;
+    let mut comps = rel.components().peekable();
+    if comps.peek().is_none() {
         return Ok(cur_dir.path().to_path_buf());
     }
 
-    let (&last, parents) = comps.split_last().unwrap();
-    for &p in parents {
-        cur_dir = cur_dir.open_subdir(p)?;
+    let mut depth: usize = 0;
+    while let Some(comp) = comps.next() {
+        depth += 1;
+        if depth > MAX_REL_PATH_DEPTH {
+            return Err(ShardError::UnsafePath {
+                path: truncate_path_for_error(&rel.to_string_lossy()),
+                reason: format!("path depth exceeds maximum allowed {MAX_REL_PATH_DEPTH}"),
+            });
+        }
+        let name = match comp {
+            Component::Normal(s) => {
+                if s.len() > MAX_PATH_COMPONENT_BYTES {
+                    return Err(ShardError::UnsafePath {
+                        path: truncate_path_for_error(&rel.to_string_lossy()),
+                        reason: format!(
+                            "component length {} exceeds maximum allowed {MAX_PATH_COMPONENT_BYTES} bytes",
+                            s.len()
+                        ),
+                    });
+                }
+                s.to_str().ok_or_else(|| ShardError::UnsafePath {
+                    path: truncate_path_for_error(&rel.to_string_lossy()),
+                    reason: "non-UTF-8 component during symlink check".to_string(),
+                })?
+            }
+            _ => {
+                return Err(ShardError::UnsafePath {
+                    path: truncate_path_for_error(&rel.to_string_lossy()),
+                    reason: "non-normal component during symlink check".to_string(),
+                });
+            }
+        };
+
+        if comps.peek().is_none() {
+            return match cur_dir.exists_no_follow(name)? {
+                Some(_) => Ok(cur_dir.path().join(name)),
+                None => Err(ShardError::Io {
+                    path: cur_dir.path().join(name),
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "path not found"),
+                }),
+            };
+        }
+
+        cur_dir = cur_dir.open_subdir(name)?;
     }
 
-    match cur_dir.exists_no_follow(last)? {
-        Some(_) => Ok(cur_dir.path().join(last)),
-        None => Err(ShardError::Io {
-            path: cur_dir.path().join(last),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "path not found"),
-        }),
-    }
+    Ok(cur_dir.path().to_path_buf())
 }
 
 /// Open a regular file at `root/rel` without allowing symlinks on any ancestor of `root`,

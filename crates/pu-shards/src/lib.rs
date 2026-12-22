@@ -36,11 +36,16 @@ pub use merkle::{
     StreamingChunkHasher, StreamingMerkleRoot, StreamingShardOutput, StreamingShardWriter,
     DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
 };
-pub use path_safety::{check_no_symlinks, validate_safe_rel_path};
+pub use path_safety::{
+    check_no_symlinks, validate_safe_rel_path, MAX_PATH_COMPONENT_BYTES, MAX_REL_PATH_BYTES,
+    MAX_REL_PATH_DEPTH,
+};
 pub use reassembler::{reassemble_model, ReassembleReport};
 pub use safetensors_io::{
     parse_safetensors_header, write_safetensors_from_slices, SafetensorsHeader, TensorDescriptor,
-    TensorDtype, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
+    TensorDtype, MAX_DISCARDED_METADATA_KEY_BYTES, MAX_METADATA_ENTRIES,
+    MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
+    MAX_WEIGHT_MAP_EXPANDED_BYTES,
 };
 pub use splitter::{
     split_model, SplitOptions, MAX_CONFIG_JSON_BYTES, MAX_CUMULATIVE_DESCRIPTOR_BYTES,

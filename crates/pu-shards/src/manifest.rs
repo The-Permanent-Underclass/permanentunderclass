@@ -15,8 +15,8 @@ use crate::error::{Result, ShardError};
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
 use crate::safetensors_io::{
-    deserialize_bounded_shape, deserialize_bounded_vec, TensorDtype, MAX_TENSOR_RANK,
-    MAX_TOTAL_TENSORS,
+    deserialize_bounded_shape, deserialize_bounded_vec, TensorDtype, MAX_METADATA_ENTRIES,
+    MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
 };
 
 /// Current JSON manifest schema version.
@@ -375,6 +375,10 @@ pub struct ModelManifest {
     pub first_k_dense_replace: u32,
     pub is_moe: bool,
     pub has_mla: bool,
+    #[serde(default)]
+    pub kv_lora_rank: Option<u32>,
+    #[serde(default)]
+    pub qk_rope_head_dim: Option<u32>,
     pub tied_embeddings: bool,
     pub chunk_size: u32,
     pub config_digest: String,
@@ -390,7 +394,7 @@ pub struct ModelManifest {
     pub shards: Vec<ShardEntry>,
     #[serde(
         default,
-        deserialize_with = "crate::safetensors_io::deserialize_unique_string_map"
+        deserialize_with = "crate::safetensors_io::deserialize_bounded_metadata_map"
     )]
     pub source_metadata: BTreeMap<String, String>,
 }
@@ -447,7 +451,37 @@ impl ModelManifest {
                 "kv_bytes_per_token_per_layer must be > 0".to_string(),
             ));
         }
-        if !self.has_mla {
+        if self.has_mla {
+            let lora_rank = self.kv_lora_rank.filter(|&r| r > 0).ok_or_else(|| {
+                ShardError::ManifestValidation(
+                    "MLA manifest (has_mla=true) must declare kv_lora_rank > 0".to_string(),
+                )
+            })?;
+            let rope_dim = self.qk_rope_head_dim.ok_or_else(|| {
+                ShardError::ManifestValidation(
+                    "MLA manifest (has_mla=true) must declare qk_rope_head_dim".to_string(),
+                )
+            })?;
+            let expected_kv_bytes = u64::from(lora_rank)
+                .checked_add(u64::from(rope_dim))
+                .and_then(|v| v.checked_mul(parsed_dtype.byte_size()))
+                .ok_or(ShardError::ArithmeticOverflow(
+                    "MLA kv_bytes_per_token_per_layer",
+                ))?;
+            if self.kv_bytes_per_token_per_layer != expected_kv_bytes {
+                return Err(ShardError::ManifestValidation(format!(
+                    "MLA kv_bytes_per_token_per_layer ({}) does not match (kv_lora_rank ({lora_rank}) + qk_rope_head_dim ({rope_dim})) * dtype_bytes ({}) = {expected_kv_bytes}",
+                    self.kv_bytes_per_token_per_layer,
+                    parsed_dtype.byte_size()
+                )));
+            }
+        } else {
+            if self.kv_lora_rank.is_some() || self.qk_rope_head_dim.is_some() {
+                return Err(ShardError::ManifestValidation(
+                    "non-MLA manifest (has_mla=false) must not declare kv_lora_rank or qk_rope_head_dim"
+                        .to_string(),
+                ));
+            }
             if self.num_kv_heads == 0 {
                 return Err(ShardError::ManifestValidation(
                     "num_kv_heads must be > 0 for non-MLA models".to_string(),
@@ -474,6 +508,24 @@ impl ModelManifest {
                     parsed_dtype.byte_size()
                 )));
             }
+        }
+        if u32::try_from(self.kv_bytes_per_token_per_layer).is_err() {
+            return Err(ShardError::ManifestValidation(format!(
+                "kv_bytes_per_token_per_layer ({}) exceeds V1 u32 maximum ({})",
+                self.kv_bytes_per_token_per_layer,
+                u32::MAX
+            )));
+        }
+        if self.source_metadata.len() > MAX_METADATA_ENTRIES {
+            return Err(ShardError::ManifestValidation(format!(
+                "source_metadata entry count ({}) exceeds maximum allowed {MAX_METADATA_ENTRIES}",
+                self.source_metadata.len()
+            )));
+        }
+        if self.num_routed_experts > 0 && !self.is_moe {
+            return Err(ShardError::ManifestValidation(
+                "manifest declares num_routed_experts > 0 with is_moe=false".to_string(),
+            ));
         }
         validate_chunk_size(self.chunk_size)?;
         decode_hex_32(&self.config_digest, "config_digest")?;
@@ -540,9 +592,13 @@ impl ModelManifest {
         let mut computed_embed = Vec::new();
         let mut computed_norm = Vec::new();
         let mut computed_lm_head = Vec::new();
+        let mut total_model_bytes: u64 = 0;
 
         for shard in &self.shards {
             shard.validate_entry(self.num_layers, self.chunk_size)?;
+            total_model_bytes = total_model_bytes
+                .checked_add(shard.total_bytes)
+                .ok_or(ShardError::ArithmeticOverflow("total_model_bytes"))?;
 
             if !seen_ids.insert(shard.shard_id.clone()) {
                 return Err(ShardError::ManifestValidation(format!(

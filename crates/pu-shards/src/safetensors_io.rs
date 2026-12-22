@@ -24,6 +24,18 @@ pub const MAX_TENSOR_RANK: usize = 16;
 /// Maximum permitted tensor descriptors in a single safetensors file or model (`INV-7`, `S2`).
 pub const MAX_TOTAL_TENSORS: usize = 500_000;
 
+/// Maximum permitted key-value entries in `__metadata__` / `source_metadata` maps (`INV-7`, `S2`).
+pub const MAX_METADATA_ENTRIES: usize = 4_096;
+
+/// Maximum expanded key-set byte budget when validating discarded `__metadata__` maps (`INV-7`, `S2`).
+pub const MAX_DISCARDED_METADATA_KEY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum expanded in-memory byte budget for Hugging Face `weight_map` deserialization (`INV-7`, `S2`).
+pub const MAX_WEIGHT_MAP_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Conservative per-entry in-memory overhead estimate for `BTreeMap`/`HashSet` entries (`INV-7`, `S2`).
+pub(crate) const MAP_ENTRY_OVERHEAD_BYTES: usize = 128;
+
 /// Copy buffer size for streaming tensor payloads (`256 KiB`).
 const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
 
@@ -221,20 +233,25 @@ pub struct SafetensorsHeader {
     pub tensors: BTreeMap<String, TensorDescriptor>,
 }
 
-/// Deserialize a JSON object of `String -> String` while strictly rejecting duplicate keys.
-pub(crate) fn deserialize_unique_string_map<'de, D>(
+/// Deserialize a metadata JSON object of `String -> String` while strictly rejecting duplicate
+/// keys and enforcing BOTH `MAX_METADATA_ENTRIES` and an expanded-memory budget BEFORE growing
+/// the map (`INV-7`, `S2`).
+pub(crate) fn deserialize_bounded_metadata_map<'de, D>(
     deserializer: D,
 ) -> std::result::Result<BTreeMap<String, String>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct UniqueStringMapVisitor;
+    struct BoundedMetadataMapVisitor;
 
-    impl<'de> Visitor<'de> for UniqueStringMapVisitor {
+    impl<'de> Visitor<'de> for BoundedMetadataMapVisitor {
         type Value = BTreeMap<String, String>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a JSON object with unique string keys and string values")
+            write!(
+                f,
+                "a JSON object with at most {MAX_METADATA_ENTRIES} unique string keys and string values"
+            )
         }
 
         fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
@@ -242,16 +259,33 @@ where
             A: MapAccess<'de>,
         {
             let mut out = BTreeMap::new();
+            let mut expanded_bytes: usize = 0;
+            let max_expanded = MAX_SAFETENSORS_HEADER_BYTES as usize;
             while let Some((k, v)) = map.next_entry::<String, String>()? {
-                if out.insert(k.clone(), v).is_some() {
+                if out.len() >= MAX_METADATA_ENTRIES {
+                    return Err(de::Error::custom(format!(
+                        "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
+                    )));
+                }
+                let entry_cost = MAP_ENTRY_OVERHEAD_BYTES
+                    .saturating_add(k.len())
+                    .saturating_add(v.len());
+                expanded_bytes = expanded_bytes.saturating_add(entry_cost);
+                if expanded_bytes > max_expanded {
+                    return Err(de::Error::custom(format!(
+                        "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
+                    )));
+                }
+                if out.contains_key(&k) {
                     return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
                 }
+                out.insert(k, v);
             }
             Ok(out)
         }
     }
 
-    deserializer.deserialize_map(UniqueStringMapVisitor)
+    deserializer.deserialize_map(BoundedMetadataMapVisitor)
 }
 
 /// Deserialize a tensor `shape` JSON array while enforcing `MAX_TENSOR_RANK` directly inside
@@ -375,7 +409,8 @@ impl<'de> Deserialize<'de> for ValidatedStringDiscard {
 }
 
 /// Validates a `__metadata__` JSON object (unique string keys, string values) without retaining
-/// arbitrarily large metadata value strings in memory (`INV-7`, `S2`).
+/// arbitrarily large metadata value strings in memory, while strictly bounding key count and
+/// expanded key-set memory BEFORE inserting each key (`INV-7`, `S2`).
 struct ValidatedUniqueStringMapDiscard;
 
 impl<'de> Deserialize<'de> for ValidatedUniqueStringMapDiscard {
@@ -389,7 +424,10 @@ impl<'de> Deserialize<'de> for ValidatedUniqueStringMapDiscard {
             type Value = ValidatedUniqueStringMapDiscard;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object with unique string keys and string values")
+                write!(
+                    f,
+                    "a JSON object with at most {MAX_METADATA_ENTRIES} unique string keys and string values"
+                )
             }
 
             fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
@@ -397,10 +435,24 @@ impl<'de> Deserialize<'de> for ValidatedUniqueStringMapDiscard {
                 A: MapAccess<'de>,
             {
                 let mut seen_keys = std::collections::HashSet::new();
+                let mut key_budget_bytes: usize = 0;
                 while let Some((k, _)) = map.next_entry::<String, ValidatedStringDiscard>()? {
-                    if !seen_keys.insert(k.clone()) {
+                    if seen_keys.len() >= MAX_METADATA_ENTRIES {
+                        return Err(de::Error::custom(format!(
+                            "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
+                        )));
+                    }
+                    let key_cost = MAP_ENTRY_OVERHEAD_BYTES.saturating_add(k.len());
+                    key_budget_bytes = key_budget_bytes.saturating_add(key_cost);
+                    if key_budget_bytes > MAX_DISCARDED_METADATA_KEY_BYTES {
+                        return Err(de::Error::custom(format!(
+                            "metadata key memory budget ({key_budget_bytes} bytes) exceeds maximum allowed {MAX_DISCARDED_METADATA_KEY_BYTES} bytes"
+                        )));
+                    }
+                    if seen_keys.contains(&k) {
                         return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
                     }
+                    seen_keys.insert(k);
                 }
                 Ok(ValidatedUniqueStringMapDiscard)
             }
@@ -412,7 +464,7 @@ impl<'de> Deserialize<'de> for ValidatedUniqueStringMapDiscard {
 
 #[derive(Deserialize)]
 struct UniqueStringMap(
-    #[serde(deserialize_with = "deserialize_unique_string_map")] BTreeMap<String, String>,
+    #[serde(deserialize_with = "deserialize_bounded_metadata_map")] BTreeMap<String, String>,
 );
 
 #[derive(Deserialize)]
@@ -459,6 +511,8 @@ impl<'de> Visitor<'de> for SafetensorsHeaderSeed<'_> {
         let mut saw_metadata = false;
         let mut metadata: BTreeMap<String, String> = BTreeMap::new();
         let mut tensors: BTreeMap<String, RawTensorInfo> = BTreeMap::new();
+        let mut expanded_tensor_bytes: usize = 0;
+        let max_expanded_tensors = MAX_SAFETENSORS_HEADER_BYTES as usize;
 
         while let Some(key) = map.next_key::<String>()? {
             if key == "__metadata__" {
@@ -495,6 +549,19 @@ impl<'de> Visitor<'de> for SafetensorsHeaderSeed<'_> {
             }
 
             let info = map.next_value::<RawTensorInfo>()?;
+            let entry_cost = MAP_ENTRY_OVERHEAD_BYTES
+                .saturating_add(key.len())
+                .saturating_add(info.dtype.len())
+                .saturating_add(info.shape.len().saturating_mul(8));
+            expanded_tensor_bytes = expanded_tensor_bytes.saturating_add(entry_cost);
+            if expanded_tensor_bytes > max_expanded_tensors {
+                *self.header_error = Some(format!(
+                    "tensor descriptor memory budget ({expanded_tensor_bytes} bytes) exceeds maximum allowed {max_expanded_tensors} bytes"
+                ));
+                return Err(de::Error::custom(
+                    "tensor descriptor memory budget exceeded",
+                ));
+            }
             tensors.insert(key, info);
         }
 
@@ -697,7 +764,14 @@ pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<Safetens
 
     let header_len_usize = usize::try_from(header_len)
         .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
-    let mut header_bytes = vec![0u8; header_len_usize];
+    let mut header_bytes = Vec::new();
+    header_bytes
+        .try_reserve_exact(header_len_usize)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: header_len,
+            context: format!("safetensors header {}", path.display()),
+        })?;
+    header_bytes.resize(header_len_usize, 0);
     file.read_exact(&mut header_bytes)
         .map_err(|e| ShardError::io(path, e))?;
 
@@ -771,7 +845,9 @@ impl Write for BoundedHeaderWriter {
                 .max(needed)
                 .max(4096)
                 .min(self.max_bytes);
-            self.buf.reserve_exact(target_cap - self.buf.len());
+            self.buf
+                .try_reserve_exact(target_cap - self.buf.len())
+                .map_err(|_| std::io::Error::other("memory allocation failed for header writer"))?;
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())

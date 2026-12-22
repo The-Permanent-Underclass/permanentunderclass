@@ -27,6 +27,12 @@ pub enum ShardError {
     #[error("file '{path}' size {size} exceeds maximum allowed {max} bytes")]
     FileTooLarge { path: PathBuf, size: u64, max: u64 },
 
+    #[error("memory allocation of {requested_bytes} bytes failed ({context})")]
+    MemoryLimitExceeded {
+        requested_bytes: u64,
+        context: String,
+    },
+
     #[error("refusing to clobber existing immutable path '{0}'")]
     AlreadyExists(PathBuf),
 

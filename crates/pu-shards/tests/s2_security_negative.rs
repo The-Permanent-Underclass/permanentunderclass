@@ -10,7 +10,8 @@ use pu_shards::{
     verify_manifest_file, verify_shard_entry, verify_stage_range, write_safetensors_from_slices,
     ExpectedTensor, LayerRange, ModelManifest, ShardEntry, ShardError, ShardKind, SplitOptions,
     TensorDtype, MAX_CHUNK_SIZE, MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES,
-    MAX_MANIFEST_JSON_BYTES, MAX_MODEL_LAYERS, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK,
+    MAX_MANIFEST_JSON_BYTES, MAX_METADATA_ENTRIES, MAX_MODEL_LAYERS, MAX_PATH_COMPONENT_BYTES,
+    MAX_REL_PATH_BYTES, MAX_REL_PATH_DEPTH, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK,
 };
 use tempfile::tempdir;
 
@@ -2388,14 +2389,82 @@ fn s2_contradictory_kv_capacity_metadata_rejected_in_full_and_stage_verify() {
             ],
         );
         let manifest = split_model(&opts).unwrap();
+        let manifest_path = store_dir.join("manifest.json");
         assert!(manifest.has_mla);
+        assert_eq!(manifest.kv_lora_rank, Some(64));
+        assert_eq!(manifest.qk_rope_head_dim, Some(16));
         assert_eq!(manifest.kv_bytes_per_token_per_layer, 160);
-        verify_manifest_file(&store_dir.join("manifest.json")).unwrap();
-        verify_stage_range(
-            &store_dir.join("manifest.json"),
-            LayerRange::new(0, 1).unwrap(),
-        )
-        .unwrap();
+        verify_manifest_file(&manifest_path).unwrap();
+        verify_stage_range(&manifest_path, LayerRange::new(0, 1).unwrap()).unwrap();
+        verify_shard_entry(&store_dir, &manifest, &manifest.shards[0]).unwrap();
+
+        // F4 negatives on MLA manifest: impossible/contradictory kv_bytes_per_token_per_layer
+        // (1 and u64::MAX), missing/zero MLA operands, and V1 u32 overflow must ALL fail across
+        // full verify, stage verify, and direct verify_shard_entry.
+        let mut cases: Vec<(&str, ModelManifest)> = Vec::new();
+
+        let mut kv_1 = manifest.clone();
+        kv_1.kv_bytes_per_token_per_layer = 1;
+        cases.push(("mla kv_bytes=1", kv_1));
+
+        let mut kv_max = manifest.clone();
+        kv_max.kv_bytes_per_token_per_layer = u64::MAX;
+        cases.push(("mla kv_bytes=u64::MAX", kv_max));
+
+        let mut missing_rank = manifest.clone();
+        missing_rank.kv_lora_rank = None;
+        cases.push(("mla missing kv_lora_rank", missing_rank));
+
+        let mut zero_rank = manifest.clone();
+        zero_rank.kv_lora_rank = Some(0);
+        cases.push(("mla zero kv_lora_rank", zero_rank));
+
+        let mut missing_rope = manifest.clone();
+        missing_rope.qk_rope_head_dim = None;
+        cases.push(("mla missing qk_rope_head_dim", missing_rope));
+
+        let mut v1_overflow = manifest.clone();
+        v1_overflow.kv_lora_rank = Some(u32::MAX);
+        v1_overflow.qk_rope_head_dim = Some(0);
+        v1_overflow.kv_bytes_per_token_per_layer = u64::from(u32::MAX) * 2;
+        cases.push(("mla kv_bytes exceeds V1 u32", v1_overflow));
+
+        let mut non_mla_with_operands = manifest.clone();
+        non_mla_with_operands.has_mla = false;
+        non_mla_with_operands.kv_bytes_per_token_per_layer = 2
+            * u64::from(non_mla_with_operands.num_kv_heads)
+            * u64::from(non_mla_with_operands.head_dim)
+            * 2;
+        cases.push(("non-mla with MLA operands", non_mla_with_operands));
+
+        for (label, tampered) in cases {
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec_pretty(&tampered).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    verify_manifest_file(&manifest_path),
+                    Err(ShardError::ManifestValidation(_))
+                ),
+                "full verify must reject {label}"
+            );
+            assert!(
+                matches!(
+                    verify_stage_range(&manifest_path, LayerRange::new(0, 1).unwrap()),
+                    Err(ShardError::ManifestValidation(_))
+                ),
+                "stage verify must reject {label}"
+            );
+            assert!(
+                matches!(
+                    verify_shard_entry(&store_dir, &tampered, &tampered.shards[0]),
+                    Err(ShardError::ManifestValidation(_))
+                ),
+                "direct verify_shard_entry must reject {label}"
+            );
+        }
     }
 }
 
@@ -2571,5 +2640,371 @@ fn s2_published_files_respect_umask_077_and_fixture_writer_preserves_symlinks() 
             }
         }
         check_no_group_other(&reassembled);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_cli_under_64mb_rlimit_as(args: &[&str]) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+
+    let bin = env!("CARGO_BIN_EXE_pu-shards");
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    // SAFETY: `setrlimit` is async-signal-safe and called inside `pre_exec` right before `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            let as_lim = libc::rlimit {
+                rlim_cur: 64 * 1024 * 1024,
+                rlim_max: 64 * 1024 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &as_lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let core_lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &core_lim);
+            Ok(())
+        });
+    }
+    cmd.output().unwrap()
+}
+
+/// F1 regression test: flipping 1 bit in the 8-byte header length prefix (106 -> 67,108,970)
+/// on a valid 67,108,978-byte `[4096, 4096]` F32 shard with `chunk_size = 64 MiB` MUST fail
+/// with a normal `ChunkHashMismatch` exit (code 1), NEVER aborting with SIGABRT under `RLIMIT_AS = 64 MiB`.
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_f1_one_bit_header_length_flip_at_64mb_chunk_under_64mb_rlimit_as() {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf");
+    let store_dir = tmp.path().join("store_64m");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 1,
+        "hidden_size": 4096,
+        "vocab_size": 16,
+        "num_attention_heads": 32,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    // Stream-write a genuine 1-layer `[4096, 4096]` F32 safetensors file (67,108,864 payload bytes)
+    // without holding a 64 MiB buffer in the test process.
+    let header_json = r#"{"model.layers.0.self_attn.q_proj.weight":{"dtype":"F32","shape":[4096,4096],"data_offsets":[0,67108864]}}"#;
+    assert_eq!(header_json.len(), 106);
+    {
+        let mut f = File::create(hf_dir.join("model.safetensors")).unwrap();
+        f.write_all(&(header_json.len() as u64).to_le_bytes())
+            .unwrap();
+        f.write_all(header_json.as_bytes()).unwrap();
+        let block = vec![0x3Cu8; 1024 * 1024];
+        for _ in 0..64 {
+            f.write_all(&block).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+
+    let mut opts = SplitOptions::new(&hf_dir, &store_dir, vec![LayerRange::new(0, 1).unwrap()]);
+    opts.chunk_size = MAX_CHUNK_SIZE; // 67,108,864 (64 MiB)
+    let manifest = split_model(&opts).unwrap();
+    let manifest_path = store_dir.join("manifest.json");
+    assert_eq!(manifest.shards.len(), 1);
+    assert_eq!(manifest.shards[0].total_bytes, 67_108_978);
+    assert_eq!(manifest.shards[0].n_chunks, 2);
+
+    // Baseline: unmodified 64 MiB-chunk shard verifies cleanly under 64 MiB RLIMIT_AS.
+    let ok_out =
+        run_cli_under_64mb_rlimit_as(&["verify", "--manifest", manifest_path.to_str().unwrap()]);
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "baseline verify failed ({:?}): {}",
+        ok_out.status,
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    // Flip bit 2 of byte 3: header length 106 -> 67,108,970 (8 + 67,108,970 == total_bytes).
+    let shard_path = store_dir.join(&manifest.shards[0].relative_path);
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&shard_path)
+            .unwrap();
+        let mut prefix = [0u8; 8];
+        f.read_exact(&mut prefix).unwrap();
+        assert_eq!(u64::from_le_bytes(prefix), 106);
+        prefix[3] ^= 1 << 2;
+        assert_eq!(u64::from_le_bytes(prefix), 67_108_970);
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&prefix).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Under 64 MiB RLIMIT_AS: MUST exit cleanly with code 1 and report ChunkHashMismatch for chunk 0
+    // (never SIGABRT / -6).
+    let fail_out =
+        run_cli_under_64mb_rlimit_as(&["verify", "--manifest", manifest_path.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "expected normal exit code 1 (no SIGABRT) on flipped header length at 64 MiB chunk_size, got {:?}; stderr: {stderr}",
+        fail_out.status
+    );
+    assert!(
+        stderr.contains("chunk hash mismatch") && stderr.contains("chunk 0"),
+        "expected ChunkHashMismatch for chunk 0 in stderr, got: {stderr}"
+    );
+
+    // Library verification also returns exact ChunkHashMismatch for chunk 0.
+    let err = verify_manifest_file(&manifest_path).unwrap_err();
+    assert!(
+        matches!(err, ShardError::ChunkHashMismatch { chunk_index: 0, .. }),
+        "expected ChunkHashMismatch for chunk 0, got: {err}"
+    );
+}
+
+/// F2 regression test: high-cardinality JSON maps (600,000 keys in ~7.09 MB files) MUST be
+/// rejected by count and expanded-memory budgets during deserialization under `RLIMIT_AS = 64 MiB`
+/// without aborting or creating output/staging artifacts, covering HF `weight_map`, manifest
+/// `source_metadata`, and both retained & discarded safetensors `__metadata__`.
+#[test]
+fn s2_f2_high_cardinality_json_maps_rejected_before_unbounded_growth() {
+    // 1. Retained AND discarded safetensors `__metadata__` exceeding MAX_METADATA_ENTRIES rejected.
+    {
+        let tmp = tempdir().unwrap();
+        let mut meta_json = String::from(r#"{"__metadata__":{"#);
+        for i in 0..=MAX_METADATA_ENTRIES {
+            if i > 0 {
+                meta_json.push(',');
+            }
+            meta_json.push_str(&format!("\"k{i}\":\"\""));
+        }
+        meta_json.push_str(
+            r#"},"model.layers.0.self_attn.q_proj.weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+        );
+
+        let sf_path = tmp.path().join("many_meta.safetensors");
+        {
+            let mut f = File::create(&sf_path).unwrap();
+            f.write_all(&(meta_json.len() as u64).to_le_bytes())
+                .unwrap();
+            f.write_all(meta_json.as_bytes()).unwrap();
+            f.write_all(&[0u8; 8]).unwrap();
+        }
+
+        // Retained metadata path (`parse_safetensors_header`).
+        let mut rf = File::open(&sf_path).unwrap();
+        let err = parse_safetensors_header(&mut rf, &sf_path).unwrap_err();
+        assert!(
+            matches!(err, ShardError::Json { .. })
+                && err.to_string().contains("metadata entry count exceeds"),
+            "expected metadata entry count rejection on retained __metadata__, got: {err}"
+        );
+
+        // Discarded metadata path (`verify_manifest_file` on a shard whose header has >MAX_METADATA_ENTRIES).
+        let (_store_tmp, store_dir, mut manifest) = split_fixture(512);
+        let shard_path = store_dir.join(&manifest.shards[0].relative_path);
+        fs::copy(&sf_path, &shard_path).unwrap();
+        rehash_tampered_shard_in_manifest(&store_dir, &mut manifest, 0);
+        let err_discard = verify_manifest_file(&store_dir.join("manifest.json")).unwrap_err();
+        assert!(
+            matches!(err_discard, ShardError::Json { .. })
+                && err_discard
+                    .to_string()
+                    .contains("metadata entry count exceeds"),
+            "expected metadata entry count rejection on discarded __metadata__, got: {err_discard}"
+        );
+    }
+
+    // 2. Linux `RLIMIT_AS = 64 MiB`: exact 600,000-entry F2 inputs for BOTH HF `weight_map`
+    //    (empty values AND non-empty repeated filename) and manifest `source_metadata`.
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::BufWriter;
+
+        let tmp = tempdir().unwrap();
+
+        // Build HF model with 600,000 distinct decimal keys in `model.safetensors.index.json`.
+        for (case_name, val_str) in [
+            ("empty_values", ""),
+            ("valid_filename", "model.safetensors"),
+        ] {
+            let hf_dir = tmp.path().join(format!("hf_f2_{case_name}"));
+            let out_dir = tmp.path().join(format!("out_f2_{case_name}"));
+            fs::create_dir_all(&hf_dir).unwrap();
+            make_small_model(&hf_dir);
+
+            let idx_path = hf_dir.join("model.safetensors.index.json");
+            {
+                let f = File::create(&idx_path).unwrap();
+                let mut w = BufWriter::new(f);
+                w.write_all(br#"{"weight_map":{"#).unwrap();
+                for i in 0..600_000u32 {
+                    if i > 0 {
+                        w.write_all(b",").unwrap();
+                    }
+                    write!(w, "\"{i}\":\"{val_str}\"").unwrap();
+                }
+                w.write_all(b"}}").unwrap();
+                w.flush().unwrap();
+            }
+
+            let out = run_cli_under_64mb_rlimit_as(&[
+                "split",
+                "--input",
+                hf_dir.to_str().unwrap(),
+                "--output",
+                out_dir.to_str().unwrap(),
+                "--ranges",
+                "0-4",
+            ]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "F2 split ({case_name}) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {stderr}",
+                out.status
+            );
+            assert!(
+                stderr.contains("weight_map")
+                    && (stderr.contains("budget") || stderr.contains("exceeds")),
+                "expected weight_map budget/count error for {case_name}, got: {stderr}"
+            );
+            assert!(
+                !out_dir.exists(),
+                "F2 split ({case_name}) must leave zero output or staging artifacts"
+            );
+        }
+
+        // Build a valid split store, then inject 600,000 entries into `source_metadata` in a
+        // ~7.09 MB manifest and verify under 64 MiB RLIMIT_AS.
+        let (_store_tmp, store_dir, manifest) = split_fixture(512);
+        let meta_manifest_path = store_dir.join("metadata.json");
+        {
+            let mut val = serde_json::to_value(&manifest).unwrap();
+            val.as_object_mut().unwrap().remove("source_metadata");
+            let base_json = serde_json::to_string(&val).unwrap();
+            let prefix = base_json.strip_suffix('}').unwrap();
+
+            let f = File::create(&meta_manifest_path).unwrap();
+            let mut w = BufWriter::new(f);
+            w.write_all(prefix.as_bytes()).unwrap();
+            w.write_all(br#","source_metadata":{"#).unwrap();
+            for i in 0..600_000u32 {
+                if i > 0 {
+                    w.write_all(b",").unwrap();
+                }
+                write!(w, "\"{i}\":\"\"").unwrap();
+            }
+            w.write_all(b"}}").unwrap();
+            w.flush().unwrap();
+        }
+
+        let out = run_cli_under_64mb_rlimit_as(&[
+            "verify",
+            "--manifest",
+            meta_manifest_path.to_str().unwrap(),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "F2 verify (600k source_metadata) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {stderr}",
+            out.status
+        );
+        assert!(
+            stderr.contains("metadata entry count exceeds"),
+            "expected metadata entry count error in stderr, got: {stderr}"
+        );
+    }
+}
+
+/// F3 regression test: deep and oversized relative paths (including `"x/"` repeated 2,200,000
+/// times + `"y"` in both `chunks_index_path` and `relative_path`) MUST be rejected with a normal
+/// `UnsafePath` error under `RLIMIT_AS = 64 MiB` without aborting.
+#[test]
+fn s2_f3_deep_and_oversize_relative_paths_rejected_cleanly() {
+    // 1. Direct boundary checks on bytes, component length, and depth.
+    let ok_comp = "a".repeat(MAX_PATH_COMPONENT_BYTES);
+    assert!(validate_safe_rel_path(&ok_comp).is_ok());
+
+    let too_long_comp = "a".repeat(MAX_PATH_COMPONENT_BYTES + 1);
+    assert!(matches!(
+        validate_safe_rel_path(&too_long_comp),
+        Err(ShardError::UnsafePath { .. })
+    ));
+
+    let ok_depth = format!("{}y", "x/".repeat(MAX_REL_PATH_DEPTH - 1));
+    assert!(validate_safe_rel_path(&ok_depth).is_ok());
+
+    let too_deep = format!("{}y", "x/".repeat(MAX_REL_PATH_DEPTH));
+    assert!(matches!(
+        validate_safe_rel_path(&too_deep),
+        Err(ShardError::UnsafePath { .. })
+    ));
+
+    // Path exceeding MAX_REL_PATH_BYTES even with valid component lengths and depth <= 64.
+    let too_long_total = (0..20)
+        .map(|_| "a".repeat(250))
+        .collect::<Vec<_>>()
+        .join("/");
+    assert!(too_long_total.len() > MAX_REL_PATH_BYTES);
+    assert!(matches!(
+        validate_safe_rel_path(&too_long_total),
+        Err(ShardError::UnsafePath { .. })
+    ));
+
+    // 2. End-to-end F3 case (`"x/"` * 2,200,000 + `"y"`, ~4.4 MB) for BOTH `chunks_index_path`
+    //    and `relative_path`, checked both in-process and under Linux `RLIMIT_AS = 64 MiB`.
+    let deep_path = format!("{}y", "x/".repeat(2_200_000));
+    for field in ["chunks_index_path", "relative_path"] {
+        let (_tmp, store_dir, mut manifest) = split_fixture(512);
+        if field == "chunks_index_path" {
+            manifest.shards[0].chunks_index_path = deep_path.clone();
+        } else {
+            manifest.shards[0].relative_path = deep_path.clone();
+        }
+        let path_manifest = store_dir.join(format!("deep_{field}.json"));
+        fs::write(&path_manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let err = verify_manifest_file(&path_manifest).unwrap_err();
+        assert!(
+            matches!(err, ShardError::UnsafePath { .. }),
+            "expected UnsafePath for deep {field}, got: {err}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let out = run_cli_under_64mb_rlimit_as(&[
+                "verify",
+                "--manifest",
+                path_manifest.to_str().unwrap(),
+            ]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "F3 verify (deep {field}) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {stderr}",
+                out.status
+            );
+            assert!(
+                stderr.contains("unsafe relative path"),
+                "expected 'unsafe relative path' error for deep {field}, got: {stderr}"
+            );
+        }
     }
 }

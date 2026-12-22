@@ -1,5 +1,7 @@
 use crate::error::{Result, ShardError};
+use crate::manifest::MAX_SHARDS;
 use crate::merkle::validate_chunk_size;
+use crate::safetensors_io::TensorDtype;
 
 /// Exact encoded byte size of `ModelManifestV1` per R07/R23 (`ARCHITECTURE.md §3.1`).
 pub const MODEL_MANIFEST_V1_BYTES: usize = 176;
@@ -115,7 +117,8 @@ pub struct ModelManifestV1 {
 }
 
 impl ModelManifestV1 {
-    /// Validate invariants before packing or after unpacking.
+    /// Validate invariants before packing or after unpacking (enforcing the same dtype,
+    /// capacity, and structural consistency rules as JSON `ModelManifest::validate`).
     pub fn validate(&self) -> Result<()> {
         if self.version != MANIFEST_BINARY_VERSION_V1 {
             return Err(ShardError::BinaryCodec(format!(
@@ -129,16 +132,91 @@ impl ModelManifestV1 {
                 self.flags
             )));
         }
+        let parsed_dtype = TensorDtype::from_code(self.dtype_id).ok_or_else(|| {
+            ShardError::BinaryCodec(format!(
+                "ModelManifestV1 unknown dtype_id {}",
+                self.dtype_id
+            ))
+        })?;
         if self.num_layers == 0 || self.num_layers > MAX_MODEL_LAYERS {
             return Err(ShardError::BinaryCodec(format!(
                 "ModelManifestV1 num_layers {} must be in 1..={MAX_MODEL_LAYERS}",
                 self.num_layers
             )));
         }
-        if self.shard_count == 0 {
+        if self.hidden_size == 0 {
             return Err(ShardError::BinaryCodec(
-                "ModelManifestV1 shard_count must be > 0".to_string(),
+                "ModelManifestV1 hidden_size must be > 0".to_string(),
             ));
+        }
+        if self.vocab_size == 0 {
+            return Err(ShardError::BinaryCodec(
+                "ModelManifestV1 vocab_size must be > 0".to_string(),
+            ));
+        }
+        if self.first_k_dense_replace > self.num_layers {
+            return Err(ShardError::BinaryCodec(format!(
+                "ModelManifestV1 first_k_dense_replace ({}) exceeds num_layers ({})",
+                self.first_k_dense_replace, self.num_layers
+            )));
+        }
+        if self.num_routed_experts > 0 && (self.flags & MODEL_FLAG_IS_MOE) == 0 {
+            return Err(ShardError::BinaryCodec(
+                "ModelManifestV1 declares num_routed_experts > 0 without MODEL_FLAG_IS_MOE"
+                    .to_string(),
+            ));
+        }
+        if self.shard_count == 0 || self.shard_count > MAX_SHARDS as u32 {
+            return Err(ShardError::BinaryCodec(format!(
+                "ModelManifestV1 shard_count {} must be in 1..={MAX_SHARDS}",
+                self.shard_count
+            )));
+        }
+        if self.total_model_bytes == 0 {
+            return Err(ShardError::BinaryCodec(
+                "ModelManifestV1 total_model_bytes must be > 0".to_string(),
+            ));
+        }
+        if self.kv_bytes_per_token_per_layer == 0 {
+            return Err(ShardError::BinaryCodec(
+                "ModelManifestV1 kv_bytes_per_token_per_layer must be > 0".to_string(),
+            ));
+        }
+        if (self.flags & MODEL_FLAG_HAS_MLA) == 0 {
+            if self.num_kv_heads == 0 {
+                return Err(ShardError::BinaryCodec(
+                    "ModelManifestV1 num_kv_heads must be > 0 for non-MLA models".to_string(),
+                ));
+            }
+            if self.head_dim == 0 {
+                return Err(ShardError::BinaryCodec(
+                    "ModelManifestV1 head_dim must be > 0 for non-MLA models".to_string(),
+                ));
+            }
+            let expected_kv_bytes = 2u64
+                .checked_mul(u64::from(self.num_kv_heads))
+                .and_then(|v| v.checked_mul(u64::from(self.head_dim)))
+                .and_then(|v| v.checked_mul(parsed_dtype.byte_size()))
+                .ok_or(ShardError::ArithmeticOverflow(
+                    "ModelManifestV1 non-MLA kv_bytes_per_token_per_layer",
+                ))?;
+            if u64::from(self.kv_bytes_per_token_per_layer) != expected_kv_bytes {
+                return Err(ShardError::BinaryCodec(format!(
+                    "ModelManifestV1 kv_bytes_per_token_per_layer ({}) does not match 2 * num_kv_heads ({}) * head_dim ({}) * dtype_bytes ({}) = {expected_kv_bytes}",
+                    self.kv_bytes_per_token_per_layer,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    parsed_dtype.byte_size()
+                )));
+            }
+        } else if !u64::from(self.kv_bytes_per_token_per_layer)
+            .is_multiple_of(parsed_dtype.byte_size())
+        {
+            return Err(ShardError::BinaryCodec(format!(
+                "ModelManifestV1 MLA kv_bytes_per_token_per_layer ({}) is not a multiple of dtype_bytes ({})",
+                self.kv_bytes_per_token_per_layer,
+                parsed_dtype.byte_size()
+            )));
         }
         validate_chunk_size(self.chunk_size)?;
         Ok(())
@@ -253,7 +331,8 @@ pub struct ShardManifestV1 {
 }
 
 impl ShardManifestV1 {
-    /// Validate invariants before packing or after unpacking.
+    /// Validate invariants before packing or after unpacking (enforcing the same kind/range
+    /// binding rules as JSON `ShardEntry::validate_entry`).
     pub fn validate(&self) -> Result<()> {
         if self.version != MANIFEST_BINARY_VERSION_V1 {
             return Err(ShardError::BinaryCodec(format!(
@@ -274,21 +353,48 @@ impl ShardManifestV1 {
             ));
         }
         let expected_chunks = self.total_bytes.div_ceil(u64::from(self.chunk_size));
-        if u64::from(self.n_chunks) != expected_chunks {
+        if self.n_chunks == 0 || u64::from(self.n_chunks) != expected_chunks {
             return Err(ShardError::BinaryCodec(format!(
                 "ShardManifestV1 n_chunks ({}) != ceil({}/{}) ({expected_chunks})",
                 self.n_chunks, self.total_bytes, self.chunk_size
             )));
         }
-        if (self.layer_start != NONE_U16 || self.layer_end != NONE_U16)
-            && (self.layer_start == NONE_U16
-                || self.layer_end == NONE_U16
-                || self.layer_start >= self.layer_end)
-        {
-            return Err(ShardError::BinaryCodec(format!(
-                "ShardManifestV1 invalid layer range [{}, {})",
-                self.layer_start, self.layer_end
-            )));
+        match self.kind {
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => {
+                if self.layer_start != NONE_U16 || self.layer_end != NONE_U16 {
+                    return Err(ShardError::BinaryCodec(format!(
+                        "ShardManifestV1 shared boundary kind {:?} must not declare layer range [{}, {})",
+                        self.kind, self.layer_start, self.layer_end
+                    )));
+                }
+                if self.expert_id != NONE_U16 {
+                    return Err(ShardError::BinaryCodec(format!(
+                        "ShardManifestV1 shared boundary kind {:?} must not declare expert_id {}",
+                        self.kind, self.expert_id
+                    )));
+                }
+            }
+            ShardKind::LayerRange
+            | ShardKind::RoutedExpert
+            | ShardKind::SharedExpert
+            | ShardKind::Attn
+            | ShardKind::DenseMlp => {
+                if self.layer_start == NONE_U16
+                    || self.layer_end == NONE_U16
+                    || self.layer_start >= self.layer_end
+                {
+                    return Err(ShardError::BinaryCodec(format!(
+                        "ShardManifestV1 layer kind {:?} requires valid layer range with start < end, got [{}, {})",
+                        self.kind, self.layer_start, self.layer_end
+                    )));
+                }
+                if self.kind != ShardKind::RoutedExpert && self.expert_id != NONE_U16 {
+                    return Err(ShardError::BinaryCodec(format!(
+                        "ShardManifestV1 kind {:?} must not declare expert_id {}",
+                        self.kind, self.expert_id
+                    )));
+                }
+            }
         }
         Ok(())
     }
