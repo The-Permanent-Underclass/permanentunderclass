@@ -1,0 +1,324 @@
+"""Real PyTorch causal Transformer LM (TinyCausalLM) for pu-diloco training."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from pu_diloco.spec import ValidationError
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """Architecture hyperparameters for TinyCausalLM."""
+
+    vocab_size: int = 256
+    d_model: int = 64
+    n_heads: int = 4
+    n_layers: int = 2
+    d_ff: int = 176
+    max_seq_len: int = 128
+    rope_theta: float = 10000.0
+    rms_norm_eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        if self.vocab_size < 2:
+            raise ValidationError("vocab_size must be >= 2")
+        if self.d_model < 8 or self.d_model % self.n_heads != 0:
+            raise ValidationError("d_model must be >= 8 and divisible by n_heads")
+        if (self.d_model // self.n_heads) % 2 != 0:
+            raise ValidationError("head_dim (d_model // n_heads) must be even for RoPE")
+        if self.n_layers < 1:
+            raise ValidationError("n_layers must be >= 1")
+        if self.d_ff < 8:
+            raise ValidationError("d_ff must be >= 8")
+        if self.max_seq_len < 4:
+            raise ValidationError("max_seq_len must be >= 4")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ModelConfig:
+        return cls(**data)
+
+
+class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization."""
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms * self.weight
+
+
+def _build_rope_cache(
+    seq_len: int,
+    head_dim: int,
+    theta: float,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    half_dim = head_dim // 2
+    inv_freq = 1.0 / (
+        theta ** (torch.arange(0, half_dim, device=device, dtype=torch.float32) / half_dim)
+    )
+    positions = torch.arange(seq_len, device=device, dtype=torch.float32)
+    freqs = torch.outer(positions, inv_freq)  # [T, head_dim // 2]
+    cos = freqs.cos().to(dtype)[None, None, :, :]  # [1, 1, T, half_dim]
+    sin = freqs.sin().to(dtype)[None, None, :, :]
+    return cos, sin
+
+
+def _apply_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    # x: [B, H, T, D]
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    out1 = x1 * cos - x2 * sin
+    out2 = x1 * sin + x2 * cos
+    return torch.cat((out1, out2), dim=-1)
+
+
+class CausalSelfAttention(nn.Module):
+    """Multi-head causal self-attention with Rotary Positional Embeddings (RoPE)."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.n_heads = config.n_heads
+        self.head_dim = config.d_model // config.n_heads
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.qkv = nn.Linear(config.d_model, 3 * config.d_model, bias=False)
+        self.out_proj = nn.Linear(config.d_model, config.d_model, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        causal_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        qkv = self.qkv(x)
+        q, k, v = qkv.chunk(3, dim=-1)
+
+        q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+
+        q = _apply_rope(q, cos, sin)
+        k = _apply_rope(k, cos, sin)
+
+        attn_scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn_scores = attn_scores.masked_fill(causal_mask, float("-inf"))
+        attn_weights = F.softmax(attn_scores, dim=-1)
+        out = torch.matmul(attn_weights, v)
+        out = out.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        return self.out_proj(out)
+
+
+class SwiGLUMLP(nn.Module):
+    """SwiGLU feed-forward network matching modern frontier LLM blocks."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.w_gate = nn.Linear(config.d_model, config.d_ff, bias=False)
+        self.w_up = nn.Linear(config.d_model, config.d_ff, bias=False)
+        self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class TransformerBlock(nn.Module):
+    """Pre-norm causal Transformer block (RMSNorm + RoPE MHA + RMSNorm + SwiGLU)."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.attn_norm = RMSNorm(config.d_model, eps=config.rms_norm_eps)
+        self.attn = CausalSelfAttention(config)
+        self.mlp_norm = RMSNorm(config.d_model, eps=config.rms_norm_eps)
+        self.mlp = SwiGLUMLP(config)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        causal_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x), cos, sin, causal_mask)
+        x = x + self.mlp(self.mlp_norm(x))
+        return x
+
+
+class TinyCausalLM(nn.Module):
+    """Byte-level causal Transformer LM with RoPE, RMSNorm, and SwiGLU blocks."""
+
+    def __init__(self, config: ModelConfig | None = None) -> None:
+        super().__init__()
+        self.config = config or ModelConfig()
+        self.token_emb = nn.Embedding(self.config.vocab_size, self.config.d_model)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(self.config) for _ in range(self.config.n_layers)]
+        )
+        self.final_norm = RMSNorm(self.config.d_model, eps=self.config.rms_norm_eps)
+        self.lm_head = nn.Linear(self.config.d_model, self.config.vocab_size, bias=False)
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            elif isinstance(module, nn.Embedding):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            elif isinstance(module, RMSNorm):
+                nn.init.ones_(module.weight)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        targets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        bsz, seq_len = input_ids.shape
+        if seq_len > self.config.max_seq_len:
+            raise ValidationError(
+                f"Input sequence length {seq_len} exceeds max_seq_len {self.config.max_seq_len}"
+            )
+        x = self.token_emb(input_ids)
+        head_dim = self.config.d_model // self.config.n_heads
+        cos, sin = _build_rope_cache(
+            seq_len,
+            head_dim,
+            self.config.rope_theta,
+            x.device,
+            x.dtype,
+        )
+        causal_mask = torch.triu(
+            torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool),
+            diagonal=1,
+        )[None, None, :, :]
+
+        for block in self.blocks:
+            x = block(x, cos, sin, causal_mask)
+
+        x = self.final_norm(x)
+        logits = self.lm_head(x)
+
+        loss: torch.Tensor | None = None
+        if targets is not None:
+            loss = F.cross_entropy(
+                logits.reshape(-1, self.config.vocab_size),
+                targets.reshape(-1),
+            )
+        return logits, loss
+
+    def parameter_state_dict(self) -> dict[str, torch.Tensor]:
+        """Return a canonical sorted dictionary of detached FP32 CPU parameter tensors."""
+        return {
+            name: param.detach().cpu().to(torch.float32).contiguous().clone()
+            for name, param in sorted(self.named_parameters(), key=lambda kv: kv[0])
+        }
+
+
+def create_model(
+    config: ModelConfig | None = None,
+    *,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+) -> TinyCausalLM:
+    """Deterministically instantiate TinyCausalLM from ``seed``."""
+    cfg = config or ModelConfig()
+    # Preserve global RNG state by using fork_rng
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        model = TinyCausalLM(cfg)
+    return model.to(device)
+
+
+def load_parameter_state(
+    model: TinyCausalLM,
+    state: dict[str, torch.Tensor],
+    *,
+    device: str | torch.device = "cpu",
+) -> None:
+    """Strictly load parameter tensors into ``model`` with exact key & shape checks."""
+    expected = dict(model.named_parameters())
+    if set(state.keys()) != set(expected.keys()):
+        missing = sorted(set(expected.keys()) - set(state.keys()))
+        extra = sorted(set(state.keys()) - set(expected.keys()))
+        raise ValidationError(f"State dict key mismatch: missing={missing}, extra={extra}")
+    with torch.no_grad():
+        for name, param in expected.items():
+            tensor = state[name]
+            if tuple(tensor.shape) != tuple(param.shape):
+                raise ValidationError(
+                    f"Shape mismatch for {name!r}: expected {tuple(param.shape)}, "
+                    f"got {tuple(tensor.shape)}"
+                )
+            param.copy_(tensor.to(device=device, dtype=param.dtype))
+
+
+def make_eval_batches(
+    eval_bytes: bytes,
+    seq_len: int,
+    batch_size: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Deterministically slice held-out eval bytes into non-overlapping (x, y) batches."""
+    if len(eval_bytes) < seq_len + 1:
+        raise ValidationError(
+            f"eval_bytes length ({len(eval_bytes)}) must be >= seq_len + 1 ({seq_len + 1})"
+        )
+    data = torch.tensor(list(eval_bytes), dtype=torch.long)
+    num_windows = (len(data) - 1) // seq_len
+    xs = [data[i * seq_len : (i + 1) * seq_len] for i in range(num_windows)]
+    ys = [data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(num_windows)]
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for start in range(0, num_windows, batch_size):
+        bx = torch.stack(xs[start : start + batch_size], dim=0)
+        by = torch.stack(ys[start : start + batch_size], dim=0)
+        batches.append((bx, by))
+    return batches
+
+
+@torch.no_grad()
+def evaluate_loss(
+    model: TinyCausalLM,
+    eval_bytes: bytes,
+    *,
+    seq_len: int = 64,
+    batch_size: int = 8,
+    device: str | torch.device = "cpu",
+) -> float:
+    """Compute deterministic mean cross-entropy loss on held-out ``eval_bytes``."""
+    was_training = model.training
+    model.eval()
+    try:
+        batches = make_eval_batches(eval_bytes, seq_len=seq_len, batch_size=batch_size)
+        total_loss = 0.0
+        total_tokens = 0
+        for bx, by in batches:
+            bx = bx.to(device)
+            by = by.to(device)
+            _, loss = model(bx, by)
+            assert loss is not None
+            n_tokens = int(by.numel())
+            total_loss += float(loss.item()) * n_tokens
+            total_tokens += n_tokens
+        return total_loss / max(total_tokens, 1)
+    finally:
+        if was_training:
+            model.train()
