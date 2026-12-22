@@ -144,13 +144,15 @@ def run_local_inner_steps(
         by = by.to(device)
 
         optimizer.zero_grad(set_to_none=True)
-        _, loss = model(bx, by)
+        loss = model(bx, by)[1]
         assert loss is not None
         loss.backward()
         if clip_norm > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_norm)
         optimizer.step()
         total_loss += float(loss.item())
+        if time.monotonic() - t_start > limits.max_wall_time_s:
+            raise ResourceLimitError("Local training exceeded max_wall_time_s")
 
     local_weights = model.parameter_state_dict()
     delta: dict[str, torch.Tensor] = {}
@@ -231,6 +233,7 @@ class DiLoCoWorker:
             self.worker_id,
             slice_snap,
             worker_seed=worker_seed,
+            execution_limits=eff_limits,
         )
 
         # Require verified committed parent ancestry (genesis or ledger+edge+spec committed)

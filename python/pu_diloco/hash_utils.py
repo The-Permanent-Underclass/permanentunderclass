@@ -320,7 +320,7 @@ def compute_lineage_hash(
     """
     parent_bytes = validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
     dataset_bytes = validate_hex_digest(dataset_manifest_digest, "dataset_manifest_digest")
-    if not isinstance(round_id, int) or isinstance(round_id, bool) or round_id < 0:
+    if type(round_id) is not int or not 0 <= round_id < 2**64:
         raise ValueError(f"round_id must be a non-negative integer, got {round_id!r}")
     if not isinstance(hyperparams_hash, (bytes, bytearray)) or len(hyperparams_hash) != 32:
         raise ValueError("hyperparams_hash must be 32 bytes")
@@ -347,7 +347,7 @@ def compute_commit_digest(
         BLAKE3("pu-diloco-commit-v1" || u64_le(round_id) || worker_id_bytes
                || compressed_delta_digest || f64_le(local_loss))
     """
-    if not isinstance(round_id, int) or isinstance(round_id, bool) or round_id < 1:
+    if type(round_id) is not int or not 1 <= round_id < 2**64:
         raise ValueError(f"round_id must be an integer >= 1, got {round_id!r}")
     if not isinstance(worker_id, str) or not worker_id:
         raise ValueError("worker_id must be a non-empty string")

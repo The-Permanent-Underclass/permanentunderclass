@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from types import MappingProxyType
 from typing import Any
 
@@ -17,6 +17,8 @@ from pu_diloco.hash_utils import (
     compute_lineage_hash,
     validate_hex_digest,
 )
+
+from pu_diloco.layout import StageLayout
 
 GENESIS_DIGEST = "0" * 64
 
@@ -122,7 +124,10 @@ def _require_finite_float(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValidationError(f"{name} must be a finite number, got {value!r}")
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValidationError(f"{name} must fit a finite float") from exc
     if not math.isfinite(fval):
         raise ValidationError(f"{name} must be finite, got {value!r}")
     if min_value is not None:
@@ -154,6 +159,8 @@ class ExecutionLimits:
     max_vocab_size: int = 524_288
     max_model_heads: int = 256
     max_parameter_bytes: int = 256 * 1024 * 1024
+    max_stage_storage_bytes: int = 256 * 1024 * 1024
+    max_stage_vram_bytes: int = 256 * 1024 * 1024
 
     def __post_init__(self) -> None:
         _require_strict_int(self.max_batch_size, "max_batch_size", min_value=1)
@@ -174,6 +181,8 @@ class ExecutionLimits:
         _require_strict_int(self.max_vocab_size, "max_vocab_size", min_value=2)
         _require_strict_int(self.max_model_heads, "max_model_heads", min_value=1)
         _require_strict_int(self.max_parameter_bytes, "max_parameter_bytes", min_value=1)
+        _require_strict_int(self.max_stage_storage_bytes, "max_stage_storage_bytes", min_value=1)
+        _require_strict_int(self.max_stage_vram_bytes, "max_stage_vram_bytes", min_value=1)
 
 
 DEFAULT_EXECUTION_LIMITS = ExecutionLimits()
@@ -192,22 +201,9 @@ def merge_execution_limits(*candidates: ExecutionLimits | None) -> ExecutionLimi
         return DEFAULT_EXECUTION_LIMITS
     if len(active) == 1:
         return active[0]
-    return ExecutionLimits(
-        max_batch_size=min(lim.max_batch_size for lim in active),
-        max_seq_len=min(lim.max_seq_len for lim in active),
-        max_tokens_per_step=min(lim.max_tokens_per_step for lim in active),
-        max_inner_steps_H=min(lim.max_inner_steps_H for lim in active),
-        max_total_tokens_per_round=min(lim.max_total_tokens_per_round for lim in active),
-        max_attention_bytes=min(lim.max_attention_bytes for lim in active),
-        max_activation_bytes=min(lim.max_activation_bytes for lim in active),
-        max_shard_bytes=min(lim.max_shard_bytes for lim in active),
-        max_wall_time_s=min(lim.max_wall_time_s for lim in active),
-        max_model_layers=min(lim.max_model_layers for lim in active),
-        max_model_dim=min(lim.max_model_dim for lim in active),
-        max_vocab_size=min(lim.max_vocab_size for lim in active),
-        max_model_heads=min(lim.max_model_heads for lim in active),
-        max_parameter_bytes=min(lim.max_parameter_bytes for lim in active),
-    )
+    return ExecutionLimits(**{
+        f.name: min(getattr(lim, f.name) for lim in active) for f in fields(ExecutionLimits)
+    })
 
 
 def snapshot_flat_bytes(
@@ -573,6 +569,14 @@ def validate_round_spec_limits(
     steps_h = int(round_spec.inner_steps_H)
 
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=lim)
+    if round_spec.stage_layout is not None:
+        reservation = round_spec.stage_layout.reserve(batch_size, seq_len)
+        if reservation.storage_bytes > lim.max_stage_storage_bytes:
+            raise ResourceLimitError("Stage storage exceeds max_stage_storage_bytes")
+        if reservation.active_vram_bytes > lim.max_stage_vram_bytes:
+            raise ResourceLimitError("Stage residency and state exceed max_stage_vram_bytes")
+        if reservation.state_bytes > lim.max_activation_bytes:
+            raise ResourceLimitError("Stage state exceeds max_activation_bytes")
     if steps_h > lim.max_inner_steps_H:
         raise ResourceLimitError(
             f"inner_steps_H ({steps_h}) exceeds local max_inner_steps_H ({lim.max_inner_steps_H})"
@@ -784,11 +788,16 @@ class RoundSpec:
     deadline_epoch_ms: int
     worker_roster: tuple[str, ...] = ()
     model_config: Mapping[str, Any] | None = None
+    stage_layout: StageLayout | None = None
 
     def __post_init__(self) -> None:
+        if self.stage_layout is not None and not isinstance(self.stage_layout, StageLayout):
+            raise ValidationError("stage_layout must be a StageLayout")
         if not isinstance(self.run_id, str) or not self.run_id:
             raise ValidationError("run_id must be a non-empty string")
         _require_strict_int(self.round_id, "round_id", min_value=1)
+        if self.round_id >= 2**64:
+            raise ValidationError("round_id must fit u64")
         try:
             validate_hex_digest(self.parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(self.dataset_manifest_digest, "dataset_manifest_digest")
@@ -943,6 +952,8 @@ class RoundSpec:
         }
         if self.model_config is not None:
             out["model_config"] = _thaw_config_value(self.model_config)
+        if self.stage_layout is not None:
+            out["stage_layout"] = _thaw_config_value(asdict(self.stage_layout))
         return out
 
     def to_canonical_bytes(self) -> bytes:
@@ -976,6 +987,10 @@ class RoundSpec:
         roster_raw = data.get("worker_roster", ())
         if not isinstance(roster_raw, (list, tuple)):
             raise ValidationError("worker_roster must be a list of strings")
+        try:
+            layout = StageLayout.from_dict(data["stage_layout"]) if "stage_layout" in data else None
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"Invalid stage_layout: {exc}") from exc
         return cls(
             run_id=data["run_id"],
             round_id=data["round_id"],
@@ -989,6 +1004,7 @@ class RoundSpec:
             deadline_epoch_ms=data["deadline_epoch_ms"],
             worker_roster=tuple(roster_raw),
             model_config=data.get("model_config"),
+            stage_layout=layout,
         )
 
     @classmethod
@@ -1001,19 +1017,11 @@ class RoundSpec:
 
     def hyperparams_hash(self) -> bytes:
         """32-byte BLAKE3 hash over all round hyperparameters, roster, and pinned eval/seed config."""
-        hp: dict[str, Any] = {
-            "run_id": self.run_id,
-            "shard_assignment_seed": self.shard_assignment_seed.hex(),
-            "inner_steps_H": self.inner_steps_H,
-            "inner_optimizer_config": _thaw_config_value(self.inner_optimizer_config),
-            "outer_optimizer_config": _thaw_config_value(self.outer_optimizer_config),
-            "eval_shard_digest": self.eval_shard_digest,
-            "worker_roster": list(self.worker_roster),
-        }
-        if self.model_config is not None:
-            hp["model_config"] = _thaw_config_value(self.model_config)
-        payload = canonical_json_bytes(hp)
-        return blake3_digest(payload)
+        hp = self.to_dict()
+        # The first three fields are bound directly by compute_lineage_hash.
+        for key in ("parent_checkpoint_digest", "dataset_manifest_digest", "round_id", "deadline_epoch_ms"):
+            del hp[key]
+        return blake3_digest(canonical_json_bytes(hp))
 
     def lineage_hash(self) -> str:
         """Compute deterministic checkpoint lineage hash binding parent, data, round, hyperparams."""
@@ -1044,7 +1052,7 @@ class Commitment:
         self.verify()
 
     def verify(self) -> None:
-        if not isinstance(self.round_id, int) or isinstance(self.round_id, bool) or self.round_id < 1:
+        if type(self.round_id) is not int or not 1 <= self.round_id < 2**64:
             raise ValidationError(f"Invalid round_id in Commitment: {self.round_id!r}")
         if not isinstance(self.worker_id, str) or not self.worker_id:
             raise ValidationError("worker_id in Commitment must be non-empty")

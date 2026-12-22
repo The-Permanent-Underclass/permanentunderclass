@@ -12,6 +12,7 @@ import threading
 import time
 import tracemalloc
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 # Ensure `python/` is importable whether invoked via `pytest` or `python3 -m unittest discover`
@@ -58,6 +59,7 @@ from pu_diloco.hash_utils import (
     compute_commit_digest,
     compute_lineage_hash,
 )
+from pu_diloco.layout import StageLayout, StageTensor
 from pu_diloco.model import (
     ModelConfig,
     create_model,
@@ -5040,6 +5042,202 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             tracemalloc.stop()
         self.assertTrue(loss_val > 0.0)
         self.assertLess(slice_eval_peak, 1_048_576)
+
+
+    def test_duplicate_ledger_fields_do_not_shadow_committed_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            (Path(td) / "applied_rounds.json").write_bytes(
+                b'{"version":1,"applied":[{}],"applied":[]}'
+            )
+            with self.assertRaisesRegex(CheckpointIntegrityError, "duplicate JSON key"):
+                store.read_committed_ledger()
+
+    def test_reopen_revalidates_every_persisted_spec_and_ancestor(self) -> None:
+        roster = ("a", "b", "c")
+        with tempfile.TemporaryDirectory() as td:
+            report = run_diloco_training(
+                store_dir=td, worker_ids=roster, inner_steps_H=2, num_rounds=2,
+                inner_optimizer_config=_fast_inner_cfg(),
+            )
+            store = CheckpointStore(td)
+            corpus = PublicCorpus()
+            agg = ByzantineResilientAggregator(store, _fast_model_cfg(), corpus=corpus)
+            root, child, tip = report.checkpoint_chain
+            next_spec = self._make_spec(tip, corpus, roster, round_id=3)
+            spec_file = store.checkpoint_path(child) / "round_spec.json"
+            self.assertEqual(spec_file.read_bytes(), report.round_specs[0].to_canonical_bytes())
+            self.assertEqual(store.verify_committed_parent(tip).round_spec, report.round_specs[1])
+            ledger_file = Path(td) / "applied_rounds.json"
+            edge_file = store.edge_path(root, 1)
+            ledger = json.loads(ledger_file.read_bytes())
+            # Keep the immediate parent mapping intact but drop its predecessor.
+            ledger["applied"] = [r for r in ledger["applied"] if r["round_id"] == 2]
+            edge = json.loads(edge_file.read_bytes())
+            edge["spec_digest"] = blake3_hex(b"unrelated-spec")
+            spec_data = json.loads(spec_file.read_bytes())
+            spec_data["inner_steps_H"] += 1
+            for path, altered in ((ledger_file, ledger), (edge_file, edge), (spec_file, spec_data)):
+                with self.subTest(path=path.name):
+                    original = path.read_bytes()
+                    path.write_bytes(canonical_json_bytes(altered))
+                    with self.assertRaises(CheckpointIntegrityError):
+                        agg.open_round(next_spec)
+                    with self.assertRaises(CheckpointIntegrityError):
+                        DiLoCoWorker("a", store, corpus).compute_round_update(next_spec)
+                    with self.assertRaises(CheckpointIntegrityError):
+                        store.verify_persisted_edge(child, 2, tip, report.round_specs[1])
+                    self.assertFalse(store.edge_path(tip, 3).exists())
+                    path.write_bytes(original)
+            self.assertTrue(store.verify_lineage_chain(report.checkpoint_chain, report.round_specs))
+
+    def test_locked_publication_does_not_restore_a_rewritten_ledger(self) -> None:
+        roster = ("a", "b", "c")
+        with tempfile.TemporaryDirectory() as td:
+            report = run_diloco_training(
+                store_dir=td, worker_ids=roster, inner_steps_H=2, num_rounds=1,
+                inner_optimizer_config=_fast_inner_cfg(),
+            )
+            store, corpus = CheckpointStore(td), PublicCorpus()
+            agg = ByzantineResilientAggregator(store, _fast_model_cfg(), corpus=corpus)
+            tip = report.checkpoint_chain[-1]
+            spec = self._make_spec(tip, corpus, roster, round_id=2)
+            agg.open_round(spec)
+            preps = [DiLoCoWorker(w, store, corpus).compute_round_update(spec) for w in roster]
+            for prepared in preps:
+                agg.submit_commitment(2, prepared.commitment)
+            agg.close_commit_window(2)
+            for prepared in preps:
+                agg.submit_reveal(2, prepared.commitment.worker_id, prepared.compressed_delta)
+            ledger_path = Path(td) / "applied_rounds.json"
+            original = store.verify_precommit_edge
+            rewritten = canonical_json_bytes({"version": 1, "applied": []})
+
+            def rewrite_after_verify(*args, **kwargs):
+                edge = original(*args, **kwargs)
+                ledger_path.write_bytes(rewritten)
+                return edge
+
+            with mock.patch.object(store, "verify_precommit_edge", side_effect=rewrite_after_verify):
+                with self.assertRaisesRegex(CheckpointIntegrityError, "ledger changed"):
+                    agg.finalize_round(corpus.eval_bytes)
+            self.assertEqual(ledger_path.read_bytes(), rewritten)
+            self.assertFalse(store.edge_path(tip, 2).exists())
+            self.assertFalse((Path(td) / ".pending_commit.json").exists())
+            self.assertEqual({p.name for p in store.checkpoints_dir.iterdir()}, set(report.checkpoint_chain))
+
+    def test_audit_checks_momentum_and_replays_only_verified_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            roster = ("w", "x", "y")
+            report = run_diloco_training(
+                store_dir=td, worker_ids=roster, inner_steps_H=2, num_rounds=1,
+                inner_optimizer_config=_fast_inner_cfg(),
+            )
+            store, corpus = CheckpointStore(td), PublicCorpus()
+            parent = store.verify_committed_parent(report.checkpoint_chain[-1])
+            spec = self._make_spec(parent.digest, corpus, roster, round_id=2)
+            worker = DiLoCoWorker("w", store, corpus)
+            prep = worker.compute_round_update(spec)
+            shard = corpus.derive_worker_assignment(spec, "w").slice_bytes
+            args = (shard, prep.worker_seed, prep.compressed_delta, 1e-2)
+            next(iter(parent.outer_state.values())).add_(1)
+            with self.assertRaisesRegex(CheckpointIntegrityError, "outer_state digest"):
+                audit_worker_update(spec, parent, *args)
+            with self.assertRaises(AuditConfigurationError):
+                audit_worker_update(spec, parent.weights, *args[:-1], float("inf"))
+
+            def mutate_original_after_hash(**kwargs):
+                next(iter(parent.weights.values())).add_(1)
+                return run_local_inner_steps(**kwargs)
+
+            with mock.patch("pu_diloco.aggregator.run_local_inner_steps", side_effect=mutate_original_after_hash):
+                self.assertTrue(audit_worker_update(spec, parent.weights, *args).passed)
+            with self.assertRaises(CheckpointIntegrityError):
+                audit_worker_update(spec, parent.weights, *args)
+
+    def test_bounded_immutable_eval_and_effective_host_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            spec = self._make_spec(root, corpus, ("a", "b", "c"))
+            weights = store.load_checkpoint(root).weights
+            strict = CheckpointStore(td, execution_limits=ExecutionLimits(max_parameter_bytes=128))
+            with self.assertRaises(ResourceLimitError):
+                strict.load_checkpoint(root, execution_limits=ExecutionLimits())
+            with self.assertRaises(ResourceLimitError):
+                ByzantineResilientAggregator(strict, cfg, corpus=corpus).open_round(spec)
+            with self.assertRaises(ResourceLimitError):
+                DiLoCoWorker("a", strict, corpus).compute_round_update(spec)
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            data = bytearray(corpus.eval_bytes)
+            gate = dict(parent_weights=weights, candidate_weights=weights, round_spec=spec)
+            calls = []
+
+            def evaluate(model, shard, **kwargs):
+                calls.append(shard)
+                data[0] ^= 1
+                return evaluate_loss(model, shard, **kwargs)
+
+            with mock.patch("pu_diloco.aggregator.evaluate_loss", side_effect=evaluate):
+                agg.evaluate_validation_gate(eval_bytes=data, **gate)
+            self.assertEqual(calls, [corpus.eval_bytes, corpus.eval_bytes])
+            self.assertIs(type(calls[0]), bytes)
+            tiny = ExecutionLimits(max_shard_bytes=128)
+            limited = ByzantineResilientAggregator(store, cfg, corpus=corpus, execution_limits=tiny)
+            with mock.patch("pu_diloco.aggregator.blake3_hex", side_effect=AssertionError("hashed before bounds")):
+                with self.assertRaises(ResourceLimitError):
+                    limited.evaluate_validation_gate(eval_bytes=data, **gate)
+                shaped = memoryview(bytearray(4096)).cast("B", (2, 2048))
+                with self.assertRaises(ValidationError):
+                    agg.evaluate_validation_gate(eval_bytes=shaped, **gate)
+                with self.assertRaises(ValidationError):
+                    audit_worker_update(spec, weights, shaped, 1, b"", 0.01)
+
+        with self.assertRaisesRegex(ResourceLimitError, "UTF-8"):
+            PublicCorpus(train_text="🌍" * 1024, execution_limits=ExecutionLimits(max_shard_bytes=2048))
+        with mock.patch("pu_diloco.corpus.blake3_hex", side_effect=AssertionError("index allocated")):
+            with self.assertRaisesRegex(ResourceLimitError, "chunk index"):
+                PublicCorpus(train_text="a" * 65536, chunk_size=128,
+                             execution_limits=ExecutionLimits(max_activation_bytes=16384))
+        with self.assertRaises(ResourceLimitError):
+            make_eval_batches(b"a" * 1001, 2, 1, execution_limits=ExecutionLimits(max_activation_bytes=20000))
+
+    def test_stage_manifest_reservations_pin_wide_hybrid_and_mx_geometry(self) -> None:
+        layout = StageLayout((
+            StageTensor("wide_residual", "boundary", (5, 96), "BF16"),
+            StageTensor("recurrent", "recurrent", (6, 12, 12), "FP32"),
+            StageTensor("latent_kv", "kv", (48,), "FP16"),
+            StageTensor("sparse_kv", "kv", (3, 33), "MXFP8"),
+            StageTensor("paged_table", "weight", (100000, 96), "MXFP4", resident_rows=10),
+        ), num_experts=96, top_k=32)
+        reservation = layout.reserve(4, 64)
+        self.assertEqual(reservation.storage_bytes, 100000 * 3 * 17)
+        self.assertEqual(reservation.resident_weight_bytes, 10 * 3 * 17)
+        self.assertEqual(reservation.state_bytes,
+                         4 * 64 * (5 * 96 * 2 + 48 * 2 + 3 * 2 * 33 + 32 * 8) + 4 * 6 * 12 * 12 * 4)
+        for bad_k in (True, 0, 33):
+            with self.assertRaises(ValueError):
+                replace(layout, top_k=bad_k)
+        with self.assertRaises(ValueError):
+            replace(layout.tensors[-1], resident_rows=100001)
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            base = self._make_spec(root, corpus, ("a", "b", "c"))
+            spec = replace(base, stage_layout=layout)
+            self.assertNotEqual(base.lineage_hash(), spec.lineage_hash())
+            self.assertEqual(RoundSpec.from_canonical_bytes(spec.to_canonical_bytes()), spec)
+            self.assertEqual(RoundSpec.from_dict(spec.to_dict()), spec)
+            with self.assertRaises(ValidationError):
+                replace(spec, round_id=2**64)
+            caps = ExecutionLimits(max_stage_storage_bytes=reservation.storage_bytes,
+                                   max_stage_vram_bytes=reservation.active_vram_bytes)
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, execution_limits=caps)
+            agg.open_round(spec)
+            agg.abort_round()
+            for key in ("max_stage_storage_bytes", "max_stage_vram_bytes"):
+                limits = replace(caps, **{key: getattr(caps, key) - 1})
+                with mock.patch.object(store, "load_checkpoint", side_effect=AssertionError("late refusal")):
+                    with self.assertRaisesRegex(ResourceLimitError, key):
+                        DiLoCoWorker("a", store, corpus, execution_limits=limits).compute_round_update(spec)
 
 
 if __name__ == "__main__":

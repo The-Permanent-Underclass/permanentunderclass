@@ -55,15 +55,27 @@ DEFAULT_MAX_METADATA_BYTES = 1 * 1024 * 1024  # 1 MiB cap for manifest/edge/ledg
 DEFAULT_MAX_TENSOR_BYTES = 256 * 1024 * 1024  # 256 MiB cap for checkpoint tensor payloads
 
 
+def parse_store_json(raw: bytes, label: str) -> Any:
+    """Decode bounded metadata without accepting ambiguous duplicate fields."""
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise CheckpointIntegrityError(f"Corrupted {label}: {exc}") from exc
+
+
 def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
     """Parse and strictly validate ``applied_rounds.json`` committed ledger bytes."""
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CheckpointIntegrityError(f"Corrupted applied_rounds.json ledger: {exc}") from exc
+    data = parse_store_json(raw, APPLIED_ROUNDS_FILENAME)
     if (
         not isinstance(data, dict)
-        or isinstance(data.get("version"), bool)
+        or set(data) != {"version", "applied"}
+        or type(data.get("version")) is not int
         or data.get("version") != 1
         or not isinstance(data.get("applied"), list)
     ):
@@ -71,12 +83,14 @@ def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
     ledger: dict[tuple[str, int], str] = {}
     seen_children: dict[str, tuple[str, int]] = {}
     for entry in data["applied"]:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or set(entry) != {
+            "parent_checkpoint_digest", "round_id", "child_checkpoint_digest"
+        }:
             raise CheckpointIntegrityError("Malformed entry in applied_rounds.json")
         parent = entry.get("parent_checkpoint_digest")
         rid = entry.get("round_id")
         child = entry.get("child_checkpoint_digest")
-        if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1:
+        if type(rid) is not int or not 1 <= rid < 2**64:
             raise CheckpointIntegrityError(f"Invalid round_id in applied_rounds.json: {rid!r}")
         if not isinstance(parent, str) or not isinstance(child, str):
             raise CheckpointIntegrityError("Non-string digest in applied_rounds.json")
@@ -293,7 +307,7 @@ _VERIFIED_CONFIG_MAX_ENTRIES = 1024
 _VERIFIED_CHECKPOINT_CONFIGS: dict[str, tuple[str, str, ModelConfig]] = {}
 
 
-def register_verified_checkpoint_config(
+def _register_verified_checkpoint_config(
     checkpoint_digest: str,
     weights_digest: str,
     weights_format: str,
@@ -392,10 +406,7 @@ def _preflight_safetensors_header(
         )
     if 8 + header_len > len(raw):
         raise CheckpointIntegrityError("Truncated safetensors header bytes")
-    try:
-        header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CheckpointIntegrityError(f"Corrupted safetensors header JSON: {exc}") from exc
+    header = parse_store_json(raw[8 : 8 + header_len], "safetensors header JSON")
     if not isinstance(header, dict):
         raise CheckpointIntegrityError("Safetensors header must be a JSON object")
 
@@ -634,10 +645,13 @@ def compute_checkpoint_digest(
     eval_shard_digest: str | None = None,
     eval_seq_len: int | None = None,
     eval_batch_size: int | None = None,
-    spec_digest: str | None = None,
 ) -> str:
-    """Compute content-addressed 32-byte BLAKE3 checkpoint digest bound to lineage & eval context."""
-    if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
+    """Address training content, not wall-clock scheduling metadata.
+
+    Lineage binds every RoundSpec field except the submission deadline. The
+    manifest and edge separately pin the full canonical spec, including deadline.
+    """
+    if type(round_id) is not int or not 0 <= round_id < 2**64:
         raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
     try:
         parent_bytes = validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
@@ -654,16 +668,6 @@ def compute_checkpoint_digest(
             error_cls=ValidationError,
         )
     )
-    norm_spec_digest: str | None = None
-    if spec_digest is not None:
-        if not isinstance(spec_digest, str):
-            raise ValidationError(f"spec_digest must be a string, got {spec_digest!r}")
-        try:
-            validate_hex_digest(spec_digest, "spec_digest")
-        except ValueError as exc:
-            raise ValidationError(str(exc)) from exc
-        norm_spec_digest = spec_digest
-
     w_hash = blake3_digest(weights_bytes)
     o_hash = blake3_digest(outer_state_bytes)
     cfg_hash = blake3_digest(canonical_json_bytes(model_config.to_dict()))
@@ -673,8 +677,6 @@ def compute_checkpoint_digest(
         "eval_seq_len": norm_seq_len,
         "eval_batch_size": norm_batch_size,
     }
-    if norm_spec_digest is not None:
-        eval_ctx_dict["spec_digest"] = norm_spec_digest
     eval_ctx_hash = blake3_digest(canonical_json_bytes(eval_ctx_dict))
     return blake3_hex(
         CHECKPOINT_DOMAIN
@@ -731,7 +733,7 @@ class CheckpointManifest:
             if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 1:
                 raise ValueError(f"Unsupported manifest format_version: {raw_ver!r}")
             raw_round_id = data["round_id"]
-            if isinstance(raw_round_id, bool) or not isinstance(raw_round_id, int) or raw_round_id < 0:
+            if type(raw_round_id) is not int or not 0 <= raw_round_id < 2**64:
                 raise ValueError(f"Invalid manifest round_id: {raw_round_id!r}")
             weights_fmt = data["weights_format"]
             if not isinstance(weights_fmt, str) or weights_fmt not in _VALID_WEIGHT_FORMATS:
@@ -792,8 +794,23 @@ class CheckpointManifest:
             validate_hex_digest(manifest.weights_digest, "weights_digest")
             validate_hex_digest(manifest.outer_state_digest, "outer_state_digest")
             return manifest
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise CheckpointIntegrityError(f"Malformed checkpoint manifest: {exc}") from exc
+
+
+def verify_spec_binding(manifest: CheckpointManifest, spec: RoundSpec | None) -> None:
+    """Require the canonical schedule and its training lineage to describe this checkpoint."""
+    if spec is None and manifest.spec_digest is None:
+        return
+    if (
+        spec is None
+        or spec.spec_digest() != manifest.spec_digest
+        or spec.round_id != manifest.round_id
+        or spec.parent_checkpoint_digest != manifest.parent_checkpoint_digest
+        or spec.lineage_hash() != manifest.lineage_hash
+        or (spec.model_config is not None and spec.model_config != manifest.model_config)
+    ):
+        raise CheckpointIntegrityError("RoundSpec does not match checkpoint manifest")
 
 
 @dataclass(frozen=True)
@@ -828,7 +845,7 @@ class LineageEdge:
             if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 1:
                 raise ValueError(f"Unsupported LineageEdge format_version: {raw_ver!r}")
             raw_round_id = data["round_id"]
-            if isinstance(raw_round_id, bool) or not isinstance(raw_round_id, int) or raw_round_id < 1:
+            if type(raw_round_id) is not int or not 1 <= raw_round_id < 2**64:
                 raise ValueError(f"Invalid round_id in LineageEdge: {raw_round_id!r}")
             raw_loss = data["val_loss"]
             if isinstance(raw_loss, bool) or not isinstance(raw_loss, (int, float)):
@@ -867,7 +884,7 @@ class LineageEdge:
             validate_hex_digest(edge.lineage_hash, "lineage_hash")
             validate_hex_digest(edge.spec_digest, "spec_digest")
             return edge
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise CheckpointIntegrityError(f"Malformed lineage edge: {exc}") from exc
 
 
@@ -1166,7 +1183,6 @@ class CheckpointStore:
             eval_shard_digest=norm_eval_digest,
             eval_seq_len=norm_seq_len,
             eval_batch_size=norm_batch_size,
-            spec_digest=norm_spec_digest,
         )
         if round_id >= 1 and child_digest == parent_checkpoint_digest:
             raise CheckpointIntegrityError(
@@ -1192,6 +1208,7 @@ class CheckpointStore:
             eval_batch_size=norm_batch_size,
             spec_digest=norm_spec_digest,
         )
+        verify_spec_binding(manifest, round_spec)
         manifest_raw = canonical_json_bytes(manifest.to_dict())
         if len(manifest_raw) > self.max_metadata_bytes:
             raise CheckpointIntegrityError(
@@ -1222,7 +1239,6 @@ class CheckpointStore:
             except (CheckpointIntegrityError, OSError):
                 pass
             raise
-        register_verified_checkpoint_config(child_digest, weights_digest, weights_fmt, model_config)
         return manifest, tmp_dir
 
     def publish_staged_checkpoint(
@@ -1318,6 +1334,9 @@ class CheckpointStore:
             round_spec=round_spec,
         )
         self.publish_staged_checkpoint(manifest, tmp_dir)
+        _register_verified_checkpoint_config(
+            manifest.child_checkpoint_digest, manifest.weights_digest, manifest.weights_format, model_config
+        )
         return manifest
 
     def save_lineage_edge(self, edge: LineageEdge) -> bool:
@@ -1394,10 +1413,7 @@ class CheckpointStore:
             missing_ok=False,
         )
         assert raw is not None
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CheckpointIntegrityError(f"Corrupted lineage edge {path.name}: {exc}") from exc
+        data = parse_store_json(raw, f"lineage edge {path.name}")
         edge = LineageEdge.from_dict(data)
         if edge.parent_checkpoint_digest != parent_checkpoint_digest or edge.round_id != round_id:
             raise CheckpointIntegrityError(
@@ -1432,8 +1448,26 @@ class CheckpointStore:
 
         parent = self.load_checkpoint(parent_checkpoint_digest, execution_limits=execution_limits)
         child = self.load_checkpoint(child_checkpoint_digest, execution_limits=execution_limits)
-        edge = self.load_lineage_edge(parent_checkpoint_digest, round_id)
+        return self._verify_edge_records(
+            parent, child, round_spec, expected_parent_val_loss, expected_child_val_loss
+        )
 
+    def _verify_edge_records(
+        self,
+        parent: CheckpointRecord,
+        child: CheckpointRecord,
+        round_spec: RoundSpec,
+        expected_parent_val_loss: float | None = None,
+        expected_child_val_loss: float | None = None,
+    ) -> LineageEdge:
+        parent_checkpoint_digest = parent.digest
+        child_checkpoint_digest = child.digest
+        round_id = round_spec.round_id
+        if child.round_spec is None or child.manifest.spec_digest != round_spec.spec_digest():
+            raise CheckpointIntegrityError("Missing or mismatched persisted RoundSpec")
+        if not child.outer_state:
+            raise CheckpointIntegrityError("Committed child is missing Nesterov state")
+        edge = self.load_lineage_edge(parent_checkpoint_digest, round_id)
         if round_id <= parent.manifest.round_id:
             raise CheckpointIntegrityError(
                 f"Non-increasing round_id {round_id} <= parent round_id {parent.manifest.round_id}"
@@ -1588,14 +1622,14 @@ class CheckpointStore:
                 f"Committed ledger child {committed_child} != expected {child_checkpoint_digest} "
                 f"for ({parent_checkpoint_digest[:12]}..., round_id={round_id})"
             )
-        return self.verify_precommit_edge(
-            parent_checkpoint_digest,
-            round_id,
-            child_checkpoint_digest,
-            round_spec,
-            expected_parent_val_loss=expected_parent_val_loss,
-            expected_child_val_loss=expected_child_val_loss,
-            execution_limits=execution_limits,
+        parent = self.verify_committed_parent(
+            parent_checkpoint_digest, committed_ledger=committed_ledger, execution_limits=execution_limits
+        )
+        if round_spec.round_id != round_id or round_spec.parent_checkpoint_digest != parent.digest:
+            raise CheckpointIntegrityError("RoundSpec does not match committed edge key")
+        child = self.load_checkpoint(child_checkpoint_digest, execution_limits=execution_limits)
+        return self._verify_edge_records(
+            parent, child, round_spec, expected_parent_val_loss, expected_child_val_loss
         )
 
     def verify_committed_parent(
@@ -1623,17 +1657,13 @@ class CheckpointStore:
         )
         committed_children = set(ledger.values())
 
-        cur_digest = parent_checkpoint_digest
-        cur_manifest = parent_ckpt.manifest
-        visited: set[str] = set()
-
-        while cur_manifest.round_id >= 1:
-            if cur_digest in visited:
-                raise CheckpointIntegrityError(
-                    f"Cycle detected in checkpoint ancestry at {cur_digest}"
-                )
-            visited.add(cur_digest)
-
+        if len(committed_children) != len(ledger):
+            raise CheckpointIntegrityError("Conflicting ledger entries for a single child")
+        current = parent_ckpt
+        # Each verified edge strictly decreases the round number, ruling out cycles.
+        while current.manifest.round_id >= 1:
+            cur_digest = current.digest
+            cur_manifest = current.manifest
             gp_digest = cur_manifest.parent_checkpoint_digest
             cur_round = cur_manifest.round_id
             if gp_digest == GENESIS_DIGEST or gp_digest == cur_digest:
@@ -1655,48 +1685,23 @@ class CheckpointStore:
                     f"Conflicting committed ledger entry for ({gp_digest[:12]}..., "
                     f"round_id={cur_round}): ledger has {committed_child}, expected {cur_digest}"
                 )
-            matching_keys = [k for k, v in ledger.items() if v == cur_digest]
-            if len(matching_keys) != 1:
-                raise CheckpointIntegrityError(
-                    f"Conflicting committed ledger entries mapping to parent checkpoint "
-                    f"{cur_digest}: {matching_keys}"
-                )
-
-            edge = self.load_lineage_edge(gp_digest, cur_round)
-            if (
-                edge.parent_checkpoint_digest != gp_digest
-                or edge.round_id != cur_round
-                or edge.child_checkpoint_digest != cur_digest
-                or edge.lineage_hash != cur_manifest.lineage_hash
-                or edge.val_loss != cur_manifest.val_loss
-                or edge.parent_val_loss != cur_manifest.parent_val_loss
-                or edge.eval_shard_digest != cur_manifest.eval_shard_digest
-                or edge.eval_seq_len != cur_manifest.eval_seq_len
-                or edge.eval_batch_size != cur_manifest.eval_batch_size
-            ):
-                raise CheckpointIntegrityError(
-                    f"Persisted LineageEdge for ({gp_digest[:12]}..., round_id={cur_round}) "
-                    f"does not match parent checkpoint {cur_digest} manifest"
-                )
-
+            if current.round_spec is None:
+                raise CheckpointIntegrityError(f"No persisted RoundSpec for {cur_digest}")
             ancestor = self.load_checkpoint(gp_digest, execution_limits=execution_limits)
-            if ancestor.manifest.round_id >= cur_round:
-                raise CheckpointIntegrityError(
-                    f"Non-monotonic ancestry: parent {gp_digest} round_id="
-                    f"{ancestor.manifest.round_id} >= child {cur_digest} round_id={cur_round}"
-                )
-            if ancestor.manifest.model_config != cur_manifest.model_config:
-                raise CheckpointIntegrityError(
-                    f"Ancestor {gp_digest} model_config differs from child {cur_digest}"
-                )
-            cur_digest = gp_digest
-            cur_manifest = ancestor.manifest
+            self._verify_edge_records(ancestor, current, current.round_spec)
+            current = ancestor
+
+        cur_digest = current.digest
+        cur_manifest = current.manifest
 
         # Reached round_id == 0: must be a valid verified genesis checkpoint
         if (
             cur_manifest.round_id != 0
             or cur_manifest.parent_checkpoint_digest != GENESIS_DIGEST
             or cur_manifest.lineage_hash != GENESIS_DIGEST
+            or current.outer_state
+            or current.round_spec is not None
+            or cur_manifest.parent_val_loss is not None
         ):
             raise CheckpointIntegrityError(
                 f"Root checkpoint {cur_digest} is not a valid genesis checkpoint "
@@ -1748,7 +1753,7 @@ class CheckpointStore:
             raise CheckpointIntegrityError(str(exc)) from exc
         if execution_limits is not None and not isinstance(execution_limits, ExecutionLimits):
             raise ValidationError("execution_limits must be an ExecutionLimits instance")
-        eff_limits = execution_limits if execution_limits is not None else self.execution_limits
+        eff_limits = merge_execution_limits(self.execution_limits, execution_limits)
 
         manifest_raw = read_store_file_bounded(
             self.root_dir,
@@ -1758,10 +1763,7 @@ class CheckpointStore:
             missing_ok=False,
         )
         assert manifest_raw is not None
-        try:
-            manifest_data = json.loads(manifest_raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CheckpointIntegrityError(f"Corrupted manifest.json for {digest}: {exc}") from exc
+        manifest_data = parse_store_json(manifest_raw, f"manifest.json for {digest}")
 
         manifest = CheckpointManifest.from_dict(manifest_data)
         if manifest.child_checkpoint_digest != digest:
@@ -1769,11 +1771,25 @@ class CheckpointStore:
                 f"Manifest child_checkpoint_digest {manifest.child_checkpoint_digest} != {digest}"
             )
 
+        persisted_spec = None
+        if manifest.spec_digest is not None:
+            raw = read_store_file_bounded(
+                self.root_dir, ("checkpoints", digest), "round_spec.json",
+                max_bytes=self.max_metadata_bytes, missing_ok=False,
+            )
+            if raw is None or blake3_hex(raw) != manifest.spec_digest:
+                raise CheckpointIntegrityError("Persisted RoundSpec digest mismatch")
+            try:
+                persisted_spec = RoundSpec.from_canonical_bytes(raw)
+            except (ValidationError, ValueError, OverflowError, RecursionError) as exc:
+                raise CheckpointIntegrityError("Invalid persisted RoundSpec") from exc
+            verify_spec_binding(manifest, persisted_spec)
+
         # Parse and bound-check declared architecture in O(1) BEFORE reading/decoding tensors
         # or expanding parameter shape tables (INV-7 / S2).
         try:
             cfg = ModelConfig.from_dict(manifest.model_config)
-        except (TypeError, ValidationError) as exc:
+        except (TypeError, ValidationError, OverflowError) as exc:
             raise CheckpointIntegrityError(
                 f"Invalid model_config in checkpoint {digest}: {exc}"
             ) from exc
@@ -1878,10 +1894,8 @@ class CheckpointStore:
         )
 
         weights = ModelStateDict(raw_weights, model_config=cfg)
-        register_verified_checkpoint_config(
-            digest, manifest.weights_digest, manifest.weights_format, cfg
-        )
-        return CheckpointRecord(manifest=manifest, weights=weights, outer_state=outer_state)
+        _register_verified_checkpoint_config(digest, manifest.weights_digest, manifest.weights_format, cfg)
+        return CheckpointRecord(manifest, weights, outer_state, persisted_spec)
 
     def verify_lineage_chain(
         self,
@@ -1897,13 +1911,14 @@ class CheckpointStore:
                 f"got {len(checkpoint_digests)}"
             )
         # Snapshot the single atomic commit ledger up front; every non-genesis edge MUST be committed.
-        committed_ledger = self.read_committed_ledger() if round_specs else {}
+        committed_ledger = self.read_committed_ledger()
 
-        genesis = self.load_checkpoint(checkpoint_digests[0], execution_limits=execution_limits)
-        if genesis.manifest.round_id != 0 or genesis.manifest.parent_checkpoint_digest != GENESIS_DIGEST:
-            raise CheckpointIntegrityError("Genesis checkpoint must have round_id=0 and zero parent")
+        parent = self.verify_committed_parent(
+            checkpoint_digests[0], committed_ledger=committed_ledger, execution_limits=execution_limits
+        )
+        if parent.manifest.round_id != 0:
+            raise CheckpointIntegrityError("Chain must begin at genesis")
 
-        prev_round_id = genesis.manifest.round_id
         for idx, spec in enumerate(round_specs, start=1):
             parent_digest = checkpoint_digests[idx - 1]
             child_digest = checkpoint_digests[idx]
@@ -1915,10 +1930,6 @@ class CheckpointStore:
                 raise CheckpointIntegrityError(
                     f"Round {spec.round_id} spec parent {spec.parent_checkpoint_digest} "
                     f"!= chain parent {parent_digest}"
-                )
-            if spec.round_id <= prev_round_id:
-                raise CheckpointIntegrityError(
-                    f"Non-increasing round_id {spec.round_id} <= {prev_round_id}"
                 )
             committed_child = committed_ledger.get((parent_digest, spec.round_id))
             if committed_child is None:
@@ -1932,28 +1943,6 @@ class CheckpointStore:
                     f"for ({parent_digest[:12]}..., round_id={spec.round_id})"
                 )
             child = self.load_checkpoint(child_digest, execution_limits=execution_limits)
-            if child.manifest.parent_checkpoint_digest != parent_digest:
-                raise CheckpointIntegrityError(
-                    f"Checkpoint {child_digest} parent mismatch: "
-                    f"{child.manifest.parent_checkpoint_digest} != {parent_digest}"
-                )
-            if child.manifest.round_id != spec.round_id:
-                raise CheckpointIntegrityError(
-                    f"Checkpoint {child_digest} round_id {child.manifest.round_id} != {spec.round_id}"
-                )
-            expected_lineage = spec.lineage_hash()
-            if child.manifest.lineage_hash != expected_lineage:
-                raise CheckpointIntegrityError(
-                    f"Checkpoint {child_digest} lineage_hash mismatch: "
-                    f"{child.manifest.lineage_hash} != {expected_lineage}"
-                )
-            # Committed lineage edge and artifacts are mandatory for every non-genesis step (fail closed)
-            self.verify_precommit_edge(
-                parent_digest,
-                spec.round_id,
-                child_digest,
-                spec,
-                execution_limits=execution_limits,
-            )
-            prev_round_id = child.manifest.round_id
+            self._verify_edge_records(parent, child, spec)
+            parent = child
         return True

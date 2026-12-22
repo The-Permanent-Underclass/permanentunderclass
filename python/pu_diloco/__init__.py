@@ -13,6 +13,7 @@ from pu_diloco.hash_utils import (
     compute_commit_digest,
     compute_lineage_hash,
 )
+from pu_diloco.layout import StageLayout, StageReservation, StageTensor
 from pu_diloco.spec import (
     DEFAULT_EXECUTION_LIMITS,
     GENESIS_DIGEST,
@@ -73,6 +74,9 @@ __all__ = [
     "RoundExpiredError",
     "RoundResult",
     "RoundSpec",
+    "StageLayout",
+    "StageReservation",
+    "StageTensor",
     "TinyCausalLM",
     "TrainingRunReport",
     "UncommittedWorkerError",

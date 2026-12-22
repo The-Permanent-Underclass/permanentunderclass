@@ -440,7 +440,9 @@ def iter_eval_batches(
     indexing and on every batch iteration without materializing full-shard int64 tensors.
     """
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
-    if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+    if deadline_monotonic is None:
+        deadline_monotonic = time.monotonic() + limits.max_wall_time_s
+    if time.monotonic() > deadline_monotonic:
         raise ResourceLimitError(
             f"Evaluation exceeded max_wall_time_s ({limits.max_wall_time_s:.3f}s) before preparation"
         )
@@ -455,7 +457,7 @@ def iter_eval_batches(
     num_windows = (len(eval_snap) - 1) // seq_len
     total_batches = (num_windows + batch_size - 1) // batch_size
     for batch_idx, start in enumerate(range(0, num_windows, batch_size)):
-        if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+        if time.monotonic() > deadline_monotonic:
             raise ResourceLimitError(
                 f"Evaluation exceeded max_wall_time_s ({limits.max_wall_time_s:.3f}s) "
                 f"while preparing batch {batch_idx}/{total_batches}"
@@ -464,12 +466,13 @@ def iter_eval_batches(
         byte_start = start * seq_len
         byte_end = (start + count) * seq_len + 1
         # Copy only this single batch's contiguous byte span (count * seq_len + 1 bytes).
-        buf = bytearray(eval_snap[byte_start:byte_end])
+        buf = bytearray(memoryview(eval_snap)[byte_start:byte_end])
         u8 = torch.frombuffer(buf, dtype=torch.uint8)
         span = count * seq_len
         bx = u8[:span].view(count, seq_len).to(torch.long)
         by = u8[1 : span + 1].view(count, seq_len).to(torch.long)
         yield bx, by
+        del bx, by, u8, buf
 
 
 def make_eval_batches(
@@ -489,10 +492,12 @@ def make_eval_batches(
         min_bytes=seq_len + 1,
     )
     num_windows = (len(eval_snap) - 1) // seq_len
-    materialized_bytes = num_windows * 2 * seq_len * 8
+    batch_count = (num_windows + batch_size - 1) // batch_size
+    # Include Python list/tuple and tensor wrappers plus the live uint8 batch.
+    materialized_bytes = num_windows * 2 * seq_len * 8 + batch_count * 512 + batch_size * seq_len + 1
     if materialized_bytes > limits.max_activation_bytes:
         raise ResourceLimitError(
-            f"Materializing all {num_windows} eval batches ({materialized_bytes} bytes) "
+            f"Materializing all {batch_count} eval batches ({materialized_bytes} bytes) "
             f"exceeds local max_activation_bytes ({limits.max_activation_bytes}); "
             "use iter_eval_batches() for lazy streaming"
         )
@@ -567,11 +572,14 @@ def evaluate_loss(
                 )
             bx = bx.to(device)
             by = by.to(device)
-            _, loss = model(bx, by)
+            # Do not retain the previous batch's logits during the next forward.
+            loss = model(bx, by)[1]
             assert loss is not None
             n_tokens = int(by.numel())
             total_loss += float(loss.item()) * n_tokens
             total_tokens += n_tokens
+            if time.monotonic() > deadline:
+                raise ResourceLimitError("Evaluation exceeded max_wall_time_s")
         return total_loss / max(total_tokens, 1)
     finally:
         if was_training:

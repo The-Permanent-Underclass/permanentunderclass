@@ -27,6 +27,7 @@ from pu_diloco.spec import (
     ResourceLimitError,
     RoundSpec,
     ValidationError,
+    merge_execution_limits,
     snapshot_flat_bytes,
 )
 
@@ -675,8 +676,7 @@ def _validate_train_eval_disjoint(
         phase="disjointness init",
         max_wall_time_s=max_wall_time_s,
     )
-    chunk_digests = {c.digest for c in chunks}
-    if eval_digest in chunk_digests:
+    if any(c.digest == eval_digest for c in chunks):
         raise ValidationError("Held-out eval shard digest matches a training chunk")
 
     if eval_bytes in raw_train:
@@ -718,6 +718,29 @@ def _validate_train_eval_disjoint(
             )
 
 
+def _encode_shard(text: str, limit: int) -> bytes:
+    """Count UTF-8 bytes before allocating a possibly oversized encoded shard."""
+    if type(text) is not str:
+        raise ValidationError("Public corpus inputs must be strings")
+    if len(text) > limit:
+        raise ResourceLimitError(f"Corpus text exceeds max_shard_bytes ({limit})")
+    if not text.isascii() and len(text) > limit // 4:
+        size = 0
+        for char in text:
+            cp = ord(char)
+            size += 1 + (cp >= 128) + (cp >= 2048) + (cp >= 65536)
+            if size > limit:
+                raise ResourceLimitError(f"UTF-8 corpus exceeds max_shard_bytes ({limit})")
+    return text.encode("utf-8")
+
+
+def _check_index_budget(count: int, limits: ExecutionLimits) -> None:
+    # Reserve per-chunk Python metadata, hex digest, Merkle levels or shuffle
+    # key/tuple and sort scratch. Raw text is charged to max_shard_bytes.
+    if count * 512 > limits.max_activation_bytes:
+        raise ResourceLimitError("Corpus chunk index exceeds max_activation_bytes")
+
+
 class PublicCorpus:
     """Built-in public-domain corpus partitioned into BLAKE3-pinned train chunks & eval shard."""
 
@@ -729,47 +752,23 @@ class PublicCorpus:
         chunk_size: int = 512,
         execution_limits: ExecutionLimits | None = None,
     ) -> None:
-        if chunk_size < 128:
+        if type(chunk_size) is not int or chunk_size < 128:
             raise ValidationError(f"chunk_size must be >= 128, got {chunk_size}")
         limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
         if not isinstance(limits, ExecutionLimits):
             raise ValidationError("execution_limits must be an ExecutionLimits instance")
         deadline = time.monotonic() + limits.max_wall_time_s
 
-        # Enforce raw corpus / eval size caps BEFORE UTF-8 encoding, chunking, or overlap checks
-        if train_text is not None and len(train_text) > limits.max_shard_bytes:
-            raise ResourceLimitError(
-                f"train_text length ({len(train_text)}) exceeds local max_shard_bytes "
-                f"({limits.max_shard_bytes})"
-            )
-        if eval_text is not None and len(eval_text) > limits.max_shard_bytes:
-            raise ResourceLimitError(
-                f"eval_text length ({len(eval_text)}) exceeds local max_shard_bytes "
-                f"({limits.max_shard_bytes})"
-            )
-
         self.chunk_size = chunk_size
         self.execution_limits = limits
-        raw_train = (
-            train_text.encode("utf-8")
-            if train_text is not None
-            else "".join(_PUBLIC_DOMAIN_TRAINING_PASSAGES).encode("utf-8")
+        raw_train = _encode_shard(
+            train_text if train_text is not None else "".join(_PUBLIC_DOMAIN_TRAINING_PASSAGES),
+            limits.max_shard_bytes,
         )
-        raw_eval = (
-            eval_text.encode("utf-8")
-            if eval_text is not None
-            else _PUBLIC_DOMAIN_EVAL_TEXT.encode("utf-8")
+        raw_eval = _encode_shard(
+            eval_text if eval_text is not None else _PUBLIC_DOMAIN_EVAL_TEXT,
+            limits.max_shard_bytes,
         )
-        if len(raw_train) > limits.max_shard_bytes:
-            raise ResourceLimitError(
-                f"Training corpus ({len(raw_train)} bytes) exceeds local max_shard_bytes "
-                f"({limits.max_shard_bytes})"
-            )
-        if len(raw_eval) > limits.max_shard_bytes:
-            raise ResourceLimitError(
-                f"Eval shard ({len(raw_eval)} bytes) exceeds local max_shard_bytes "
-                f"({limits.max_shard_bytes})"
-            )
         if len(raw_train) < chunk_size * 5:
             raise ValidationError("Training corpus must contain at least 5 chunks")
         if len(raw_eval) < 256:
@@ -777,6 +776,7 @@ class PublicCorpus:
 
         chunks: list[DatasetChunk] = []
         num_full = len(raw_train) // chunk_size
+        _check_index_budget(num_full, limits)
         for cid in range(num_full):
             if (cid & 63) == 0:
                 _check_corpus_deadline(
@@ -948,8 +948,12 @@ class PublicCorpus:
         round_spec: RoundSpec,
         *,
         extra_slices: Iterable[bytes] = (),
+        execution_limits: ExecutionLimits | None = None,
     ) -> None:
         """Reject any complete next-token eval example overlapping training offsets or shuffled joins."""
+        limits = merge_execution_limits(self.execution_limits, execution_limits)
+        if len(self._eval_bytes) > limits.max_shard_bytes:
+            raise ResourceLimitError("Held-out evaluation exceeds max_shard_bytes")
         if self._dataset_manifest_digest != round_spec.dataset_manifest_digest:
             raise ValidationError(
                 f"Corpus dataset_manifest_digest mismatch: "
@@ -968,11 +972,10 @@ class PublicCorpus:
                 f"Eval shard length ({len(self._eval_bytes)}) is too short for seq_len={seq_len}"
             )
 
-        # When example_len >= _DISJOINT_WINDOW_BYTES and <= chunk_size, every complete
-        # eval example inside raw_train or across any 2-chunk join already contains a
-        # _DISJOINT_WINDOW_BYTES-byte substring verified disjoint in __init__().
-        deadline = time.monotonic() + self.execution_limits.max_wall_time_s
-        max_wall = self.execution_limits.max_wall_time_s
+        # Even a multi-chunk example starts with 64 bytes spanning at most
+        # two chunks (each >=128 bytes). __init__ checked every such join.
+        max_wall = limits.max_wall_time_s
+        deadline = time.monotonic() + max_wall
         if example_len < _DISJOINT_WINDOW_BYTES:
             for i in range(num_windows):
                 if (i & 15) == 0:
@@ -995,36 +998,10 @@ class PublicCorpus:
                     raise ValidationError(
                         f"Held-out eval shard next-token example (len={example_len}) overlaps shuffled chunk join"
                     )
-        elif example_len > self.chunk_size and round_spec.worker_roster:
-            # Multi-chunk spanning example (> chunk_size): stream bounded rolling windows per worker
-            span_chunks = (example_len + self.chunk_size - 1) // self.chunk_size + 1
-            chunk_map = self.assign_disjoint_chunk_ids(
-                round_id=round_spec.round_id,
-                shard_assignment_seed=round_spec.shard_assignment_seed,
-                worker_ids=round_spec.worker_roster,
-            )
-            for wid, cids in chunk_map.items():
-                if not cids:
-                    continue
-                for start_idx in range(0, max(1, len(cids) - span_chunks + 1)):
-                    _check_corpus_deadline(
-                        deadline,
-                        phase="multi-chunk round disjointness scan",
-                        max_wall_time_s=max_wall,
-                    )
-                    window_slice = b"".join(
-                        self._chunks[cid].data for cid in cids[start_idx : start_idx + span_chunks]
-                    )
-                    for i in range(num_windows):
-                        ex = self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
-                        if ex in window_slice:
-                            raise ValidationError(
-                                f"Held-out eval shard next-token example (len={example_len}) overlaps "
-                                f"worker {wid!r} assigned training slice"
-                            )
 
         # Check any caller-supplied slices lazily (one example at a time, O(1) extra RAM)
         for sl in extra_slices:
+            sl = snapshot_flat_bytes(sl, label="extra_slice", max_bytes=limits.max_shard_bytes)
             for i in range(num_windows):
                 if (i & 31) == 0:
                     _check_corpus_deadline(
@@ -1042,6 +1019,8 @@ class PublicCorpus:
         self,
         round_spec: RoundSpec,
         worker_id: str,
+        *,
+        execution_limits: ExecutionLimits | None = None,
     ) -> WorkerAssignment:
         """Derive the exact verified training slice and RNG seed pinned to ``worker_id``."""
         if self._dataset_manifest_digest != round_spec.dataset_manifest_digest:
@@ -1062,7 +1041,13 @@ class PublicCorpus:
             raise ValidationError(
                 f"Worker {worker_id!r} is not in pinned RoundSpec.worker_roster"
             )
-        self.validate_round_disjoint(round_spec)
+        limits = merge_execution_limits(self.execution_limits, execution_limits)
+        self.validate_round_disjoint(round_spec, execution_limits=limits)
+        _check_index_budget(self.num_chunks, limits)
+        count, extra = divmod(self.num_chunks, len(round_spec.worker_roster))
+        count += round_spec.worker_roster.index(worker_id) < extra
+        if count * self.chunk_size > limits.max_shard_bytes:
+            raise ResourceLimitError("Assigned training slice exceeds max_shard_bytes")
 
         chunk_map = self.assign_disjoint_chunk_ids(
             round_id=round_spec.round_id,
@@ -1107,16 +1092,18 @@ class PublicCorpus:
         assigned_slice: bytes | None = None,
         *,
         worker_seed: int | None = None,
+        execution_limits: ExecutionLimits | None = None,
     ) -> WorkerAssignment:
         """Verify caller-supplied slice and seed against the pinned round assignment."""
-        assignment = self.derive_worker_assignment(round_spec, worker_id)
+        limits = merge_execution_limits(self.execution_limits, execution_limits)
+        assignment = self.derive_worker_assignment(round_spec, worker_id, execution_limits=limits)
         if assigned_slice is not None:
             provided = snapshot_flat_bytes(
                 assigned_slice,
                 label="assigned_slice",
-                max_bytes=self.execution_limits.max_shard_bytes,
+                max_bytes=limits.max_shard_bytes,
             )
-            self.validate_round_disjoint(round_spec, extra_slices=(provided,))
+            # Exact equality to the verified assignment covers all shuffled joins.
             provided_digest = blake3_hex(provided)
             if (
                 provided_digest == round_spec.eval_shard_digest
