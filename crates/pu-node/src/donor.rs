@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+pub(crate) const MAX_SESSIONS: usize = 4096;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerDescriptor {
@@ -141,6 +143,7 @@ pub fn run(args: DonorArgs) -> Fallible<()> {
                     "exchange" => 5,
                     "reserve" => 6,
                     "session" => 7,
+                    "expired" => 13,
                     _ => match e.downcast_ref::<pu_net::NetError>() {
                         Some(pu_net::NetError::Frame(_)) => 10,
                         Some(pu_net::NetError::IsolationReuse) => 11,
@@ -215,7 +218,7 @@ impl Session<'_> {
             || meta.deadline_ms <= worker::now()
             || max_tokens > self.context
             || !self.assignment.fits(max_tokens)
-            || self.used.len() >= 4096
+            || self.used.len() >= MAX_SESSIONS
             || !self.used.insert(meta.session_nonce)
         {
             return Err("admission".into());
@@ -227,19 +230,21 @@ impl Session<'_> {
         for pos in 0..=max_tokens {
             let request = link.read_frame()?;
             let m = *request.session_meta().ok_or("session")?;
-            if m.validate_freshness(
+            if m.generation != meta.generation || m.stage_id != meta.stage_id || m.seq_pos != pos {
+                return Err("stale".into());
+            }
+            // A stopped donor can wake with an expired request at the correct
+            // cursor. Count timeouts separately from stale session metadata.
+            m.validate_freshness(
                 &meta.session_nonce,
                 meta.attempt_id,
                 meta.generation,
                 worker::now(),
             )
-            .is_err()
-                || m.generation != meta.generation
-                || m.stage_id != meta.stage_id
-                || m.seq_pos != pos
-            {
-                return Err("stale".into());
-            }
+            .map_err(|e| match e {
+                pu_proto::ProtoError::Expired => "expired",
+                _ => "stale",
+            })?;
             let (verify, cut) = match &*request {
                 Frame::Cancel { .. } => return Ok(()),
                 Frame::ForwardReq { cut, .. } => (false, cut),

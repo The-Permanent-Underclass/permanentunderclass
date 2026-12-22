@@ -5,11 +5,13 @@
 //! OUT_DIR; never modify a workspace source file or rewrite upstream code.
 use std::{env, fs, path::Path};
 
-fn extend(source: &Path, out: &Path, child: &str, adapter: &str) {
+fn extend(source: &Path, out: &Path, children: &[(&str, &str)]) {
     let mut text = fs::read_to_string(source).unwrap();
-    text.push_str(&format!(
-        "\npub(crate) mod {child} {{ include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/{adapter}.rs\")); }}\n"
-    ));
+    for (child, adapter) in children {
+        text.push_str(&format!(
+            "\npub(crate) mod {child} {{ include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/{adapter}.rs\")); }}\n"
+        ));
+    }
     fs::write(out, text).unwrap();
 }
 
@@ -25,7 +27,7 @@ fn main() {
         ("plan.rs", "span", "snapshot"),
         ("session.rs", "cuts", "cuts"),
     ] {
-        extend(&launcher.join(file), &out.join(file), child, adapter);
+        extend(&launcher.join(file), &out.join(file), &[(child, adapter)]);
     }
     // Preserve rustc's child-module resolution for the canonical test suites.
     for dir in ["journal", "route"] {
@@ -35,15 +37,21 @@ fn main() {
         ("model.rs", "admission.rs"),
         ("journal.rs", "journal/mod.rs"),
         ("journal/tests.rs", "journal/tests.rs"),
-        ("route/dispute.rs", "route/dispute.rs"),
     ] {
         fs::copy(client.join(src), out.join(dst)).unwrap();
     }
+    let dispute = "route/dispute.rs";
+    extend(
+        &client.join(dispute),
+        &out.join(dispute),
+        &[("node", "challenge")],
+    );
+    // Bind the private route's pu_net imports to the cursor-aware adapter.
+    // Both its ordinary links and its internal witness use the same dialer.
     extend(
         &client.join("route.rs"),
         &out.join("route/mod.rs"),
-        "audit",
-        "audit",
+        &[("audit", "audit"), ("pu_net", "cursor")],
     );
     fs::write(
         out.join("bindings.rs"),
@@ -51,7 +59,7 @@ fn main() {
         #[allow(dead_code)] #[path="mod.rs"] mod pu_supervisor;
         #[allow(dead_code)] #[path="admission.rs"] mod admission;
         #[path="journal/mod.rs"] mod journal;
-        #[path="route/mod.rs"] mod route;
+        #[allow(dead_code)] #[path="route/mod.rs"] mod route;
     "#,
     )
     .unwrap();

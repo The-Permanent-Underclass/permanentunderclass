@@ -3,6 +3,22 @@ use serde_json::Value;
 use std::{fs, process::Command};
 
 #[test]
+fn excessive_trials_reject_before_creating_pilot_artifacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("run");
+    let output = Command::new(env!("CARGO_BIN_EXE_pu-node"))
+        .args(["pilot", "--trials", "513", "--work-dir"])
+        .arg(&work)
+        .arg("--out-report")
+        .arg(work.join("report.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID_ARGUMENTS"));
+    assert!(!work.exists());
+}
+
+#[test]
 fn live_tor_public_pilot() {
     if std::env::var_os("PU_NODE_LIVE_TOR").as_deref() != Some("1".as_ref()) {
         eprintln!("Set PU_NODE_LIVE_TOR=1 to run the private C-Tor pilot");
@@ -23,6 +39,21 @@ fn live_tor_public_pilot() {
     assert!(output.stdout.is_empty());
     assert!(!log.contains("17,83,152") && !log.contains(".onion") && !log.contains(".key"));
     assert!(output.status.success(), "{log}");
+    // Three stages: during the fault row, downstream peers have not
+    // advanced. None of the responsive donors should reject a stale Cancel.
+    let mut cancelled = 0;
+    for event in log.lines().filter(|line| line.starts_with('{')) {
+        let event: Value = serde_json::from_str(event).unwrap();
+        assert_ne!(event["error_code"], 2, "{log}");
+        assert_eq!(event["reservations"], 0);
+        if event["cancelled"] == 1 {
+            assert_eq!(event["error_code"], 0);
+            cancelled += 1;
+        }
+    }
+    // Control; corruption with three replay links; two outage arms each
+    // losing only the victim. Publication probes do not reserve a session.
+    assert_eq!(cancelled, 6 + (6 + 3 + 6) + 2 * (5 + 6), "{log}");
     let bytes = fs::read(report).unwrap();
     assert_eq!(bytes, fs::read(work.join("report.json")).unwrap());
     let r: Value = serde_json::from_slice(&bytes).unwrap();

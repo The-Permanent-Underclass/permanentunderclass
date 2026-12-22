@@ -270,8 +270,7 @@ impl Driver<'_> {
     fn generate(&mut self, journal: &mut CommitJournal) -> Fallible<()> {
         loop {
             let outcome = self.attempt(journal);
-            self.route
-                .cancel(journal.snapshot().committed_prefix.len() as u32);
+            self.route.cancel_all();
             let fault = match outcome {
                 Ok(()) => return Ok(()),
                 Err(e) => e,
@@ -284,7 +283,7 @@ impl Driver<'_> {
                 Fault::Dispute(dispute) => loop {
                     // An independent witness must identify the outlier. A checker
                     // disagreement alone is not evidence against the primary.
-                    match self.route.challenge(
+                    match self.route.adjudicate(
                         &self.pools,
                         journal.snapshot(),
                         &self.local,

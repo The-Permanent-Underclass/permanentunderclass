@@ -259,6 +259,28 @@ fn sandboxed_mixed_mx_layer_preserves_all_32_actual_expert_picks() {
 }
 
 #[test]
+fn pilot_requires_a_full_nonce_budget_per_four_arm_trial() {
+    for (budget, supported) in [(7, 0), (8, 1), (15, 1), (16, 2)] {
+        assert_eq!(pilot::trial_limit(budget), supported);
+    }
+    let parse = |n| {
+        Cli::try_parse_from([
+            "pu-node",
+            "pilot",
+            "--work-dir",
+            "w",
+            "--out-report",
+            "r",
+            "--trials",
+            n,
+        ])
+    };
+    assert!(parse("512").is_ok());
+    assert!(parse("513").is_err());
+    assert!(parse("0").is_err());
+}
+
+#[test]
 fn pilot_rates_roundtrip_without_changing_the_observed_fraction() {
     // The pilot has three prompt rows and eight sampled rows in a trial.
     for selected in 0..=11 {

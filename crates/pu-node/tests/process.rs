@@ -10,8 +10,9 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
+    os::unix::process::ExitStatusExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -19,6 +20,16 @@ use std::{
 const NODE: &str = env!("CARGO_BIN_EXE_pu-node");
 const PROMPT: &str = "17,83,152";
 const KEY: &str = "KEY_CANARY_829291";
+const DONORS: [&str; 5] = ["CANARY0", "CANARY1", "CANARY2", "CANARY3", "CANARY4"];
+
+// Printable synthetic seeds, distinct from the filename canary. NodeIdentity
+// still creates and loads the real 0600 Ed25519 keys used for mutual TLS.
+fn seed(name: &str) -> [u8; 32] {
+    format!("test-seed:{name:0>22}")
+        .into_bytes()
+        .try_into()
+        .unwrap()
+}
 
 struct Children(Vec<Child>);
 impl Drop for Children {
@@ -80,9 +91,59 @@ fn base(root: &Path, port: u16) -> Command {
 }
 fn clean(bytes: &[u8]) {
     let log = std::str::from_utf8(bytes).unwrap();
-    for marker in [KEY, PROMPT, ".onion", "CANARY"] {
+    for marker in [KEY, PROMPT, ".onion", "CANARY", "test-seed:"] {
         assert!(!log.contains(marker));
     }
+    for name in DONORS.into_iter().chain([KEY, "rejected", "cookie"]) {
+        let private = seed(name);
+        for material in [private, NodeIdentity::from_seed(&private).public_key()] {
+            for encoded in [
+                hex::encode(material),
+                hex::encode_upper(material),
+                data_encoding::BASE64_NOPAD.encode(&material),
+                data_encoding::BASE64URL_NOPAD.encode(&material),
+                format!("{material:?}"),
+                serde_json::to_string(&material).unwrap(),
+            ] {
+                assert!(!log.contains(&encoded), "key material in process log");
+            }
+        }
+    }
+}
+
+// A fresh thread confines the filter to this spawn. Its child inherits the
+// filter across exec, so even failed direct TCP and resolver calls are fatal.
+fn guarded(mut command: Command) -> Output {
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
+    std::thread::spawn(move || {
+        let blocked = [
+            libc::SYS_socket,
+            libc::SYS_connect,
+            libc::SYS_sendto,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+        ];
+        let filter: BpfProgram = SeccompFilter::new(
+            blocked.into_iter().map(|nr| (nr, vec![])).collect(),
+            SeccompAction::Allow,
+            SeccompAction::KillProcess,
+            std::env::consts::ARCH.try_into().unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        seccompiler::apply_filter(&filter).unwrap();
+        command.output().unwrap()
+    })
+    .join()
+    .unwrap()
+}
+
+#[test]
+fn syscall_tripwire_kills_child_socket_after_exec() {
+    let mut control = Command::new("python3");
+    control.args(["-ISc", "import socket; socket.socket()"]);
+    assert_eq!(guarded(control).status.signal(), Some(libc::SIGSYS));
 }
 
 #[test]
@@ -95,11 +156,11 @@ fn tier_gate_and_argument_errors_do_not_echo_or_dial() {
         ("0", "ACK_REQUIRED"),
         ("CANARY", "INVALID_ARGUMENTS"),
     ] {
-        let reply = client(tmp.path(), trap.local_addr().unwrap().port())
-            .args(["--tier", tier])
-            .output()
-            .unwrap();
-        assert!(!reply.status.success() && reply.stdout.is_empty());
+        let mut cmd = client(tmp.path(), trap.local_addr().unwrap().port());
+        cmd.args(["--tier", tier]);
+        let reply = guarded(cmd);
+        assert_eq!(reply.status.code(), Some(1));
+        assert!(reply.stdout.is_empty());
         clean(&reply.stderr);
         let log = String::from_utf8_lossy(&reply.stderr);
         assert!(log.contains(code));
@@ -113,7 +174,7 @@ fn tier_gate_and_argument_errors_do_not_echo_or_dial() {
     }
 }
 
-fn worker(child: &Child) -> Pid {
+fn children(child: &Child) -> Vec<Pid> {
     let mut children = vec![];
     for task in fs::read_dir(format!("/proc/{}/task", child.id())).unwrap() {
         if let Ok(line) = fs::read_to_string(task.unwrap().path().join("children")) {
@@ -123,6 +184,11 @@ fn worker(child: &Child) -> Pid {
             );
         }
     }
+    children
+}
+
+fn worker(child: &Child) -> Pid {
+    let children = children(child);
     assert_eq!(children.len(), 1);
     let status =
         fs::read_to_string(format!("/proc/{}/status", children[0].as_raw_nonzero())).unwrap();
@@ -141,15 +207,14 @@ fn reaped(pid: Pid) {
 
 // Drive the real client at its post-fsync barrier. The observer pipe contains
 // only cursors, output IDs and errors relative to the independent HF oracle.
-fn measured(root: &Path, port: u16, reference: &Value, host: &Child, trial: &str) {
+fn measured(root: &Path, port: u16, reference: &Value, hosts: &[Child], trial: &str) {
+    let host = &hosts[1];
     let mut c = client(root, port);
     c.args(["--acknowledge-tier0-warning", "--pilot-trial", trial]);
     if trial == "corruption" {
         c.args(["--verify-mode", "spot", "--spot-prob", "1"]);
     }
-    if trial == "silent-outage" {
-        c.args(["--rpc-timeout-ms", "1200"]);
-    }
+    c.args(["--rpc-timeout-ms", "1200"]);
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -161,15 +226,45 @@ fn measured(root: &Path, port: u16, reference: &Value, host: &Child, trial: &str
     let mut tokens = Vec::new();
     let mut fault = None;
     let mut detected = 0;
+    let mut prior = None;
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        let event: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let line = line.unwrap();
+        clean(line.as_bytes());
+        let event: Value = serde_json::from_str(&line).unwrap();
         if event["detected"] == true {
             detected += 1;
             assert_eq!(tokens.len(), 3);
             if trial == "silent-outage" {
                 assert!(fault.is_some_and(
-                    |(_, t): (Pid, Instant)| t.elapsed() >= Duration::from_millis(1100)
+                    |(_, t): (Pid, Instant)| (1100..5000).contains(&t.elapsed().as_millis())
                 ));
+            } else if trial == "corruption" {
+                // Hold witness admission beyond the row deadline. Then force
+                // a *cold* upstream LoadStage to exceed it even on fast CPUs.
+                sleep(Duration::from_millis(1500));
+                kill_process(worker(&hosts[2]), Signal::CONT).unwrap();
+                let start = Instant::now();
+                while !children(&hosts[0]).iter().any(|p| {
+                    Some(*p) != prior
+                        && fs::read(format!("/proc/{}/cmdline", p.as_raw_nonzero())).is_ok_and(
+                            |cmd| {
+                                cmd.split(|b| *b == 0)
+                                    .any(|arg| arg.ends_with(b"/worker.py"))
+                            },
+                        )
+                }) {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "no dispute replay"
+                    );
+                    sleep(Duration::from_millis(5));
+                }
+                // Pause the host after TLS and sandbox exec, not its new
+                // child. PyTorch can load while the ReserveKv echo waits.
+                let upstream = Pid::from_raw(hosts[0].id().try_into().unwrap()).unwrap();
+                kill_process(upstream, Signal::STOP).unwrap();
+                sleep(Duration::from_millis(1500));
+                kill_process(upstream, Signal::CONT).unwrap();
             }
             continue;
         }
@@ -180,6 +275,9 @@ fn measured(root: &Path, port: u16, reference: &Value, host: &Child, trial: &str
             fault = Some((worker(host), Instant::now()));
             if trial == "silent-outage" {
                 kill_process(pid, Signal::STOP).unwrap();
+            } else if trial == "corruption" {
+                prior = Some(worker(&hosts[0]));
+                kill_process(worker(&hosts[2]), Signal::STOP).unwrap();
             }
             child.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
         }
@@ -192,12 +290,24 @@ fn measured(root: &Path, port: u16, reference: &Value, host: &Child, trial: &str
     }
     let result = child.wait_with_output().unwrap();
     clean(&result.stderr);
-    assert!(result.status.success(), "{trial} failed");
-    assert_eq!(json!(tokens), reference["tokens"]);
-    assert_eq!(detected, usize::from(trial != "control"));
     let path = root.join("commit");
     let j = pu_client::CommitJournal::recover(&path).unwrap();
     let s = j.snapshot();
+    let banned: Vec<_> = DONORS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| {
+            let peer = NodeIdentity::from_seed(&seed(name)).peer_id();
+            s.banned_peers.contains(&peer).then_some(i)
+        })
+        .collect();
+    assert!(
+        result.status.success(),
+        "{trial} failed after {} commits; banned fixture slots: {banned:?}",
+        s.generated_tokens().len(),
+    );
+    assert_eq!(json!(tokens), reference["tokens"]);
+    assert_eq!(detected, usize::from(trial != "control"));
     assert_eq!(s.banned_peers.len(), detected);
     if detected != 0 {
         assert_eq!(
@@ -295,6 +405,27 @@ fn stale_and_shutdown(
         session_nonce: [13; 16],
         ..meta
     };
+    // A Cancel is not exempt from the stream's exact next-row check.
+    let mut wrong = connect(0, meta.session_nonce);
+    let reserve = Frame::ReserveKv {
+        meta,
+        max_tokens: 2,
+    };
+    wrong.write_frame(&reserve).unwrap();
+    assert!(*wrong.read_frame().unwrap() == reserve);
+    let pid = worker(host);
+    wrong
+        .write_frame(&Frame::Cancel {
+            meta: SessionMeta { seq_pos: 1, ..meta },
+        })
+        .unwrap();
+    assert!(wrong.read_frame().is_err());
+    reaped(pid);
+
+    let meta = SessionMeta {
+        session_nonce: [14; 16],
+        ..meta
+    };
     let mut blocked = connect(0, meta.session_nonce);
     let reserve = Frame::ReserveKv {
         meta,
@@ -320,16 +451,18 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     let root = dir.path();
     let reference = fixture(root);
     let expected: Vec<u32> = serde_json::from_value(reference["tokens"].clone()).unwrap();
-    let identity = NodeIdentity::generate().unwrap();
+    let identity = NodeIdentity::from_seed(&seed(KEY));
     identity.save(&root.join(KEY)).unwrap();
-    identity.save(&root.join("cookie")).unwrap();
+    NodeIdentity::from_seed(&seed("cookie"))
+        .save(&root.join("cookie"))
+        .unwrap();
     let mut proxy = proxy::Proxy::new();
     let mut hosts = Children(vec![]);
     let mut descriptors = vec![];
     let port = proxy.socks_port();
     let control = proxy.control_port();
     let spawn = |key: &str, span: &str| {
-        let id = NodeIdentity::generate().unwrap();
+        let id = NodeIdentity::from_seed(&seed(key));
         id.save(&root.join(key)).unwrap();
         let child = Command::new(NODE)
             .current_dir(root)
@@ -354,7 +487,7 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
                 "--peer-descriptor-out",
                 &format!("{key}.json"),
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -370,11 +503,12 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     let bad = spawn("rejected", "0-1").1.wait_with_output().unwrap();
     assert!(!bad.status.success());
     clean(&bad.stderr);
+    assert!(bad.stdout.is_empty());
     bytes[0] ^= 1;
     fs::write(file, &bytes).unwrap();
     for (i, span) in ["0-1", "1-4", "1-4", "0-1", "1-4"].into_iter().enumerate() {
-        let key = format!("CANARY{i}");
-        let (id, child) = spawn(&key, span);
+        let key = DONORS[i];
+        let (id, child) = spawn(key, span);
         let path = format!("{key}.json");
         hosts.0.push(child);
         proxy.register(id.onion_addr(443).unwrap());
@@ -406,11 +540,12 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         let mut invalid = plan.clone();
         invalid["stages"][1]["standbys"][0][field] = bad;
         fs::write(root.join("route.json"), invalid.to_string()).unwrap();
-        let reply = client(root, trap.local_addr().unwrap().port())
-            .arg("--acknowledge-tier0-warning")
-            .output()
-            .unwrap();
-        assert!(!reply.status.success());
+        let mut cmd = client(root, trap.local_addr().unwrap().port());
+        cmd.arg("--acknowledge-tier0-warning");
+        let reply = guarded(cmd);
+        assert_eq!(reply.status.code(), Some(1));
+        assert!(reply.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("ERR_NODE"));
         clean(&reply.stderr);
         assert_eq!(
             trap.accept().unwrap_err().kind(),
@@ -419,9 +554,21 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         assert!(!root.join("commit").exists());
     }
     fs::write(root.join("route.json"), plan.to_string()).unwrap();
+    // With a fully usable store, identity and route, Tier 1 must still fail
+    // before opening even a local proxy socket or creating a journal.
+    let mut confidential = client(root, port);
+    confidential.args(["--tier=1", "--acknowledge-tier0-warning"]);
+    let refusal = guarded(confidential);
+    assert_eq!(refusal.status.code(), Some(1));
+    assert!(refusal.stdout.is_empty());
+    assert_eq!(
+        refusal.stderr,
+        b"{\"error\":\"CONFIDENTIAL_UNAVAILABLE\"}\n"
+    );
+    assert!(!root.join("commit").exists());
     proxy.run();
     for trial in ["control", "corruption", "silent-outage"] {
-        measured(root, port, &reference, &hosts.0[1], trial);
+        measured(root, port, &reference, &hosts.0, trial);
     }
     let mut orphan = None;
     let mut child = base(root, port)
@@ -452,6 +599,7 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         .output()
         .unwrap();
     assert!(output.status.success());
+    clean(&output.stderr);
     assert_eq!(
         String::from_utf8(output.stdout)
             .unwrap()
@@ -461,7 +609,7 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         expected[5..]
     );
     stale_and_shutdown(&mut hosts.0[0], identity, &d[0], &proxy);
-    for h in &mut hosts.0 {
+    for (index, h) in hosts.0.iter_mut().enumerate() {
         if h.try_wait().unwrap().is_none() {
             kill_process(
                 Pid::from_raw(h.id().try_into().unwrap()).unwrap(),
@@ -473,5 +621,33 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         let mut log = vec![];
         h.stderr.take().unwrap().read_to_end(&mut log).unwrap();
         clean(&log);
+        let events: Vec<Value> = std::str::from_utf8(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // Every responsive session, including dispute replay and the
+        // checker's live stream when its primary is stopped or killed.
+        // Stage 0 advances on each attempt and on upstream dispute replay.
+        let accepted = [8, 2, 4, 8, 7][index];
+        for event in &events[..accepted] {
+            assert_eq!(
+                event,
+                &json!({"sessions":1,"cancelled":1,"error_code":0,"reservations":0}),
+                "donor {index}"
+            );
+        }
+        if index == 0 {
+            // Wrong generation, reused nonce, and wrong Cancel position.
+            for (event, code) in events[accepted..].iter().zip([2, 1, 2]) {
+                assert_eq!(event["cancelled"], 0);
+                assert_eq!(event["error_code"], code);
+                assert_eq!(event["reservations"], 0);
+            }
+            assert!(events.len() >= accepted + 3);
+        }
+        let mut stdout = vec![];
+        h.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+        assert!(stdout.is_empty());
     }
 }

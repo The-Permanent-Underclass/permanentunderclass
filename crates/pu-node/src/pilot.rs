@@ -34,6 +34,19 @@ pub enum Trial {
     Corruption,
 }
 
+// Stage 0 and its checker stay in the fleet for every arm. Each needs
+// one reservation per attempt plus the upstream corruption dispute replay.
+const ARMS: [(Trial, usize); 4] = [
+    (Trial::Control, 1),
+    (Trial::Corruption, 3),
+    (Trial::SilentOutage, 2),
+    (Trial::HardCrash, 2),
+];
+
+pub(crate) fn trial_limit(nonce_budget: usize) -> usize {
+    nonce_budget / ARMS.iter().map(|(_, sessions)| sessions).sum::<usize>()
+}
+
 #[derive(Deserialize)]
 struct Reference {
     tokens: Vec<u32>,
@@ -223,12 +236,7 @@ pub fn run(args: Pilot) -> Fallible<()> {
     let mut fleet = fleet::Fleet::new(&root, private.path(), network)?;
     let mut results = Vec::new();
     for _ in 0..args.trials {
-        for trial in [
-            Trial::Control,
-            Trial::Corruption,
-            Trial::SilentOutage,
-            Trial::HardCrash,
-        ] {
+        for (trial, _) in ARMS {
             results.push(fleet.measure(trial, &reference)?);
         }
     }

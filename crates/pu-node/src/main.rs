@@ -124,7 +124,8 @@ struct Pilot {
     out_report: PathBuf,
     #[arg(long)]
     live_tor: bool,
-    #[arg(long, default_value_t = 1, value_parser=clap::value_parser!(u32).range(1..=10000))]
+    /// Complete four-arm trials, limited by the fleet's replay protection budget.
+    #[arg(long, default_value_t = 1, value_parser=clap::value_parser!(u32).range(1..=pilot::trial_limit(donor::MAX_SESSIONS) as i64))]
     trials: u32,
 }
 

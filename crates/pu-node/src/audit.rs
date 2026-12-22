@@ -30,7 +30,7 @@ impl Route {
         timeout: Duration,
         model: &crate::model::Model,
     ) -> crate::Result<Self> {
-        let mut route = Self::new(dialer, timeout)?;
+        let mut route = Self::new(super::pu_net::TorDialer(dialer), timeout)?;
         let cap = model.frame_limit();
         // Two charged replies (primary and audit), each at most one row.
         route.limits = FrameLimits::new(cap, Arc::new(SessionQuota::new(2 * cap)))
@@ -38,19 +38,22 @@ impl Route {
         Ok(route)
     }
 
-    // Launch the independent sandboxes concurrently. A cold start has its own
-    // admission deadline; it is not governed by the decode ITL budget.
-    pub(crate) fn reserve_all(
+    pub(super) fn admission_timeout(&self) -> Duration {
+        self.timeout.max(Duration::from_secs(30))
+    }
+
+    // Dial first so independent sandboxes can load concurrently, including
+    // during dispute replay. Never mutate the route's decode timeout.
+    pub(super) fn reserve_pairs(
         &mut self,
         pools: &[StagePool],
         state: &Snapshot,
         limit: u32,
+        scope: &[u8],
     ) -> Rpc<()> {
-        if self.timeout >= Duration::from_secs(30) {
-            return self.admit(pools, state, limit);
-        }
+        let timeout = self.admission_timeout();
         for pool in pools {
-            let meta = assignment(state, pool.layers.start, b"");
+            let meta = assignment(state, pool.layers.start, scope);
             for (peer, role) in [
                 (&pool.primary, StreamRole::Activation),
                 (&pool.verifier, StreamRole::Audit),
@@ -59,9 +62,23 @@ impl Route {
             }
         }
         for link in &mut self.links {
-            link.reserve(limit, self.timeout.max(Duration::from_secs(30)))?;
+            link.reserve(limit, timeout)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn reserve_all(
+        &mut self,
+        pools: &[StagePool],
+        state: &Snapshot,
+        limit: u32,
+    ) -> Rpc<()> {
+        self.reserve_pairs(pools, state, limit, b"")
+    }
+
+    pub(crate) fn cancel_all(&mut self) {
+        // The cursor adapter supplies the actual position on each stream.
+        self.cancel(0);
     }
 }
 
