@@ -101,10 +101,47 @@ struct Beneath {
     parent_fd: i32,
 }
 
+pub struct ShardMount {
+    pub path: CString,
+    pub remount_flags: libc::c_ulong,
+}
+
+// Linux statvfs flags. These two differ from their MS_* counterparts and
+// are not exposed by libc on all Linux targets.
+const ST_RELATIME: libc::c_ulong = 0x1000;
+const ST_NOSYMFOLLOW: libc::c_ulong = 0x2000;
+
+fn readonly_flags(flags: libc::c_ulong) -> libc::c_ulong {
+    // Less privileged mount namespaces lock the inherited atime policy.
+    // Strict atime is represented by the absence of both other modes.
+    let mut remount = libc::MS_BIND
+        | libc::MS_REMOUNT
+        | libc::MS_RDONLY
+        | libc::MS_NOSUID
+        | libc::MS_NODEV
+        | libc::MS_NOEXEC;
+    if flags & (libc::ST_NOATIME | ST_RELATIME) == 0 {
+        remount |= libc::MS_STRICTATIME;
+    }
+    for (stat, mount) in [
+        (libc::ST_NOATIME, libc::MS_NOATIME),
+        (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+        (ST_RELATIME, libc::MS_RELATIME),
+        (ST_NOSYMFOLLOW, libc::MS_NOSYMFOLLOW),
+        (libc::ST_SYNCHRONOUS, libc::MS_SYNCHRONOUS),
+        (libc::ST_MANDLOCK, libc::MS_MANDLOCK),
+    ] {
+        if flags & stat != 0 {
+            remount |= mount;
+        }
+    }
+    remount
+}
+
 pub struct Landlock {
     pub rules: File,
     pub abi: i64,
-    pub mounts: Vec<CString>,
+    pub mounts: Vec<ShardMount>,
 }
 
 impl Landlock {
@@ -182,8 +219,45 @@ impl Landlock {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             allow(&file, RO)?;
-            mounts.push(CString::new(dir.as_os_str().as_bytes())?);
+            // SAFETY: query the pinned directory before fork. The kernel
+            // initializes stat on success; no path is reopened for the query.
+            let mut stat = unsafe { std::mem::zeroed() };
+            sys(unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stat) }.into())?;
+            mounts.push(ShardMount {
+                path: CString::new(dir.as_os_str().as_bytes())?,
+                remount_flags: readonly_flags(stat.f_flag),
+            });
         }
         Ok(Self { rules, abi, mounts })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remount_preserves_locked_modes_without_copying_stat_bits() {
+        let required = libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_RDONLY
+            | libc::MS_NOSUID
+            | libc::MS_NODEV
+            | libc::MS_NOEXEC;
+        for (stat, mount) in [
+            (0, libc::MS_STRICTATIME),
+            (ST_RELATIME, libc::MS_RELATIME),
+            (libc::ST_NOATIME, libc::MS_NOATIME),
+        ] {
+            assert_eq!(readonly_flags(stat), required | mount);
+            assert_eq!(
+                readonly_flags(stat | libc::ST_NODIRATIME | libc::ST_SYNCHRONOUS | ST_NOSYMFOLLOW),
+                required
+                    | mount
+                    | libc::MS_NODIRATIME
+                    | libc::MS_SYNCHRONOUS
+                    | libc::MS_NOSYMFOLLOW
+            );
+        }
     }
 }

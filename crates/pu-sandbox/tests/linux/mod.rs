@@ -41,6 +41,13 @@ fn hang() -> ! {
         thread::sleep(Duration::from_secs(60));
     }
 }
+fn reap_success(child: i32) {
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+}
+
 fn denied<T>(r: io::Result<T>) {
     assert!(matches!(
         r.err().and_then(|e| e.raw_os_error()),
@@ -193,6 +200,44 @@ pub fn worker() {
             );
             reply(&mut ipc, nonce);
             process::exit(MEMORY_LIMIT_EXIT);
+        }
+        b'o' => {
+            let intermediate = unsafe { libc::fork() };
+            assert!(intermediate >= 0);
+            if intermediate == 0 {
+                let orphan = unsafe { libc::fork() };
+                assert!(orphan >= 0);
+                if orphan != 0 {
+                    fs::write("orphan", orphan.to_le_bytes()).unwrap();
+                    unsafe { libc::_exit(0) };
+                }
+                // The donor releases us only after checking the adoption.
+                assert_eq!(recv(&mut ipc), cmd(b'o'));
+            } else {
+                reap_success(intermediate);
+                nonce[1..5].copy_from_slice(&fs::read("orphan").unwrap());
+                nonce[5..9].copy_from_slice(&intermediate.to_le_bytes());
+                reply(&mut ipc, nonce);
+            }
+            // Private, touched pages in each surviving process. Neither
+            // allocation individually reaches the 64 MiB address-space cap.
+            let pages = vec![0x73u8; 36 << 20];
+            std::hint::black_box(&pages);
+            hang();
+        }
+        b'j' => {
+            for _ in 0..64 {
+                let child = unsafe { libc::fork() };
+                assert!(child >= 0);
+                if child == 0 {
+                    unsafe { libc::_exit(0) };
+                }
+                reap_success(child);
+            }
+        }
+        b'k' => {
+            fs::write("in-flight", []).unwrap();
+            hang();
         }
         b'w' | b'r' => {
             let child = unsafe { libc::fork() };
@@ -491,6 +536,10 @@ fn opcodes() {
         Err(SandboxError::InvalidFrame)
     ));
     assert_eq!(q.remaining_bytes(), 16);
+    assert_eq!(w.wait(), Err(SandboxError::InvalidFrame));
+    let event = *f.supervisor.logger.events().last().unwrap();
+    assert_eq!(event.event_kind, EventKind::Exited);
+    assert_eq!(event.err_code, Some(SandboxError::InvalidFrame));
     f.clean(w.pid());
 }
 
@@ -510,6 +559,91 @@ fn memory() {
         assert_eq!(w.wait(), Err(SandboxError::MemoryLimitExceeded));
         f.clean(w.pid());
     }
+}
+
+fn orphan_memory() {
+    let f = Fixture::new();
+    let mut w = f.spawn();
+    let info = send(&mut w, cmd(b'o'));
+    let orphan = i32::from_le_bytes(info[1..5].try_into().unwrap());
+    let intermediate = i32::from_le_bytes(info[5..9].try_into().unwrap());
+    gone(intermediate);
+    assert_eq!(unsafe { libc::getpgid(orphan) }, w.pid() as i32);
+    let status = fs::read_to_string(format!("/proc/{orphan}/status")).unwrap();
+    let parent = format!("PPid:\t{}", w.pid());
+    assert!(status.lines().any(|s| s == parent));
+    let q = SessionQuota::new(16);
+    assert!(matches!(
+        w.exchange(1, 1, &Frame::Hello { nonce: cmd(b'o') }, &q),
+        Err(SandboxError::MemoryLimitExceeded)
+    ));
+    assert_eq!(w.wait(), Err(SandboxError::MemoryLimitExceeded));
+    if !w.isolation_status().cgroup_v2_applied {
+        let event = *f.supervisor.logger.events().last().unwrap();
+        assert!(event.rss_bytes > f.cfg.max_rss_bytes);
+    }
+    gone(orphan);
+    f.clean(w.pid());
+}
+
+fn child_churn() {
+    let f = Fixture::new();
+    let mut w = f.spawn();
+    assert_eq!(send(&mut w, cmd(b'j')), cmd(b'j'));
+    w.wait().unwrap();
+    f.clean(w.pid());
+}
+
+fn kill_during_exchange() {
+    let f = Fixture::new();
+    for _ in 0..8 {
+        let mut w = f.spawn();
+        let pid = w.pid();
+        let ready = f.cfg.scratch_dir.join("in-flight");
+        let killer = thread::spawn(move || {
+            let start = Instant::now();
+            while !ready.exists() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::yield_now();
+            }
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        });
+        let q = SessionQuota::new(16);
+        let result = w.exchange(1, 1, &Frame::Hello { nonce: cmd(b'k') }, &q);
+        killer.join().unwrap();
+        assert!(matches!(result, Err(SandboxError::WorkerFailed)));
+        assert_eq!(w.wait(), Err(SandboxError::WorkerFailed));
+        let event = *f.supervisor.logger.events().last().unwrap();
+        assert_eq!(event.event_kind, EventKind::Exited);
+        assert_eq!(event.signal, Some(libc::SIGKILL));
+        assert_eq!(event.err_code, Some(SandboxError::WorkerFailed));
+        f.clean(pid);
+    }
+}
+
+fn late_cancel() {
+    let f = Fixture::new();
+    let mut w = f.spawn();
+    let pid = w.pid();
+    // Observe the exit without reaping. The monitor may also have seen it
+    // and won the wait; neither ordering permits cancel to mask SIGKILL.
+    unsafe {
+        assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
+        let mut info = std::mem::zeroed();
+        if libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) < 0 {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        } else {
+            assert_eq!(info.si_pid(), pid as i32);
+        }
+    }
+    assert_eq!(w.cancel(), Err(SandboxError::WorkerFailed));
+    let event = *f.supervisor.logger.events().last().unwrap();
+    assert_eq!(event.event_kind, EventKind::Exited);
+    assert_eq!(event.err_code, Some(SandboxError::WorkerFailed));
+    f.clean(pid);
 }
 
 fn cpu() {
@@ -625,6 +759,10 @@ fn concurrent_cancel() {
     task.join().unwrap();
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(f.supervisor.active_reservations(), 1);
+    let event = *f.supervisor.logger.events().last().unwrap();
+    assert_eq!(event.event_kind, EventKind::Cancelled);
+    assert_eq!(event.signal, Some(libc::SIGKILL));
+    assert_eq!(event.err_code, None);
     gone(-(pid as i32));
     assert_eq!(send(&mut sibling, cmd(b'q')), cmd(b'q'));
     sibling.wait().unwrap();
@@ -641,6 +779,10 @@ pub fn suite() {
         ("S10 filesystem", filesystem),
         ("S10 opcodes", opcodes),
         ("S10 memory", memory),
+        ("S10 orphan memory", orphan_memory),
+        ("S10 child churn", child_churn),
+        ("S10 external kill during exchange", kill_during_exchange),
+        ("S10 late cancel", late_cancel),
         ("S10 CPU", cpu),
         ("S10 teardown", teardown),
         ("S10 concurrent cancel", concurrent_cancel),

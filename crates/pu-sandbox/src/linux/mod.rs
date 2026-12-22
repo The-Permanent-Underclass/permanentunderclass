@@ -9,13 +9,13 @@ mod launch;
 mod monitor;
 
 use crate::*;
-use pu_proto::{Frame, ReceivedFrame, SessionQuota};
+use pu_proto::{Frame, ProtoError, ReceivedFrame, SessionQuota};
 use std::{
     io::{self, Write},
     os::unix::net::UnixStream,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -91,10 +91,18 @@ impl Supervisor {
     }
 }
 
+// The first teardown request wins. A lost stream is not a caller cancel:
+// Linux can close fd 0 before waitid reports the worker's terminating signal.
+#[derive(Clone, Copy)]
+enum StopRequest {
+    Cancel,
+    IpcError(SandboxError),
+}
+
 #[derive(Default)]
 struct State {
     supervisor: Supervisor,
-    cancelled: AtomicBool,
+    stop: OnceLock<StopRequest>,
     ipc: Mutex<Option<UnixStream>>,
 }
 
@@ -107,7 +115,11 @@ pub struct Cancellation {
 }
 impl Cancellation {
     pub fn cancel(&self) {
-        self.state.cancelled.store(true, Ordering::Release);
+        self.request(StopRequest::Cancel);
+    }
+
+    fn request(&self, reason: StopRequest) {
+        let _ = self.state.stop.set(reason);
         self.watcher.unpark();
     }
 }
@@ -181,20 +193,19 @@ impl SandboxedWorker {
         // A late reply is not valid just because the socket still had
         // buffered data when the deadline or cancellation fired.
         self.check_live()?;
-        match reply {
-            Ok(frame) if valid_reply(request, &frame) => Ok(frame),
-            _ => {
-                // Never resynchronize a damaged stream or drain its body.
-                self.cancel()?;
-                Err(SandboxError::InvalidFrame)
-            }
-        }
+        let error = match reply {
+            Ok(frame) if valid_reply(request, &frame) => return Ok(frame),
+            Err(ProtoError::UnexpectedEof | ProtoError::Io(_)) => SandboxError::WorkerFailed,
+            _ => SandboxError::InvalidFrame,
+        };
+        // Never resynchronize a damaged stream or drain its body.
+        self.cancel.request(StopRequest::IpcError(error));
+        self.wait()?;
+        Err(error)
     }
 
     fn check_live(&mut self) -> Result<()> {
-        if self.cancel.state.cancelled.load(Ordering::Acquire)
-            || self.started.elapsed() >= self.wall
-        {
+        if self.cancel.state.stop.get().is_some() || self.started.elapsed() >= self.wall {
             self.wait()?;
             return Err(SandboxError::Closed);
         }

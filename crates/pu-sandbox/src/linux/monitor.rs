@@ -1,8 +1,9 @@
-use super::{cgroup::Cgroup, filesystem::Scratch, launch, sys, Result, State};
+use super::{cgroup::Cgroup, filesystem::Scratch, launch, sys, Result, State, StopRequest};
 use crate::{
     EventKind, IsolationStatus, SandboxConfig, SandboxError, SanitizedLogEvent, MEMORY_LIMIT_EXIT,
 };
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Read},
     net::Shutdown,
@@ -90,10 +91,15 @@ pub(super) fn run(
     }
     let scratch = Scratch::create(&cfg.scratch_dir)?;
     let cg = Cgroup::create(&cfg)?;
+    // Without CONFIG_PROC_CHILDREN a missing children file would look like
+    // a disappearing task on every scan. Require a group accounting path.
+    if cg.is_none() && cfg.max_procs > 1 {
+        fs::File::open("/proc/thread-self/children")?;
+    }
     let started = Instant::now();
     let mut launch = launch::spawn(&cfg, &scratch, cg.as_ref())?;
     let pid = launch.child.id();
-    let status = launch.status(&cfg, cg.is_some());
+    let status = launch.status(cg.is_some());
     let stderr = launch.child.stderr.take();
     let mut group = Group(Some(launch.child));
     let isolation = status?;
@@ -104,10 +110,10 @@ pub(super) fn run(
     let logger = &state.supervisor.logger;
     logger.record(SanitizedLogEvent::new(pid, EventKind::Started));
     if ready.send((pid, isolation, started)).is_err() {
-        state.cancelled.store(true, Ordering::Release);
+        let _ = state.stop.set(StopRequest::Cancel);
     }
     let mut event = SanitizedLogEvent::new(pid, EventKind::Exited);
-    let mut result = watch(
+    let stop = watch(
         &cfg,
         &state,
         pid,
@@ -125,20 +131,24 @@ pub(super) fn run(
     event.signal = exit.signal();
     event.stderr_bytes = stderr.bytes;
     event.wall_ms = started.elapsed().as_millis() as u64;
-    if exit.code() == Some(MEMORY_LIMIT_EXIT) || cg.as_ref().is_some_and(Cgroup::oom) {
-        result = Err(SandboxError::MemoryLimitExceeded);
-    } else if result.is_ok() {
-        if exit.signal() == Some(libc::SIGXCPU)
-            || (exit.signal() == Some(libc::SIGKILL)
-                && cpu >= Duration::from_secs(cfg.max_cpu_secs))
-        {
-            result = Err(SandboxError::CpuLimitExceeded);
-        } else if state.cancelled.load(Ordering::Acquire) && exit.signal() == Some(libc::SIGKILL) {
-            event.event_kind = EventKind::Cancelled;
-        } else if !exit.success() || quota_result.is_err() {
-            result = Err(SandboxError::WorkerFailed);
+    // Kernel limit evidence takes precedence over a resulting IPC failure.
+    let killed = event.signal == Some(libc::SIGKILL);
+    let cpu_exceeded = event.signal == Some(libc::SIGXCPU)
+        || (killed && cpu >= Duration::from_secs(cfg.max_cpu_secs));
+    let mut result = match stop {
+        _ if event.exit_code == Some(MEMORY_LIMIT_EXIT) || cg.as_ref().is_some_and(Cgroup::oom) => {
+            Err(SandboxError::MemoryLimitExceeded)
         }
-    }
+        Err(error) => Err(error),
+        Ok(_) if cpu_exceeded => Err(SandboxError::CpuLimitExceeded),
+        Ok(Some(StopRequest::IpcError(error))) => Err(error),
+        Ok(Some(StopRequest::Cancel)) if killed => {
+            event.event_kind = EventKind::Cancelled;
+            Ok(())
+        }
+        Ok(_) if !exit.success() || quota_result.is_err() => Err(SandboxError::WorkerFailed),
+        Ok(_) => Ok(()),
+    };
     if scratch.cleanup().is_err() || cg.as_ref().is_some_and(|g| g.cleanup().is_err()) {
         result = Err(SandboxError::CleanupFailed);
     }
@@ -154,15 +164,12 @@ fn watch(
     start: Instant,
     stderr: &mut Stderr,
     peak: &mut u64,
-) -> Result<()> {
+) -> Result<Option<StopRequest>> {
     let wall = Duration::from_millis(cfg.max_wall_ms);
     loop {
-        if state.cancelled.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if start.elapsed() >= wall {
-            return Err(SandboxError::WallClockExceeded);
-        }
+        // Attribute a kill to a request only if the leader was still live
+        // after that request. Never consult a later cancel during teardown.
+        let requested = state.stop.get().copied();
         // SAFETY: waitid initializes siginfo; WNOWAIT keeps the PID pinned.
         unsafe {
             let mut info = std::mem::zeroed();
@@ -177,8 +184,14 @@ fn watch(
             }
             sys(ret.into())?;
             if info.si_pid() != 0 {
-                return Ok(());
+                return Ok(None);
             }
+        }
+        if requested.is_some() {
+            return Ok(requested);
+        }
+        if start.elapsed() >= wall {
+            return Err(SandboxError::WallClockExceeded);
         }
         *peak = (*peak).max(rss(pid, cfg.max_rss_bytes)?);
         if *peak > cfg.max_rss_bytes {
@@ -190,16 +203,30 @@ fn watch(
     }
 }
 
+// A task can vanish before open (ENOENT) or during a procfs read (ESRCH).
+// Do not silently discard permission or other monitoring failures.
+fn proc_entry<T>(entry: io::Result<T>) -> io::Result<Option<T>> {
+    match entry {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Include forked workers even without a delegated cgroup. Count each
-/// process once, not each thread's copy of the same VmRSS field.
+/// process once, even if it is reparented during the scan.
 fn rss(pid: u32, limit: u64) -> io::Result<u64> {
     let mut todo = vec![pid];
+    let mut visited = HashSet::new();
     let mut total = 0u64;
     while let Some(pid) = todo.pop() {
-        let status = match fs::read_to_string(format!("/proc/{pid}/status")) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+        if !visited.insert(pid) {
+            continue;
+        }
+        let Some(status) = proc_entry(fs::read_to_string(format!("/proc/{pid}/status")))? else {
+            continue;
         };
         if let Some(kb) = status.lines().find_map(|s| s.strip_prefix("VmRSS:")) {
             let kb = kb
@@ -212,14 +239,16 @@ fn rss(pid: u32, limit: u64) -> io::Result<u64> {
                 break;
             }
         }
-        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
-            for task in tasks.flatten() {
-                if let Ok(children) = fs::read_to_string(task.path().join("children")) {
-                    todo.extend(
-                        children
-                            .split_whitespace()
-                            .filter_map(|n| n.parse::<u32>().ok()),
-                    );
+        let Some(tasks) = proc_entry(fs::read_dir(format!("/proc/{pid}/task")))? else {
+            continue;
+        };
+        for task in tasks {
+            let Some(task) = proc_entry(task)? else {
+                continue;
+            };
+            if let Some(children) = proc_entry(fs::read_to_string(task.path().join("children")))? {
+                for child in children.split_whitespace() {
+                    todo.push(child.parse().map_err(|_| io::ErrorKind::InvalidData)?);
                 }
             }
         }
@@ -254,6 +283,22 @@ impl Stderr {
                 Ok(0) | Err(_) => break,
                 Ok(n) => self.bytes = self.bytes.saturating_add(n as u64),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_disappearing_tasks_are_skipped() {
+        let read_error = |errno| proc_entry::<()>(Err(io::Error::from_raw_os_error(errno)));
+        for errno in [libc::ENOENT, libc::ESRCH] {
+            assert_eq!(read_error(errno).unwrap(), None);
+        }
+        for errno in [libc::EACCES, libc::EIO] {
+            assert_eq!(read_error(errno).unwrap_err().raw_os_error(), Some(errno));
         }
     }
 }

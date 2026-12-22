@@ -1,6 +1,6 @@
 use super::{
     cgroup::Cgroup,
-    filesystem::{pin, Landlock, Scratch},
+    filesystem::{pin, Landlock, Scratch, ShardMount},
     filter, sys,
 };
 use crate::{IsolationStatus, SandboxConfig};
@@ -18,6 +18,9 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+const NETNS: u8 = 1;
+const READONLY_BINDS: u8 = 2;
+
 pub struct Launch {
     pub child: Child,
     pub broker: JoinHandle<io::Result<()>>,
@@ -26,13 +29,13 @@ pub struct Launch {
 }
 
 impl Launch {
-    pub fn status(&self, cfg: &SandboxConfig, cgroup: bool) -> io::Result<IsolationStatus> {
+    pub fn status(&self, cgroup: bool) -> io::Result<IsolationStatus> {
         let layers = self.layers.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
         Ok(IsolationStatus {
             seccomp_net_denied: true,
             landlock_fs_enforced: true,
-            netns_isolated: layers & 1 != 0,
-            readonly_bind_mounts: layers & 2 != 0 && !cfg.ro_shard_dirs.is_empty(),
+            netns_isolated: layers & NETNS != 0,
+            readonly_bind_mounts: layers & READONLY_BINDS != 0,
             rlimits_applied: true,
             cgroup_v2_applied: cgroup,
         })
@@ -102,6 +105,9 @@ pub fn spawn(cfg: &SandboxConfig, scratch: &Scratch, group: Option<&Cgroup>) -> 
             let header = [0x20080522u32, 0]; // _LINUX_CAPABILITY_VERSION_3
             let empty = [0u32; 6];
             sys(libc::syscall(libc::SYS_capset, &header, &empty))?;
+            // Keep double-forked descendants in the leader's procfs tree
+            // for aggregate RSS accounting. This survives exec, not fork.
+            sys(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0).into())?;
             sys(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0).into())?;
             if libc::getppid() != parent {
                 return Err(io::Error::from_raw_os_error(libc::ESRCH));
@@ -207,35 +213,63 @@ fn namespaces(policy: &Landlock, uid: &[u8], gid: &[u8]) -> io::Result<u8> {
                 map(c"/proc/self/gid_map", gid)?;
             }
             if flags & CLONE_NEWNS == 0 {
-                return Ok(1);
+                return Ok(NETNS);
             }
-            sys(libc::mount(
-                ptr::null(),
-                c"/".as_ptr(),
-                ptr::null(),
-                libc::MS_REC | libc::MS_PRIVATE,
-                ptr::null(),
-            )
-            .into())?;
-            for path in &policy.mounts {
-                sys(libc::mount(
-                    path.as_ptr(),
-                    path.as_ptr(),
+            return Ok(mount_layers(&policy.mounts, |source, target, flags| {
+                libc::mount(
+                    source.map_or(ptr::null(), CStr::as_ptr),
+                    target.as_ptr(),
                     ptr::null(),
-                    libc::MS_BIND,
+                    flags,
                     ptr::null(),
-                )
-                .into())?;
-                let ro = libc::MS_BIND
-                    | libc::MS_REMOUNT
-                    | libc::MS_RDONLY
-                    | libc::MS_NOSUID
-                    | libc::MS_NODEV
-                    | libc::MS_NOEXEC;
-                sys(libc::mount(ptr::null(), path.as_ptr(), ptr::null(), ro, ptr::null()).into())?;
-            }
-            return Ok(3);
+                ) == 0
+            }));
         }
     }
     Ok(0)
+}
+
+// A container can permit unshare but deny mount. Never bind on a shared
+// tree or claim a partial set of remounts. Landlock remains mandatory.
+fn mount_layers(
+    shards: &[ShardMount],
+    mut mount: impl FnMut(Option<&CStr>, &CStr, libc::c_ulong) -> bool,
+) -> u8 {
+    if shards.is_empty() || !mount(None, c"/", libc::MS_REC | libc::MS_PRIVATE) {
+        return NETNS;
+    }
+    for shard in shards {
+        let path = shard.path.as_c_str();
+        if !mount(Some(path), path, libc::MS_BIND) || !mount(None, path, shard.remount_flags) {
+            return NETNS;
+        }
+    }
+    NETNS | READONLY_BINDS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_mount_failure_keeps_netns_and_stops_at_first_denial() {
+        let shards = [c"/a", c"/b"].map(|path| ShardMount {
+            path: path.to_owned(),
+            remount_flags: libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+        });
+        for denied in 1..=5 {
+            let mut calls = 0;
+            let layers = mount_layers(&shards, |_, _, _| {
+                calls += 1;
+                calls != denied
+            });
+            assert_eq!(calls, denied);
+            assert_eq!(layers, NETNS);
+        }
+        assert_eq!(
+            mount_layers(&shards, |_, _, _| true),
+            NETNS | READONLY_BINDS
+        );
+        assert_eq!(mount_layers(&[], |_, _, _| unreachable!()), NETNS);
+    }
 }
