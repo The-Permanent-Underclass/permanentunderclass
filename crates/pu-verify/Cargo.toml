@@ -1,0 +1,14 @@
+[package]
+name = "pu-verify"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Exact replay and calibrated spot checks for PU01 inference cuts"
+
+[dependencies]
+blake3 = "1"
+pu-proto = { path = "../pu-proto" }
+thiserror = "2"
+
+[dev-dependencies]
+safetensors = "0.6"
