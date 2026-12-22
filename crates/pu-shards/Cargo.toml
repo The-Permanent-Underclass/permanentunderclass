@@ -1,0 +1,21 @@
+[package]
+name = "pu-shards"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "BLAKE3 content-addressed safetensors shard splitter, verifier, and reassembler for Permanent Underclass"
+
+[dependencies]
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+safetensors = "0.6"
+tempfile = "3"
