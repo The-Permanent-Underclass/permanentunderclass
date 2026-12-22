@@ -41,7 +41,11 @@ def cast(x, dtype):
 
 def rms(x, weight, eps):
     x = cast(x, torch.float32)
-    return cast(weight, torch.float32) * (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps))
+    variance = x.square().mean(-1, keepdim=True) + eps
+    # rsqrt(+inf) is zero and would hide an overflowing FP32 reduction.
+    if not torch.isfinite(variance).all():
+        raise ValueError('ERR_NONFINITE_RMS')
+    return cast(weight, torch.float32) * (x * torch.rsqrt(variance))
 
 
 def rotate(x, cos, sin):
@@ -214,6 +218,10 @@ def grouped_attention(q, k, v, mask):
     query = q.contiguous().view(groups, -1, dim) * scale
     key = k.transpose(1, 2).contiguous().view(groups, end, dim) * scale
     scores = torch.bmm(query, key.transpose(1, 2)).float()
+    # Check before introducing intentional -inf entries. Softmax otherwise
+    # turns negative overflow into an apparently valid zero probability.
+    if not torch.isfinite(scores).all():
+        raise ValueError('ERR_NONFINITE_ATTENTION')
     if mask is not None:
         scores.view(batch, heads, length, end).masked_fill_(~mask, -math.inf)
     probabilities = scores.softmax(-1).to(q.dtype)
@@ -266,7 +274,22 @@ class DecoderLayer:
         q, k, v = (F.linear(normalized, weight, bias).unflatten(-1, (-1, self.dim))
                    for weight, bias in self.projections)
         q = cast(rotate(q, cos, sin), self.dtype).transpose(1, 2)
-        k, v = state.append(pos, cast(rotate(k, cos, sin), self.dtype), v)
+        k = cast(rotate(k, cos, sin), self.dtype)
+        # Fused SDPA can return finite output for nonfinite inputs. Validate
+        # only the new rows, after the last narrowing cast and before append.
+        # Combine device scalars so CUDA needs one host check, not three.
+        if q.is_cuda:
+            valid = torch.isfinite(q).all() & torch.isfinite(k).all()
+        else:
+            # CPU SDPA does not expose scores. Bound the unscaled FP32 dot
+            # product by dim * max_abs**2, allowing headroom for rounding.
+            # Cached keys already passed this same check on insertion.
+            limit = min(torch.finfo(self.dtype).max,
+                        math.sqrt(torch.finfo(torch.float32).max / (2 * self.dim)))
+            valid = (q.abs().amax() <= limit) & (k.abs().amax() <= limit)
+        if not (valid & torch.isfinite(v).all()):
+            raise ValueError('ERR_NONFINITE_ATTENTION')
+        k, v = state.append(pos, k, v)
         if q.is_cuda:
             # No SDPA backend selection or implicit FP32/GQA fallback on CUDA.
             attn = grouped_attention(q, k, v, mask)
