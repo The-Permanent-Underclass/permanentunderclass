@@ -62,6 +62,44 @@ fn active_writer_rejects_external_append_truncation_link_or_mode_change() {
 }
 
 #[test]
+fn active_writer_rechecks_parent_components_before_appending() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("session");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&parent).unwrap();
+    let path = parent.join("journal");
+    let mut journal = create(&path);
+    let before = fs::read(&path).unwrap();
+    fs::rename(&parent, &moved).unwrap();
+    // The path still resolves to the *same* inode, but recovery would refuse
+    // the new symlink. A successful fsync here must not authorize a reveal.
+    symlink(&moved, &parent).unwrap();
+    assert_eq!(journal.commit(7, &[[1; 32]; 2]), Err(IO));
+    assert!(journal.snapshot().generated_tokens().is_empty());
+    assert!(fs::read(&path).unwrap() == before);
+}
+
+#[test]
+fn active_writer_rejects_same_length_external_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut journal = create(&path);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[HEADER] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    // Force a distinct timestamp even on coarse-grained filesystems.
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(journal.commit(7, &[[1; 32]; 2]), Err(IO));
+    assert!(journal.snapshot().generated_tokens().is_empty());
+    assert!(fs::read(&path).unwrap() == bytes);
+}
+
+#[test]
 fn every_torn_ban_offset_preserves_the_prior_generation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal");

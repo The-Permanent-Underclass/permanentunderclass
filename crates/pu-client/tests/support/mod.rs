@@ -103,7 +103,8 @@ pub fn worker() {
                     if inject && fault == "kill" {
                         std::process::exit(17);
                     }
-                    if inject && fault == "crash_client" {
+                    let replay = meta.generation == 1 && meta.seq_pos == 2;
+                    if (inject && fault == "crash_client") || (replay && fault == "hold_replay") {
                         // Hold the response until the parent kills the client.
                         // Reading again observes EOF without a graceful Cancel.
                         writeln!(trace, "held").unwrap();

@@ -6,10 +6,9 @@ use crate::{random, ClientError, Result, SamplerState};
 use pu_net::PeerId;
 use rustix::fs::{fstat, open, openat, statat, AtFlags, FileType, Mode, OFlags, Stat};
 use std::{
-    ffi::OsString,
     fs::File,
     io::{BufReader, Read, Write},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 #[cfg(test)]
@@ -48,35 +47,54 @@ pub struct CommitJournal {
 
 // An exclusive advisory lock alone cannot detect unlink, rotation or a
 // non-cooperating writer. A successful fsync on an orphaned inode is not a
-// recoverable commit. Pin the directory entry and check the append offset.
+// recoverable commit. Rewalk the recovery path: the original directory
+// descriptor would still work after a rename or substitution of a parent.
 struct Binding {
-    directory: File,
-    name: OsString,
+    path: PathBuf,
     opened: Stat,
     offset: u64,
 }
 
 impl Binding {
-    fn check(&self) -> Result<()> {
-        let m = statat(&self.directory, &self.name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| IO)?;
+    fn stat(&self, expected_size: u64) -> Result<Stat> {
+        let dir = open_parent(&self.path)?;
+        let name = self.path.file_name().ok_or(IO)?;
+        let m = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| IO)?;
         if m.st_dev != self.opened.st_dev
             || m.st_ino != self.opened.st_ino
             || m.st_nlink != 1
             || m.st_uid != rustix::process::geteuid().as_raw()
             || m.st_mode & 0o7777 != 0o600
-            || m.st_size as u64 != self.offset
+            || m.st_size as u64 != expected_size
         {
+            return Err(IO);
+        }
+        Ok(m)
+    }
+
+    fn check(&self) -> Result<()> {
+        let m = self.stat(self.offset)?;
+        if m.st_mtime != self.opened.st_mtime || m.st_mtime_nsec != self.opened.st_mtime_nsec {
             return Err(IO);
         }
         Ok(())
     }
+
+    fn after_write(&mut self, offset: u64) -> Result<()> {
+        self.opened = self.stat(offset)?;
+        self.offset = offset;
+        Ok(())
+    }
 }
+
+const SAFE_OPEN: OFlags = OFlags::CLOEXEC
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
 
 // Walk by directory descriptor so even a concurrent parent rename cannot
 // redirect an open through a symlink. Sync the *same* directory on creation.
-fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
-    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let directory = flags | OFlags::DIRECTORY | OFlags::RDONLY;
+fn open_parent(path: &Path) -> Result<File> {
+    let directory = SAFE_OPEN | OFlags::DIRECTORY | OFlags::RDONLY;
     let mut dir = open(
         if path.is_absolute() { "/" } else { "." },
         directory,
@@ -92,7 +110,12 @@ fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
             _ => return Err(IO),
         }
     }
-    let mut flags = flags | OFlags::RDWR | OFlags::APPEND;
+    Ok(File::from(dir))
+}
+
+fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
+    let dir = open_parent(path)?;
+    let mut flags = SAFE_OPEN | OFlags::RDWR | OFlags::APPEND;
     if create {
         flags |= OFlags::CREATE | OFlags::EXCL;
     }
@@ -106,14 +129,13 @@ fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
         return Err(IO);
     }
     let binding = Binding {
-        directory: File::from(dir),
-        name: name.to_owned(),
+        path: path.to_owned(),
         offset: u64::try_from(opened.st_size).map_err(|_| IO)?,
         opened,
     };
     binding.check()?;
     if create {
-        binding.directory.sync_all().map_err(|_| IO)?;
+        dir.sync_all().map_err(|_| IO)?;
     }
     Ok((file, binding))
 }
@@ -306,7 +328,7 @@ impl CommitJournal {
         binding.check()?;
         if offset < size {
             file.set_len(offset).map_err(|_| IO)?;
-            binding.offset = offset;
+            binding.after_write(offset)?;
         }
         // Also seal a complete record left in the page cache by a crashed writer.
         file.sync_all().map_err(|_| IO)?;
@@ -339,8 +361,8 @@ impl CommitJournal {
             .write_all(&record)
             .and_then(|_| self.file.sync_all())
             .map_err(|_| IO)?;
-        self.binding.offset += record.len() as u64;
-        self.binding.check()?;
+        self.binding
+            .after_write(self.binding.offset + record.len() as u64)?;
         self.chain = next;
         self.poisoned = false;
         Ok(())

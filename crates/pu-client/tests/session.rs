@@ -191,6 +191,15 @@ fn torn_restart() {
 
 #[test]
 fn client_killed_with_provisional_row_in_flight() {
+    crash_and_resume("client_killed_with_provisional_row_in_flight", false);
+}
+
+#[test]
+fn client_killed_while_standby_rebuilds_cache() {
+    crash_and_resume("client_killed_while_standby_rebuilds_cache", true);
+}
+
+fn crash_and_resume(test: &str, during_replay: bool) {
     if let Some(dir) = env::var_os("PU_CLIENT_CHILD") {
         let dir = std::path::Path::new(&dir);
         let mut session = child_plan(dir)
@@ -201,10 +210,14 @@ fn client_killed_with_provisional_row_in_flight() {
         }
         panic!("held response unexpectedly committed");
     }
-    let farm = Farm::new("crash_client", "", false);
-    let mut child = farm.spawn_client("client_killed_with_provisional_row_in_flight");
+    let (farm, held_by) = if during_replay {
+        (Farm::new("kill", "hold_replay", false), SPARE)
+    } else {
+        (Farm::new("crash_client", "", false), MIDDLE)
+    };
+    let mut child = farm.spawn_client(test);
     let start = Instant::now();
-    while !farm.trace(MIDDLE).contains("held\n") {
+    while !farm.trace(held_by).contains("held\n") {
         assert!(child.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -221,14 +234,28 @@ fn client_killed_with_provisional_row_in_flight() {
     assert!(snapshot.generated_tokens() == &baseline.ids[..count]);
     assert!(snapshot.kv_anchors == baseline.anchors[count - 1]);
     assert_eq!(snapshot.sampler_state.draws, count as u64);
-    let mut session = farm.plan().resume(journal).unwrap();
+    assert_eq!(snapshot.generation, u32::from(during_replay));
+    let plan = farm.plan();
+    if during_replay {
+        assert!(snapshot.banned_peers == [plan.stages[1].primary.peer_id()]);
+        assert!(farm.trace(FINAL).contains("cancel 0"));
+        assert!(farm.trace(SPARE).ends_with("row 1 2\nheld\n"));
+    } else {
+        assert!(snapshot.banned_peers.is_empty());
+    }
+    let mut session = plan.resume(journal).unwrap();
     for i in count..STEPS {
         assert!(session.reveal_token().unwrap() == baseline.ids[i]);
         assert!(session.snapshot().kv_anchors == baseline.anchors[i]);
     }
-    assert_eq!(session.snapshot().generation, 1);
+    assert_eq!(session.snapshot().generation, 1 + u32::from(during_replay));
     assert!(session.snapshot().generated_tokens() == baseline.ids);
-    assert!(!farm.trace(FINAL).contains("cancel 0"));
+    if during_replay {
+        assert!(farm.trace(SPARE).contains("held\nreserve 2\nrow 2 0\n"));
+        assert!(!farm.trace(FINAL).contains("cancel 1"));
+    } else {
+        assert!(!farm.trace(FINAL).contains("cancel 0"));
+    }
 }
 
 #[test]
