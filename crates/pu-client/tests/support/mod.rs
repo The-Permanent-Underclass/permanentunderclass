@@ -1,4 +1,4 @@
-mod proxy;
+pub mod proxy;
 pub mod transformer;
 use proxy::{read, Proxy};
 use pu_client::{Donor, Plan, StagePool, Tier};
@@ -97,7 +97,11 @@ pub fn worker() {
                             && active.stage_id == meta.stage_id
                     );
                     let audit = matches!(*frame, Frame::VerifyReq { .. });
-                    assert_eq!(audit, index % 2 == 1 || fault == "replace_audit");
+                    let adjudicating = index == SPARE && meta.generation == 0;
+                    assert_eq!(
+                        audit,
+                        adjudicating || index % 2 == 1 || fault == "replace_audit"
+                    );
                     writeln!(trace, "row {} {}", meta.generation, meta.seq_pos).unwrap();
                     let inject = meta.generation == 0 && meta.seq_pos == FAULT_POSITION;
                     if inject && fault == "kill" {
@@ -115,8 +119,15 @@ pub fn worker() {
                         continue 'connections;
                     }
                     let mut outputs = stage.forward(cut, meta.seq_pos);
-                    if inject && fault == "tamper" {
-                        outputs[0].hidden_states.data[0] ^= 1;
+                    if meta.seq_pos == FAULT_POSITION {
+                        match fault.as_str() {
+                            "tamper" => outputs[0].hidden_states.data[0] ^= 1,
+                            "conflict" => outputs[0].hidden_states.data[0] ^= 2,
+                            _ => (),
+                        }
+                    }
+                    if replay && fault == "replay_bit" {
+                        outputs.last_mut().unwrap().hidden_states.data[0] ^= 1;
                     }
                     if fault == "nan" && meta.seq_pos == FAULT_POSITION {
                         outputs[0].hidden_states.data[..4].copy_from_slice(&f32::NAN.to_le_bytes());
@@ -211,7 +222,7 @@ impl Farm {
         Self::with_faults("", fault, "replace_audit", false)
     }
 
-    fn with_faults(middle: &str, audit: &str, spare: &str, live: bool) -> Self {
+    pub fn with_faults(middle: &str, audit: &str, spare: &str, live: bool) -> Self {
         let mut proxy = (!live).then(Proxy::new);
         let (socks, control, port) = if let Some(ref p) = proxy {
             let (s, c) = p.endpoints();
@@ -339,10 +350,11 @@ impl Farm {
         self.client.save(&self.dir.path().join("identity")).unwrap();
         let mut child = Process(
             Command::new(env::current_exe().unwrap())
-                .args(["--exact", test])
+                .args(["--exact", test, "--nocapture"])
                 .env("PU_CLIENT_CHILD", self.dir.path())
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(File::create(self.dir.path().join("stdout")).unwrap())
+                .stderr(File::create(self.dir.path().join("stderr")).unwrap())
                 .spawn()
                 .unwrap(),
         );
@@ -353,6 +365,21 @@ impl Farm {
             pipe.write_all(&addr.ed25519_pubkey()).unwrap();
         }
         child
+    }
+
+    pub fn check_client_output(&self, prompt: &str, seed: &[u8; 32]) {
+        for log in ["stdout", "stderr"] {
+            let output = fs::read(self.dir.path().join(log)).unwrap();
+            let absent = |marker: &[u8]| !output.windows(marker.len()).any(|w| w == marker);
+            assert!(absent(prompt.as_bytes()) && absent(seed));
+            assert!(absent(format!("{seed:?}").as_bytes()));
+            assert!(absent(format!("{:?}", prompt.as_bytes()).as_bytes()));
+            assert!(absent(&self.client.public_key()));
+            for address in &self.addresses {
+                assert!(absent(address.hostname().as_bytes()));
+                assert!(absent(&address.ed25519_pubkey()));
+            }
+        }
     }
 
     pub fn plan(&self) -> Plan<ClientModel> {

@@ -20,6 +20,26 @@ pub fn endpoint(l: &TcpListener) -> LoopbackProxyAddr {
     l.local_addr().unwrap().try_into().unwrap()
 }
 
+/// Count every greeting so a retry against a standby cannot go unnoticed.
+pub fn refuse_isolation(listener: TcpListener, stopped: &AtomicBool) -> usize {
+    listener.set_nonblocking(true).unwrap();
+    let mut count = 0;
+    while !stopped.load(Ordering::Acquire) {
+        if let Ok((mut stream, _)) = listener.accept() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(read::<3>(&mut stream), [5, 1, 2]);
+            count += 1;
+            stream.write_all(&[5, 0]).unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    count
+}
+
 pub struct Proxy {
     control: TcpListener,
     socks: TcpListener,

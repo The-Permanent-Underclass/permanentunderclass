@@ -3,7 +3,8 @@
 //! one PU01 cut per opaque state anchor. No extra round trip per layer.
 use crate::{Boundary, ClientError, Donor, Manifest, Snapshot, StagePool};
 use pu_net::{
-    CancelHandle, FrameLimits, FramedPeerStream, IsolationCred, PeerId, StreamRole, TorDialer,
+    CancelHandle, FrameLimits, FramedPeerStream, IsolationCred, NetError, PeerId, StreamRole,
+    TorDialer,
 };
 use pu_proto::{Cut, Frame, MsgType, SessionMeta, SessionQuota, MAX_VERIFY_FRAME_BYTES};
 use pu_verify::{ArithmeticClass, ExactVerifier, StepEvidence, VerifyVerdict};
@@ -13,10 +14,59 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod dispute;
+use dispute::Dispute;
+
 pub(crate) enum Fault {
     Local(ClientError),
     Peer(PeerId),
+    Dispute(Box<Dispute>),
 }
+
+// Attribute only connection failures specific to the selected destination.
+// In particular, a dead SOCKS endpoint or refused authentication never
+// establishes a circuit and says nothing about the pinned donor.
+fn dial_fault(error: NetError, peer: PeerId) -> Fault {
+    match error {
+        NetError::TorUnavailable => ClientError::TorUnavailable.into(),
+        NetError::MissingStreamIsolation | NetError::IsolationReuse => {
+            ClientError::MissingStreamIsolation.into()
+        }
+        NetError::SocksProtocol
+        | NetError::TlsHandshake
+        | NetError::Closed
+        | NetError::Frame(_) => Fault::Peer(peer),
+        NetError::PinnedKeyMismatch
+        | NetError::InvalidOnion
+        | NetError::InvalidConfig
+        | NetError::InvalidProxy => ClientError::InvalidPlan.into(),
+        NetError::ControlProtocol | NetError::Identity => ClientError::Runtime.into(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dial_errors_only_attribute_destination_failures() {
+    let peer = [9; 32];
+    for error in [
+        NetError::TorUnavailable,
+        NetError::MissingStreamIsolation,
+        NetError::IsolationReuse,
+        NetError::ControlProtocol,
+        NetError::InvalidProxy,
+        NetError::Identity,
+    ] {
+        assert!(matches!(dial_fault(error, peer), Fault::Local(_)));
+    }
+    for error in [
+        NetError::SocksProtocol,
+        NetError::TlsHandshake,
+        NetError::Closed,
+    ] {
+        assert!(matches!(dial_fault(error, peer), Fault::Peer(id) if id == peer));
+    }
+}
+
 impl From<ClientError> for Fault {
     fn from(value: ClientError) -> Self {
         Self::Local(value)
@@ -171,6 +221,7 @@ fn verified_layer(
     expected: Expected,
     boundary: Boundary,
     replay_anchor: Option<[u8; 32]>,
+    request: &Cut,
     accept: impl FnOnce(&Cut),
 ) -> Rpc<()> {
     let validate = |e: &StepEvidence<'_>| {
@@ -195,9 +246,18 @@ fn verified_layer(
                         return Err(Fault::Peer(evidence.peer));
                     }
                 }
-                // Two individually valid but different results: replace the
-                // primary under the exact-replay policy.
-                return Err(Fault::Peer(left.peer));
+                if expected.expired() {
+                    return Err(ClientError::UnresolvedDispute.into());
+                }
+                // Retain just this operation for adjudication, not an unbounded
+                // history. No disputed cut can reach the acceptance callback.
+                return Err(Fault::Dispute(Box::new(Dispute {
+                    layer: expected.meta.stage_id,
+                    position: expected.meta.seq_pos,
+                    request: copy_boundary(request),
+                    primary: copy_boundary(left.cut),
+                    audit: copy_boundary(right.cut),
+                })));
             }
             if expected.expired() {
                 return Err(Fault::Peer(left.peer));
@@ -206,6 +266,25 @@ fn verified_layer(
             Ok(())
         })
     })
+}
+
+// IsolationCred is deterministic in (nonce, role, slot), and pu-net binds
+// frames to the nonce. Dispute replay gets its own scope within the attempt.
+fn assignment(state: &Snapshot, stage_id: u16, scope: &[u8]) -> SessionMeta {
+    let mut hash = blake3::Hasher::new_derive_key("pu-client-assignment-v1");
+    hash.update(&state.session_nonce)
+        .update(&state.generation.to_le_bytes())
+        .update(&state.attempt_id.to_le_bytes())
+        .update(&stage_id.to_le_bytes())
+        .update(scope);
+    SessionMeta {
+        session_nonce: *hash.finalize().as_bytes().first_chunk().unwrap(),
+        generation: state.generation,
+        attempt_id: state.attempt_id,
+        stage_id,
+        seq_pos: 0,
+        deadline_ms: 0,
+    }
 }
 
 pub(crate) struct Route {
@@ -234,28 +313,23 @@ impl Route {
         for pool in pools.iter_mut() {
             pool.replace_banned(&state.banned_peers)?;
         }
+        self.open_pairs(pools, state, max_tokens, b"")
+    }
+
+    fn open_pairs(
+        &mut self,
+        pools: &[StagePool],
+        state: &Snapshot,
+        max_tokens: u32,
+        scope: &[u8],
+    ) -> Rpc<()> {
         for pool in pools {
-            // IsolationCred is deterministic in (nonce, role, slot) and pu-net
-            // binds the frame nonce to it. Derive a fresh sub-session per
-            // attempt and span. Primary and audit use distinct SOCKS roles.
-            let mut hash = blake3::Hasher::new_derive_key("pu-client-assignment-v1");
-            hash.update(&state.session_nonce)
-                .update(&state.generation.to_le_bytes())
-                .update(&state.attempt_id.to_le_bytes())
-                .update(&pool.layers.start.to_le_bytes());
-            let assignment = SessionMeta {
-                session_nonce: *hash.finalize().as_bytes().first_chunk().unwrap(),
-                generation: state.generation,
-                attempt_id: state.attempt_id,
-                stage_id: pool.layers.start,
-                seq_pos: 0,
-                deadline_ms: 0,
-            };
+            let assignment = assignment(state, pool.layers.start, scope);
             for (peer, role) in [
                 (&pool.primary, StreamRole::Activation),
                 (&pool.verifier, StreamRole::Audit),
             ] {
-                self.connect(peer, role, assignment)?;
+                self.links.push(self.connect(peer, role, assignment)?);
                 self.links
                     .last_mut()
                     .unwrap()
@@ -265,7 +339,7 @@ impl Route {
         Ok(())
     }
 
-    fn connect(&mut self, donor: &Donor, role: StreamRole, assignment: SessionMeta) -> Rpc<()> {
+    fn connect(&self, donor: &Donor, role: StreamRole, assignment: SessionMeta) -> Rpc<Link> {
         let iso = IsolationCred::new(assignment.session_nonce, role, 0)
             .map_err(|_| ClientError::Runtime)?;
         let peer = donor.peer_id();
@@ -277,14 +351,13 @@ impl Route {
                 &iso,
                 self.limits.clone(),
             )
-            .map_err(|_| Fault::Peer(peer))?;
-        self.links.push(Link {
+            .map_err(|error| dial_fault(error, peer))?;
+        Ok(Link {
             stream,
             peer,
             class: donor.class,
             assignment,
-        });
-        Ok(())
+        })
     }
 
     /// C0-direct, downstream first. No relaying through the failed stage and
@@ -341,7 +414,11 @@ impl Route {
                     let Frame::ForwardReq { cut, .. } = request else {
                         unreachable!()
                     };
-                    audit.send(&Frame::VerifyReq { meta, cut })?;
+                    let request = Frame::VerifyReq { meta, cut };
+                    audit.send(&request)?;
+                    let Frame::VerifyReq { cut: ref input, .. } = request else {
+                        unreachable!()
+                    };
                     let mut output = None;
                     for layer in pool.layers.clone() {
                         let i = layer as usize;
@@ -358,6 +435,7 @@ impl Route {
                             expected,
                             manifest.layers[i].output,
                             replay_target.map(|target| target[i]),
+                            input,
                             |cut| {
                                 anchors[i] = cut.kv_anchor;
                                 if layer + 1 == pool.layers.end {
@@ -374,8 +452,8 @@ impl Route {
     }
 }
 
-// ReceivedFrame borrows its stream's quota. Keep only the verified final
-// boundary for the next hop; all other evidence dies with the permits.
+// Only the verified final boundary reaches the next hop. A disputed operation
+// retains at most three frame-sized cuts while its streams are torn down.
 fn copy_boundary(cut: &Cut) -> Cut {
     fn copy(t: &pu_proto::TensorCut) -> pu_proto::TensorCut {
         pu_proto::TensorCut {

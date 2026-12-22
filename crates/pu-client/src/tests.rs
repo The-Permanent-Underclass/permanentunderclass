@@ -109,6 +109,26 @@ fn donor(id: u8, quant: WeightQuant) -> Donor {
     peer
 }
 
+#[test]
+fn witness_selection_excludes_durable_bans_and_preserves_spare_for_replacement() {
+    let eligible = donor(3, WeightQuant::Mxfp8);
+    let banned = donor(4, WeightQuant::Mxfp8);
+    let witness = eligible.peer_id();
+    let mut pool = StagePool {
+        layers: 0..1,
+        primary: donor(1, WeightQuant::Mxfp8),
+        verifier: donor(2, WeightQuant::Mxfp8),
+        standbys: vec![donor(4, WeightQuant::Mxfp8), eligible],
+    };
+    let primary = pool.primary.peer_id();
+    pool.replace_banned(&[banned.peer_id()]).unwrap();
+    assert!(pool.standbys[pool.standby_index().unwrap()].peer_id() == witness);
+    pool.replace_banned(&[banned.peer_id(), pool.verifier.peer_id()])
+        .unwrap();
+    assert!(pool.primary.peer_id() == primary && pool.verifier.peer_id() == witness);
+    assert_eq!(pool.standby_index(), Err(ClientError::StandbysExhausted));
+}
+
 fn hybrid() -> Manifest {
     Manifest {
         model_id_hash: [5; 32],

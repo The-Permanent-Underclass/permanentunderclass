@@ -148,14 +148,7 @@ fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
     }
     let name = path.file_name().ok_or(IO)?;
     let file = File::from(openat(&dir, name, flags, Mode::from_raw_mode(0o600)).map_err(|_| IO)?);
-    file.try_lock().map_err(|_error| {
-        #[cfg(test)]
-        eprintln!(
-            "journal: try_lock {:?}",
-            std::io::Error::from(_error).kind()
-        );
-        IO
-    })?;
+    file.try_lock().map_err(|_| IO)?;
     let opened = fstat(&file).map_err(|_| IO)?;
     if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
         || (create && opened.st_size != 0)
@@ -201,6 +194,13 @@ impl Snapshot {
             .len()
             .saturating_sub(self.sampler_state.draws as usize);
         &self.committed_prefix[start..]
+    }
+
+    // Genesis pins the prompt, not a cache. After the first draw the final
+    // row of a replay must reproduce every durable layer anchor.
+    pub(crate) fn replay_target(&self, position: u32) -> Option<&[[u8; 32]]> {
+        (self.sampler_state.draws != 0 && position as usize + 1 == self.committed_prefix.len())
+            .then_some(&self.kv_anchors)
     }
 
     fn genesis(mut data: &[u8]) -> Result<Self> {

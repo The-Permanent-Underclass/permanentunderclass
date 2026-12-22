@@ -13,13 +13,17 @@
 //! as `kv_anchor`. Only the final verified boundary goes to the next span.
 //! The wire session nonce is specific to the durable session, generation,
 //! attempt and span; activation and audit use separate isolation roles.
+//! A finite disagreement freezes both streams. A third same-class donor
+//! independently rebuilds the span from the committed prefix and audits the
+//! disputed request. Only a unique exact match identifies an outlier. Neither
+//! disputed result is forwarded. Local Tor failures never evict a donor.
 //!
 //! # Testing
 //! `cargo test -p pu-client` uses process-isolated workers behind a test-only
 //! SOCKS/ControlPort relay. With `tor` installed it also checks offline onion
 //! registration. Set `PU_NET_TEST_COOKIE`, `PU_NET_TEST_CONTROL` and
 //! `PU_NET_TEST_SOCKS` as for pu-net's `two_process_exchange` to additionally
-//! run the control and middle-process kill over live onion circuits.
+//! run the control, middle-process kill and auditor dispute over live onions.
 #![forbid(unsafe_code)]
 
 mod journal;
@@ -53,6 +57,12 @@ pub enum ClientError {
     CorruptJournal,
     #[error("no eligible replacement")]
     StandbysExhausted,
+    #[error("Tor unavailable")]
+    TorUnavailable,
+    #[error("Tor stream isolation required")]
+    MissingStreamIsolation,
+    #[error("unresolved exact replay dispute")]
+    UnresolvedDispute,
     #[error("local runtime failure")]
     Runtime,
 }
@@ -235,7 +245,7 @@ impl<M: LocalModel> FailoverCoordinator<M> {
             return Err(ClientError::ContextLimit);
         }
         loop {
-            match self.attempt() {
+            let failed = match self.attempt() {
                 Ok(Candidate {
                     token,
                     tail,
@@ -250,16 +260,34 @@ impl<M: LocalModel> FailoverCoordinator<M> {
                 }
                 Err(Fault::Local(error)) => return Err(error),
                 Err(Fault::Peer(peer)) => {
-                    // A failed reservation has no admitted attempt to freeze.
-                    if matches!(self.state, Provisional | Verified) {
-                        self.state.transition(FailoverRecovering)?;
-                    }
-                    self.tail = None;
-                    self.route.cancel(pos);
-                    self.journal.rotate(Some(peer))?;
+                    self.freeze(pos)?;
+                    peer
                 }
-            }
+                Err(Fault::Dispute(dispute)) => {
+                    self.freeze(pos)?;
+                    self.route.resolve(
+                        &self.stages,
+                        self.journal.snapshot(),
+                        &self.model,
+                        *dispute,
+                    )?
+                }
+            };
+            self.journal.rotate(Some(failed))?;
         }
+    }
+
+    fn freeze(&mut self, position: u32) -> Result<()> {
+        // A failed reservation has no admitted attempt to freeze.
+        if matches!(
+            self.state,
+            SessionState::Provisional | SessionState::Verified
+        ) {
+            self.state.transition(SessionState::FailoverRecovering)?;
+        }
+        self.tail = None;
+        self.route.cancel(position);
+        Ok(())
     }
 
     fn attempt(&mut self) -> std::result::Result<Candidate, Fault> {
@@ -275,22 +303,7 @@ impl<M: LocalModel> FailoverCoordinator<M> {
         let mut anchors = snapshot.kv_anchors.clone();
         let pos = snapshot.committed_prefix.len() as u32;
         let mut row = |token, position, anchors: &mut [[u8; 32]], target: Option<&[[u8; 32]]>| {
-            let input = Cut {
-                hidden_states: self.model.embed(token, position)?,
-                position_ids: TensorCut {
-                    dtype: DType::Int32,
-                    shape: vec![1, 1],
-                    data: position.to_le_bytes().to_vec(),
-                },
-                moe_expert_ids: None,
-                moe_router_weights: None,
-                draft_mask: None,
-                kv_anchor: [0; 32],
-                logits_out: None,
-            };
-            if !manifest.embedding.accepts(&input, position) {
-                return Err(Fault::Local(ClientError::LocalModel));
-            }
+            let input = embedded_row(&self.model, token, position)?;
             self.route
                 .forward(&self.stages, manifest, position, input, anchors, target)
                 .map(|cut| cut.hidden_states)
@@ -299,9 +312,13 @@ impl<M: LocalModel> FailoverCoordinator<M> {
         if tail.is_none() {
             anchors.fill([0; 32]);
             for (index, &token) in snapshot.committed_prefix.iter().enumerate() {
-                let target = (index + 1 == pos as usize && snapshot.sampler_state.draws != 0)
-                    .then_some(snapshot.kv_anchors.as_slice());
-                tail = Some(row(token, index as u32, &mut anchors, target)?);
+                let position = index as u32;
+                tail = Some(row(
+                    token,
+                    position,
+                    &mut anchors,
+                    snapshot.replay_target(position),
+                )?);
             }
         }
         let logits = self
@@ -317,6 +334,26 @@ impl<M: LocalModel> FailoverCoordinator<M> {
             anchors,
         })
     }
+}
+
+fn embedded_row(model: &impl LocalModel, token: u32, position: u32) -> Result<Cut> {
+    let input = Cut {
+        hidden_states: model.embed(token, position)?,
+        position_ids: TensorCut {
+            dtype: DType::Int32,
+            shape: vec![1, 1],
+            data: position.to_le_bytes().to_vec(),
+        },
+        moe_expert_ids: None,
+        moe_router_weights: None,
+        draft_mask: None,
+        kv_anchor: [0; 32],
+        logits_out: None,
+    };
+    if !model.manifest().embedding.accepts(&input, position) {
+        return Err(ClientError::LocalModel);
+    }
+    Ok(input)
 }
 
 impl<M> Drop for FailoverCoordinator<M> {

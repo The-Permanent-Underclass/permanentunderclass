@@ -127,23 +127,26 @@ pub struct StagePool {
 }
 
 impl StagePool {
+    pub(crate) fn standby_index(&self) -> Result<usize> {
+        let n = self.standbys.len() as u64;
+        if n == 0 {
+            return Err(ClientError::StandbysExhausted);
+        }
+        loop {
+            let draw = u64::from_le_bytes(random()?);
+            if draw >= n.wrapping_neg() % n {
+                return Ok((draw % n) as usize);
+            }
+        }
+    }
+
     pub(crate) fn replace_banned(&mut self, bans: &[PeerId]) -> Result<()> {
         self.standbys.retain(|d| !bans.contains(&d.peer_id()));
-        for slot in [&mut self.primary, &mut self.verifier] {
-            if !bans.contains(&slot.peer_id()) {
-                continue;
-            }
-            let n = self.standbys.len() as u64;
-            if n == 0 {
-                return Err(ClientError::StandbysExhausted);
-            }
-            let index = loop {
-                let draw = u64::from_le_bytes(random()?);
-                if draw >= n.wrapping_neg() % n {
-                    break (draw % n) as usize;
-                }
-            };
-            *slot = self.standbys.swap_remove(index);
+        if bans.contains(&self.primary.peer_id()) {
+            self.primary = self.standbys.swap_remove(self.standby_index()?);
+        }
+        if bans.contains(&self.verifier.peer_id()) {
+            self.verifier = self.standbys.swap_remove(self.standby_index()?);
         }
         Ok(())
     }
