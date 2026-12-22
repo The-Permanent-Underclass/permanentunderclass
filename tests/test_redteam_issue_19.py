@@ -1,0 +1,308 @@
+"""Adversarial regression tests for pu_planner (Issue #19): wire/header bombs,
+manifest path escapes, identity/canary leakage, inventory accounting and DP repair.
+"""
+
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from pu_planner import Infeasible, load_fleet, load_model, plan
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# One layer MHA: BF16 KV = 2 * 1 * 2 * 2 = 8 B/layer/token.
+CFG1 = {
+    "num_hidden_layers": 1, "hidden_size": 2, "vocab_size": 4,
+    "num_attention_heads": 1, "intermediate_size": 4, "torch_dtype": "bfloat16",
+}
+TENSOR1 = "model.layers.0.mlp.up_proj.weight"
+GPU = {"class_name": "24GB_GPU", "memory_bytes": 24_000_000_000,
+       "usable_memory_bytes": 1_000_000_000, "count": 1}
+
+
+def st_bytes(entries, payload_len):
+    """Build a safetensors file. entries: name -> (dtype, shape, start, end)."""
+    header = {name: {"dtype": dt, "shape": sh, "data_offsets": [a, b]}
+              for name, (dt, sh, a, b) in entries.items()}
+    raw = json.dumps(header).encode()
+    return struct.pack("<Q", len(raw)) + raw + b"\0" * payload_len
+
+
+class RedTeamTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "config.json"
+        self.index = self.root / "model.safetensors.index.json"
+        self.fleet = self.root / "fleet.json"
+
+    def write(self, config=None, index=None, fleet=None):
+        self.config.write_text(json.dumps(CFG1 if config is None else config))
+        self.index.write_text(json.dumps(
+            {"weight_map": {TENSOR1: "m.safetensors"}} if index is None else index))
+        self.fleet.write_text(json.dumps(
+            {"classes": [GPU]} if fleet is None else fleet))
+
+    def run_cli(self, *extra, command="plan", timeout=8):
+        args = [sys.executable, "-m", "pu_planner", command,
+                "--config", str(self.config), "--index", str(self.index), "--json", *extra]
+        if command == "plan":
+            args += ["--fleet", str(self.fleet)]
+        return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+
+    def assert_exit2(self, *extra, command="plan", timeout=8):
+        run = self.run_cli(*extra, command=command, timeout=timeout)
+        self.assertEqual(run.returncode, 2, (run.stdout, run.stderr))
+        self.assertEqual(run.stdout, "")
+        self.assertNotIn("Traceback", run.stderr)
+        return run
+
+    # --- S2: length-prefix OOM bombs, truncation/corruption, header integrity ---
+    def test_safetensors_prefix_bombs_rejected_bounded(self):
+        self.write()
+        shard = self.root / "m.safetensors"
+        # Sparse huge file: header length over cap must be rejected without reading body.
+        with shard.open("wb") as f:
+            f.write(struct.pack("<Q", 100_000_001))
+            f.truncate(2_000_000_000)
+        run = self.run_cli(command="size", timeout=5)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        for prefix in (struct.pack("<Q", 2**64 - 1), struct.pack("<Q", 2**63)):
+            shard.write_bytes(prefix)
+            self.assert_exit2(command="size")
+        # Truncated prefix and length pointing past EOF (truncated wire frame).
+        for data in (b"", b"\x01\x02\x03", struct.pack("<Q", 64) + b"{}"):
+            shard.write_bytes(data)
+            self.assert_exit2(command="size")
+
+    def test_safetensors_corrupt_frames_and_duplicate_header(self):
+        self.write()
+        shard = self.root / "m.safetensors"
+        good = st_bytes({TENSOR1: ("F32", [2, 3], 0, 24)}, 24)
+        shard.write_bytes(good)
+        self.assertEqual(self.run_cli(command="size").returncode, 0)
+        bad_frames = [
+            good[:-1],                                             # truncated payload
+            st_bytes({TENSOR1: ("F32", [3, 3], 0, 24)}, 24),       # shape/offset mismatch
+            st_bytes({TENSOR1: ("F7", [2, 3], 0, 24)}, 24),        # unknown dtype
+            st_bytes({TENSOR1: ("F32", [2, 3], 4, 24)}, 32),       # hole at offset 0
+            st_bytes({"a": ("F32", [1, 2], 0, 8), "b": ("F32", [1, 2], 4, 12)}, 12),
+            struct.pack("<Q", 2**32) + b"\0" * 16,
+            # Duplicate JSON key inside header must not silently overwrite.
+            struct.pack("<Q", len(b'{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+                                  b'"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}'))
+            + b'{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},'
+              b'"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}',
+            # Non-finite and boolean offsets.
+            b'{"a":{"dtype":"F32","shape":[2],"data_offsets":[NaN,8]}}',
+        ]
+        for frame in bad_frames:
+            with self.subTest(prefix=frame[:24]):
+                shard.write_bytes(frame)
+                self.assert_exit2(command="size")
+
+    # --- S2: manifest path traversal / symlink / FIFO / clearnet URL names ---
+    def test_manifest_path_escapes_and_urls_rejected(self):
+        outside = self.root.parent / "outside.safetensors"
+        (self.root / "real.json").write_text("{}")
+        for name in ("../outside.safetensors", "..", ".", "/etc/passwd",
+                     "sub/dir.safetensors", "http://127.0.0.1/x.safetensors",
+                     "https:evil.safetensors", "//host/share.safetensors",
+                     "\\\\host\\share.safetensors", "file:x.safetensors", "a\x00b.safetensors"):
+            with self.subTest(name=name):
+                self.write(index={"weight_map": {TENSOR1: name}})
+                self.assert_exit2(command="size")
+        # Final component symlinks (existing + dangling), directory, and FIFO.
+        for setup in ("file_symlink", "dangling_symlink", "dir", "fifo"):
+            shard = self.root / "m.safetensors"
+            if shard.exists() or shard.is_symlink():
+                shard.unlink()
+            if setup == "file_symlink":
+                shard.symlink_to(self.config)
+            elif setup == "dangling_symlink":
+                shard.symlink_to(self.root / "missing")
+            elif setup == "dir":
+                shard.mkdir()
+            else:
+                os.mkfifo(shard)
+            with self.subTest(setup=setup):
+                self.write()
+                self.assert_exit2(command="size", timeout=5)
+            if shard.is_dir():
+                shard.rmdir()
+            elif shard.exists() or shard.is_symlink():
+                shard.unlink()
+        # Sidecar string escape and symlinked sidecar must not be opened.
+        for sidecar_name in ("../tensor_bytes.json", "https://example.invalid/b.json",
+                             "tensor_bytes.json"):
+            with self.subTest(sidecar=sidecar_name):
+                link = self.root / "tensor_bytes.json"
+                if link.exists() or link.is_symlink():
+                    link.unlink()
+                link.symlink_to(self.config)
+                self.write(index={"weight_map": {TENSOR1: "m.safetensors"},
+                                  "tensor_bytes": sidecar_name})
+                self.assert_exit2(command="size")
+        if outside.exists():
+            outside.unlink()
+
+    def test_no_sockets_or_dns_touched_offline(self):
+        self.write()
+        with mock.patch.object(socket, "socket", side_effect=AssertionError("socket")), \
+             mock.patch.object(socket, "create_connection", side_effect=AssertionError("connect")), \
+             mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("dns")), \
+             mock.patch.object(socket, "gethostbyname", side_effect=AssertionError("dns")):
+            model = load_model(self.config, self.index)
+            self.assertEqual(model.summary(1, 1)["model_summary"]["total_weight_bytes"], 16)
+            self.write(index={"weight_map": {TENSOR1: "https://example.invalid/m.safetensors"}})
+            with self.assertRaises(ValueError):
+                load_model(self.config, self.index)
+
+    # --- malformed JSON / schema / numeric edge cases ---
+    def test_duplicate_keys_nonfinite_and_wrong_types_exit2(self):
+        self.write()
+        self.fleet.write_text('{"classes":[{"class_name":"GPU","count":1,"memory_bytes":100}],'
+                              '"classes":[]}')
+        self.assert_exit2()
+        for raw in ('{"classes":[{"class_name":"G","count":1,"memory_bytes":NaN}]}',
+                    '{"classes":[{"class_name":"G","count":1,"memory_bytes":Infinity}]}',
+                    '{"classes":[{"class_name":"G","count":1,"memory_bytes":1e9999}]}',
+                    '{"classes":[{"class_name":"G","count":true,"memory_bytes":100}]}',
+                    '{"classes":[{"class_name":"G","count":1.0,"memory_bytes":100}]}',
+                    '{"classes":[{"class_name":"G","count":1,"memory_bytes":-1}]}',
+                    '{"classes":[{"class_name":"G","count":1,"memory_bytes":100,'
+                    '"pending_bytes":[0,0]}]}',
+                    '{"classes":[{"class_name":"G","count":1,"memory_bytes":100,'
+                    '"pending_bytes":{"peer":"x"}}]}',
+                    '{"classes":[{"class_name":"G","count":1,"memory_bytes":100,'
+                    '"usable_memory_bytes":101}]}'):
+            with self.subTest(raw=raw):
+                self.write()
+                self.fleet.write_text(raw)
+                self.assert_exit2()
+        # Duplicate config keys, NaN config number, negative dims.
+        self.write()
+        self.config.write_text('{"num_hidden_layers":1,"num_hidden_layers":2}')
+        self.assert_exit2(command="size")
+        self.write(index={"weight_map": {TENSOR1: "m.safetensors"}})
+        for config_bad in (
+            dict(CFG1, num_hidden_layers=0), dict(CFG1, hidden_size=-2),
+            dict(CFG1, num_attention_heads=0),
+            dict(CFG1, quantization_config={"quant_method": "mystery"}),
+            dict(CFG1, quantization_config={"quant_method": "int4", "group_size": 64}),
+        ):
+            with self.subTest(config_bad=config_bad):
+                self.write(config=config_bad)
+                self.assert_exit2(command="size")
+
+    # --- S4/inv-3: peer identity closed schema + zero IDs + no canary echo ---
+    def test_identity_keys_rejected_without_canary_echo(self):
+        self.write()
+        for key in ("peer_id", "node_id", "onion", "ip", "host", "address",
+                    "PEER_ID", "peer_ids"):
+            self.fleet.write_text(json.dumps(
+                {"classes": [dict(GPU, **{key: "canary-route-secret"})]}))
+            run = self.assert_exit2()
+            self.assertNotIn("canary-route-secret", run.stderr)
+        for fleet in (
+            {"classes": [GPU], "node_id": "canary-route-secret"},
+            {"classes": [dict(GPU, class_name="canary.onion")]},
+            {"classes": [dict(GPU, class_name="192.0.2.1")]},
+            {"classes": [dict(GPU, pending_bytes=[{"ip": "canary-route-secret"}])]},
+        ):
+            with self.subTest(fleet=fleet):
+                self.write(fleet=fleet)
+                run = self.assert_exit2()
+                self.assertNotIn("canary-route-secret", run.stderr)
+        self.write()
+        run = self.run_cli("--ctx-len", "1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        output = json.loads(run.stdout)
+        text = json.dumps(output).lower()
+        for key in ('"peer_id"', '"node_id"', '"onion"', '"ip"', '"host"', '"address"'):
+            self.assertNotIn(key, text)
+
+    # --- pending reservations / forbidden cuts / exact-fit accounting ---
+    def test_pending_and_forbidden_cuts_numeric_edges(self):
+        weights = [40, 40, 40, 40]
+        config = dict(num_hidden_layers=4, hidden_size=2, vocab_size=4,
+                      num_attention_heads=1, intermediate_size=4)
+        sizes = {f"model.layers.{i}.mlp.up_proj.weight": 40 for i in range(4)}
+        self.write(config=config,
+                   index={"weight_map": dict.fromkeys(sizes, "m.safetensors"),
+                          "tensor_bytes": sizes})
+        budget = dict(GPU, usable_memory_bytes=97, pending_bytes=[1, 0], count=2)
+        self.fleet.write_text(json.dumps({"classes": [budget]}))
+        for strategy in ("dp", "largest-remainder"):
+            run = self.run_cli("--ctx-len", "1", "--strategy", strategy)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            stages = json.loads(run.stdout)["stages"]
+            # Every stage fits its own reported reservation and slots are not reused.
+            self.assertEqual(sorted(s["pending_bytes"] for s in stages), [0, 1])
+            self.assertTrue(all(s["headroom_bytes"] >= 0 for s in stages))
+        # Pending allocations turn a zero-pending feasible fleet infeasible.
+        self.write(config=config,
+                   index={"weight_map": dict.fromkeys(sizes, "m.safetensors"),
+                          "tensor_bytes": sizes},
+                   fleet={"classes": [dict(GPU, usable_memory_bytes=96, pending_bytes=0, count=2)]})
+        rule = self.run_cli("--ctx-len", "1")
+        self.assertEqual(rule.returncode, 0, rule.stderr)
+        cuts = json.loads(rule.stdout)["stages"]
+        # Forbid every boundary the zero-pending plan needs -> infeasible exit 1.
+        boundary = sorted({s["layer_end"] for s in cuts if s["layer_end"] < 4})
+        if boundary:
+            run = self.run_cli("--ctx-len", "1", "--forbidden-cuts",
+                               ",".join(str(c) for c in boundary))
+            self.assertEqual(run.returncode, 1, run.stderr)
+        # Out-of-range forbidden cuts are malformed input, exit 2.
+        for bad in ("0", "4", "-1", ""):
+            self.assert_exit2("--ctx-len", "1", "--forbidden-cuts", bad)
+
+    # --- planner repair bug: >4096 inventory states falls into monotone-capacity greedy ---
+    def test_inventory_over_limit_still_finds_nonseparable_feasible_split(self):
+        # 15 single-layer stages: layer 7 needs 71B (weight63+KV8), others 61B.
+        # Fleet: 2x 100B LARGE + 13x 65B fast donors. Feasible witness:
+        # LARGE for layer 7 and one small layer, 13 small donors for the rest.
+        # But 13 tracked donors * LARGE pushes inventory states past 4096, and the
+        # descending/ascending-capacity fallback cannot put LARGE in the middle.
+        weights = [53] * 15
+        weights[7] = 63
+        config = dict(num_hidden_layers=15, hidden_size=2, vocab_size=4,
+                      num_attention_heads=1, intermediate_size=4, torch_dtype="bfloat16")
+        names = {f"model.layers.{i}.mlp.up_proj.weight": weights[i] for i in range(15)}
+        index = {"weight_map": dict.fromkeys(names, "m.safetensors"), "tensor_bytes": names}
+        classes = [dict(class_name="LARGE", count=2, memory_bytes=100,
+                        usable_memory_bytes=100, mem_bw_gbps=2000.0)]
+        for i in range(13):
+            classes.append(dict(class_name=f"SMALL_{i}", count=1, memory_bytes=65,
+                                usable_memory_bytes=65, mem_bw_gbps=1000.0 + i))
+        self.write(config=config, index=index, fleet={"classes": classes})
+
+        # Sanity: the witness plan is byte-feasible on every stage.
+        slot_caps = [100, 100] + [65] * 13
+        reqs = [w + 8 for w in weights]
+        witness_pairs = [(0, 100), (7, 100)] + [(i, 65) for i in range(15) if i not in (0, 7)]
+        for (layer, cap), req in zip(witness_pairs, [reqs[layer] for layer, _ in witness_pairs]):
+            self.assertLessEqual(req, cap)
+
+        run = self.run_cli("--ctx-len", "1", timeout=10)
+        if run.returncode == 1:
+            self.fail("planner reported infeasible despite byte-feasible witness plan: "
+                      + run.stderr.strip())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout)
+        self.assertEqual(out["stage_count"], 15)
+        self.assertTrue(all(s["headroom_bytes"] >= 0 for s in out["stages"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
