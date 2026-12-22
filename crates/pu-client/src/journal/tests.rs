@@ -38,6 +38,43 @@ fn private_exclusive_regular_file_only() {
 }
 
 #[test]
+fn writer_releases_lock_even_with_pending_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let journal = create(&path);
+    // A concurrent spawn holds another reference to the open file description
+    // between fork and exec, even with O_CLOEXEC. Hold that window open.
+    let inherited = journal.file.try_clone().unwrap();
+    assert!(matches!(CommitJournal::recover(&path), Err(IO)));
+    drop(journal);
+    let resumed = CommitJournal::recover(&path).unwrap();
+    drop(inherited);
+    assert!(matches!(CommitJournal::recover(&path), Err(IO)));
+    drop(resumed);
+    CommitJournal::recover(&path).unwrap();
+}
+
+#[test]
+fn immediate_recovery_during_parallel_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    drop(create(&path));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..64 {
+                assert!(std::process::Command::new("true")
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+        });
+        for _ in 0..512 {
+            CommitJournal::recover(&path).unwrap();
+        }
+    });
+}
+
+#[test]
 fn active_writer_rejects_external_append_truncation_link_or_mode_change() {
     for fault in ["append", "truncate", "link", "chmod"] {
         let dir = tempfile::tempdir().unwrap();
@@ -97,6 +134,32 @@ fn active_writer_rejects_same_length_external_rewrite() {
     assert_eq!(journal.commit(7, &[[1; 32]; 2]), Err(IO));
     assert!(journal.snapshot().generated_tokens().is_empty());
     assert!(fs::read(&path).unwrap() == bytes);
+}
+
+#[test]
+fn recovered_writer_rejects_a_different_valid_chain_before_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let other = dir.path().join("other");
+    for file in [&path, &other] {
+        let mut journal = create(file);
+        journal.commit(7, &[[4; 32]; 2]).unwrap();
+    }
+    let mut journal = CommitJournal::recover(&path).unwrap();
+    let replacement = fs::read(&other).unwrap();
+    let file = File::options().write(true).open(&path).unwrap();
+    let original = file.metadata().unwrap();
+    assert_eq!(replacement.len() as u64, original.len());
+    (&file).write_all(&replacement).unwrap();
+    file.set_modified(original.modified().unwrap()).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(journal.rotate(Some([6; 32])), Err(IO));
+    assert_eq!(journal.snapshot().generation, 0);
+    assert!(journal.snapshot().banned_peers.is_empty());
+    assert!(fs::read(&path).unwrap() == replacement);
+    drop(journal);
+    // Both chains are well-formed. Only one was sealed by this writer.
+    CommitJournal::recover(&path).unwrap();
 }
 
 #[test]

@@ -173,20 +173,33 @@ fn verified_layer(
     replay_anchor: Option<[u8; 32]>,
     accept: impl FnOnce(&Cut),
 ) -> Rpc<()> {
-    primary.evidence(MsgType::ForwardResp, expected, |left| {
-        if !boundary.accepts(left.cut, expected.meta.seq_pos) {
-            return Err(Fault::Peer(left.peer));
+    let validate = |e: &StepEvidence<'_>| {
+        if !boundary.accepts(e.cut, expected.meta.seq_pos)
+            || replay_anchor.is_some_and(|anchor| anchor != e.cut.kv_anchor)
+            || expected.expired()
+        {
+            return Err(Fault::Peer(e.peer));
         }
+        Ok(())
+    };
+    primary.evidence(MsgType::ForwardResp, expected, |left| {
+        validate(&left)?;
         audit.evidence(MsgType::VerifyResp, expected, |right| {
-            // A malformed audit response implicates its own authenticated
-            // stream, not the primary. Do not exhaust honest primaries on it.
-            if !boundary.accepts(right.cut, expected.meta.seq_pos) || expected.expired() {
-                return Err(Fault::Peer(right.peer));
+            validate(&right)?;
+            if ExactVerifier::verify(&left, &right) != Ok(VerifyVerdict::Match) {
+                // pu-verify checks digest equality before numeric validity. On
+                // disagreement only, isolate each sender's layout and finite
+                // value checks. Self-comparison can reject, never authorize.
+                for evidence in [&left, &right] {
+                    if ExactVerifier::verify(evidence, evidence) != Ok(VerifyVerdict::Match) {
+                        return Err(Fault::Peer(evidence.peer));
+                    }
+                }
+                // Two individually valid but different results: replace the
+                // primary under the exact-replay policy.
+                return Err(Fault::Peer(left.peer));
             }
-            if ExactVerifier::verify(&left, &right) != Ok(VerifyVerdict::Match)
-                || replay_anchor.is_some_and(|anchor| anchor != left.cut.kv_anchor)
-                || expected.expired()
-            {
+            if expected.expired() {
                 return Err(Fault::Peer(left.peer));
             }
             accept(left.cut);

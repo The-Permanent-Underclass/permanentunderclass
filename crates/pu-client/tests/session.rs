@@ -122,6 +122,10 @@ fn run(mut farm: Farm, fault: &str) -> Run {
         assert!(farm.trace(FINAL).lines().any(|l| l == "cancel 0"));
         let spare = farm.trace(SPARE);
         assert!(spare.starts_with("reserve 1\n"));
+        if fault == "replace_audit" {
+            assert!(farm.trace(MIDDLE).contains("reserve 1\nrow 1 0\n"));
+            assert!(!farm.trace(MIDDLE + 1).contains("reserve 1"));
+        }
         let rows: Vec<_> = spare
             .lines()
             .filter_map(|l| l.strip_prefix("row 1 "))
@@ -178,7 +182,39 @@ fn one_bit_activation_fault() {
 }
 #[test]
 fn malformed_audit_replaces_the_verifier_not_the_primary() {
-    assert!(run(Farm::new("", "replace_audit", false), "replace_audit") == *control());
+    assert!(run(Farm::faulty_auditor("wrong_position"), "replace_audit") == *control());
+}
+#[test]
+fn repeated_nonfinite_audit_cannot_evict_healthy_primaries() {
+    assert!(run(Farm::faulty_auditor("nan"), "replace_audit") == *control());
+}
+
+#[test]
+fn replay_anchor_identifies_audit_fork_on_restart() {
+    let baseline = control();
+    let farm = Farm::faulty_auditor("fork");
+    let plan = farm.plan();
+    let auditor = plan.stages[1].verifier.peer_id();
+    let mut session = plan.start(farm.journal(), PROMPT, SEED).unwrap();
+    for i in 0..STEPS {
+        if PROMPT.len() + i == FAULT_POSITION as usize {
+            drop(session);
+            let journal = CommitJournal::recover(farm.journal()).unwrap();
+            session = farm.plan().resume(journal).unwrap();
+        }
+        assert!(session.reveal_token().unwrap() == baseline.ids[i]);
+        assert!(session.snapshot().kv_anchors == baseline.anchors[i]);
+    }
+    drop(session);
+    let journal = CommitJournal::recover(farm.journal()).unwrap();
+    let saved = journal.snapshot();
+    assert_eq!(saved.generation, 2);
+    assert!(saved.banned_peers == [auditor]);
+    assert!(saved.generated_tokens() == baseline.ids);
+    assert!(saved.kv_anchors == *baseline.anchors.last().unwrap());
+    assert!(farm.trace(MIDDLE).contains("reserve 2\nrow 2 0\n"));
+    assert!(farm.trace(SPARE).starts_with("reserve 2\nrow 2 0\n"));
+    assert!(!farm.trace(MIDDLE + 1).contains("reserve 2"));
 }
 #[test]
 fn stale_after_eviction() {
@@ -375,6 +411,43 @@ fn rotated_journal_aborts_before_reveal_and_resumes_at_last_commit() {
     }
     assert!(ids == control().ids);
     assert!(farm.trace(FINAL).contains("cancel 0"));
+}
+
+#[test]
+fn preserved_mtime_rewrite_blocks_append_and_reveal() {
+    use std::os::unix::fs::FileExt;
+
+    let farm = Farm::new("", "", false);
+    let path = farm.journal();
+    let mut session = farm.plan().start(&path, PROMPT, SEED).unwrap();
+    session.reveal_token().unwrap();
+    let prefix = session.snapshot().committed_prefix.clone();
+    let anchors = session.snapshot().kv_anchors.clone();
+    let sampler = session.snapshot().sampler_state;
+    let mut damaged = fs::read(&path).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    damaged[12] ^= 1;
+    file.write_all_at(&damaged[12..13], 12).unwrap();
+    file.set_modified(mtime).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), mtime);
+    assert!(matches!(
+        session.reveal_token(),
+        Err(ClientError::JournalIo)
+    ));
+    assert_eq!(session.state(), SessionState::Aborted);
+    assert!(session.snapshot().committed_prefix == prefix);
+    assert!(
+        session.snapshot().kv_anchors == anchors && session.snapshot().sampler_state == sampler
+    );
+    drop(session);
+    assert!(fs::read(&path).unwrap() == damaged);
+    assert!(matches!(
+        CommitJournal::recover(&path),
+        Err(ClientError::CorruptJournal)
+    ));
+    assert!(fs::read(&path).unwrap() == damaged);
 }
 
 #[test]

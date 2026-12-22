@@ -7,7 +7,7 @@ use pu_net::PeerId;
 use rustix::fs::{fstat, open, openat, statat, AtFlags, FileType, Mode, OFlags, Stat};
 use std::{
     fs::File,
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -41,6 +41,8 @@ pub struct CommitJournal {
     file: File,
     binding: Binding,
     chain: [u8; 32],
+    // Includes every byte of each validated record, including its trailer.
+    seal: blake3::Hasher,
     state: Snapshot,
     poisoned: bool,
 }
@@ -51,8 +53,17 @@ pub struct CommitJournal {
 // descriptor would still work after a rename or substitution of a parent.
 struct Binding {
     path: PathBuf,
+    locked: File,
     opened: Stat,
     offset: u64,
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        // close alone releases flock only on the last reference. A concurrent
+        // spawn can still hold the description until exec closes CLOEXEC fds.
+        let _ = self.locked.unlock();
+    }
 }
 
 impl Binding {
@@ -78,6 +89,22 @@ impl Binding {
             return Err(IO);
         }
         Ok(())
+    }
+
+    // Timestamps and size can be restored by an uncooperative writer. Read
+    // exactly the sealed extent, not an unbounded stream or just the last hash.
+    fn verify(&self, seal: &blake3::Hasher) -> Result<()> {
+        self.check()?;
+        let mut reader = &self.locked;
+        reader.rewind().map_err(|_| IO)?;
+        let mut actual = blake3::Hasher::new();
+        actual
+            .update_reader(reader.take(self.offset))
+            .map_err(|_| IO)?;
+        if actual.finalize() != seal.finalize() {
+            return Err(IO);
+        }
+        self.check()
     }
 
     fn after_write(&mut self, offset: u64) -> Result<()> {
@@ -121,7 +148,14 @@ fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
     }
     let name = path.file_name().ok_or(IO)?;
     let file = File::from(openat(&dir, name, flags, Mode::from_raw_mode(0o600)).map_err(|_| IO)?);
-    file.try_lock().map_err(|_| IO)?;
+    file.try_lock().map_err(|_error| {
+        #[cfg(test)]
+        eprintln!(
+            "journal: try_lock {:?}",
+            std::io::Error::from(_error).kind()
+        );
+        IO
+    })?;
     let opened = fstat(&file).map_err(|_| IO)?;
     if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
         || (create && opened.st_size != 0)
@@ -130,6 +164,7 @@ fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
     }
     let binding = Binding {
         path: path.to_owned(),
+        locked: file,
         offset: u64::try_from(opened.st_size).map_err(|_| IO)?,
         opened,
     };
@@ -137,7 +172,10 @@ fn secure_open(path: &Path, create: bool) -> Result<(File, Binding)> {
     if create {
         dir.sync_all().map_err(|_| IO)?;
     }
-    Ok((file, binding))
+    // The append handle shares the lock. O_APPEND makes writes independent
+    // of the position left by recovery or prefix verification.
+    let writer = binding.locked.try_clone().map_err(|_| IO)?;
+    Ok((writer, binding))
 }
 
 fn digest(previous: &[u8; 32], record: &[u8]) -> [u8; 32] {
@@ -256,6 +294,7 @@ impl CommitJournal {
             file,
             binding,
             chain: [0; 32],
+            seal: blake3::Hasher::new(),
             state,
             poisoned: false,
         };
@@ -269,6 +308,7 @@ impl CommitJournal {
         let size = binding.offset;
         let mut offset = 0;
         let mut chain = [0; 32];
+        let mut seal = blake3::Hasher::new();
         let mut state: Option<Snapshot> = None;
         while size - offset >= HEADER as u64 {
             let mut header = [0; HEADER];
@@ -322,6 +362,7 @@ impl CommitJournal {
             } else {
                 state = Some(Snapshot::genesis(body)?);
             }
+            seal.update(&record);
             offset += total as u64;
         }
         let state = state.ok_or(CORRUPT)?;
@@ -332,11 +373,12 @@ impl CommitJournal {
         }
         // Also seal a complete record left in the page cache by a crashed writer.
         file.sync_all().map_err(|_| IO)?;
-        binding.check()?;
+        binding.verify(&seal)?;
         Ok(Self {
             file,
             binding,
             chain,
+            seal,
             state,
             poisoned: false,
         })
@@ -356,13 +398,15 @@ impl CommitJournal {
         let next = digest(&self.chain, &record);
         record.extend(next);
         self.poisoned = true;
-        self.binding.check()?;
+        self.binding.verify(&self.seal)?;
         self.file
             .write_all(&record)
             .and_then(|_| self.file.sync_all())
             .map_err(|_| IO)?;
         self.binding
             .after_write(self.binding.offset + record.len() as u64)?;
+        self.seal.update(&record);
+        self.binding.verify(&self.seal)?;
         self.chain = next;
         self.poisoned = false;
         Ok(())

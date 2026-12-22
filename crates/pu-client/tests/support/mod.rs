@@ -118,6 +118,9 @@ pub fn worker() {
                     if inject && fault == "tamper" {
                         outputs[0].hidden_states.data[0] ^= 1;
                     }
+                    if fault == "nan" && meta.seq_pos == FAULT_POSITION {
+                        outputs[0].hidden_states.data[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+                    }
                     if inject && fault == "wrong_position" {
                         outputs[0].position_ids.data[0] ^= 1;
                     }
@@ -200,6 +203,15 @@ pub struct Farm {
 }
 impl Farm {
     pub fn new(middle: &str, spare: &str, live: bool) -> Self {
+        let audit = if spare == "fork" { "fork" } else { "" };
+        Self::with_faults(middle, audit, spare, live)
+    }
+
+    pub fn faulty_auditor(fault: &str) -> Self {
+        Self::with_faults("", fault, "replace_audit", false)
+    }
+
+    fn with_faults(middle: &str, audit: &str, spare: &str, live: bool) -> Self {
         let mut proxy = (!live).then(Proxy::new);
         let (socks, control, port) = if let Some(ref p) = proxy {
             let (s, c) = p.endpoints();
@@ -247,10 +259,7 @@ impl Farm {
                         match i {
                             MIDDLE => middle,
                             SPARE => spare,
-                            audit if audit == MIDDLE + 1 && spare == "fork" => "fork",
-                            audit if audit == MIDDLE + 1 && spare == "replace_audit" => {
-                                "wrong_position"
-                            }
+                            index if index == MIDDLE + 1 => audit,
                             _ => "",
                         },
                     )
