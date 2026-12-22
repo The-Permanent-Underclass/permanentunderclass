@@ -2,12 +2,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
 
 use pu_shards::{
     compute_merkle_root, encode_chunks_index, hash_chunk_leaf, load_manifest_file,
     parse_safetensors_header, reassemble_model, split_model, validate_safe_rel_path,
-    verify_manifest_file, verify_stage_range, write_safetensors_from_slices, LayerRange,
-    ModelManifest, ShardError, ShardKind, SplitOptions, TensorDtype, MAX_SAFETENSORS_HEADER_BYTES,
+    verify_manifest_file, verify_shard_entry, verify_stage_range, write_safetensors_from_slices,
+    LayerRange, ModelManifest, ShardError, ShardKind, SplitOptions, TensorDtype, MAX_CHUNK_SIZE,
+    MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_MODEL_LAYERS,
+    MAX_SAFETENSORS_HEADER_BYTES,
 };
 use tempfile::tempdir;
 
@@ -32,11 +35,18 @@ fn make_small_model(dir: &Path) {
     let mut tensors = BTreeMap::new();
     let mut add = |name: &str, dtype: TensorDtype, shape: Vec<u64>, fill: u8| {
         let len = dtype.checked_byte_len(&shape).unwrap() as usize;
-        let data: Vec<u8> = (0..len).map(|i| fill.wrapping_add((i % 251) as u8)).collect();
+        let data: Vec<u8> = (0..len)
+            .map(|i| fill.wrapping_add((i % 251) as u8))
+            .collect();
         tensors.insert(name.to_string(), (dtype, shape, data));
     };
 
-    add("model.embed_tokens.weight", TensorDtype::F32, vec![32, 16], 1);
+    add(
+        "model.embed_tokens.weight",
+        TensorDtype::F32,
+        vec![32, 16],
+        1,
+    );
     add("model.norm.weight", TensorDtype::F32, vec![16], 2);
     add("lm_head.weight", TensorDtype::F32, vec![32, 16], 3);
 
@@ -66,7 +76,10 @@ fn split_fixture(chunk_size: u32) -> (tempfile::TempDir, std::path::PathBuf, Mod
     fs::create_dir_all(&hf_dir).unwrap();
     make_small_model(&hf_dir);
 
-    let ranges = vec![LayerRange::new(0, 2).unwrap(), LayerRange::new(2, 4).unwrap()];
+    let ranges = vec![
+        LayerRange::new(0, 2).unwrap(),
+        LayerRange::new(2, 4).unwrap(),
+    ];
     let mut opts = SplitOptions::new(&hf_dir, &out_dir, ranges);
     opts.chunk_size = chunk_size;
     opts.model_id = Some("s2-test-model".to_string());
@@ -175,7 +188,10 @@ fn s2_missing_required_tensor_fails_even_with_recomputed_hash() {
         }
         let s = (hdr.data_start + desc.data_offsets.0) as usize;
         let e = (hdr.data_start + desc.data_offsets.1) as usize;
-        reduced.insert(name.clone(), (desc.dtype, desc.shape.clone(), raw[s..e].to_vec()));
+        reduced.insert(
+            name.clone(),
+            (desc.dtype, desc.shape.clone(), raw[s..e].to_vec()),
+        );
     }
     write_safetensors_from_slices(&shard_path, &reduced, &BTreeMap::new()).unwrap();
 
@@ -324,7 +340,10 @@ fn s2_path_traversal_and_unsafe_manifest_paths_rejected_before_open() {
 
     for bad in malicious_paths {
         assert!(
-            matches!(validate_safe_rel_path(bad), Err(ShardError::UnsafePath { .. })),
+            matches!(
+                validate_safe_rel_path(bad),
+                Err(ShardError::UnsafePath { .. })
+            ),
             "validate_safe_rel_path must reject {bad:?}"
         );
     }
@@ -462,7 +481,10 @@ fn s2_symlink_attacks_rejected_immediately() {
         let opts = SplitOptions::new(
             &hf_dir,
             &out_dir,
-            vec![LayerRange::new(0, 2).unwrap(), LayerRange::new(2, 4).unwrap()],
+            vec![
+                LayerRange::new(0, 2).unwrap(),
+                LayerRange::new(2, 4).unwrap(),
+            ],
         );
         let err = split_model(&opts).unwrap_err();
         assert!(matches!(err, ShardError::SymlinkNotAllowed(_)));
@@ -528,7 +550,9 @@ fn s2_hostile_safetensors_headers_rejected_before_allocation() {
 
     // 1. Oversize header length (MAX + 1 and u64::MAX) rejected before allocation
     for claimed_len in [MAX_SAFETENSORS_HEADER_BYTES + 1, u64::MAX] {
-        let p = tmp.path().join(format!("oversize_{claimed_len}.safetensors"));
+        let p = tmp
+            .path()
+            .join(format!("oversize_{claimed_len}.safetensors"));
         let mut f = File::create(&p).unwrap();
         f.write_all(&claimed_len.to_le_bytes()).unwrap();
         f.write_all(b"{}").unwrap();
@@ -600,15 +624,27 @@ fn s2_invalid_layer_ranges_and_unclassified_tensors_rejected() {
     make_small_model(&hf_dir);
 
     let bad_range_sets = [
-        vec![],                                                           // empty
-        vec![LayerRange { start: 0, end: 1 }, LayerRange { start: 2, end: 4 }], // gap
-        vec![LayerRange { start: 0, end: 3 }, LayerRange { start: 2, end: 4 }], // overlap
-        vec![LayerRange { start: 1, end: 4 }],                            // missing start 0
-        vec![LayerRange { start: 0, end: 3 }],                            // missing tail
-        vec![LayerRange { start: 2, end: 4 }, LayerRange { start: 0, end: 2 }], // out of order
-        vec![LayerRange { start: 0, end: 2 }, LayerRange { start: 2, end: 5 }], // exceeds num_layers
-        vec![LayerRange { start: 2, end: 2 }],                            // empty span
-        vec![LayerRange { start: 3, end: 1 }],                            // reversed span
+        vec![], // empty
+        vec![
+            LayerRange { start: 0, end: 1 },
+            LayerRange { start: 2, end: 4 },
+        ], // gap
+        vec![
+            LayerRange { start: 0, end: 3 },
+            LayerRange { start: 2, end: 4 },
+        ], // overlap
+        vec![LayerRange { start: 1, end: 4 }], // missing start 0
+        vec![LayerRange { start: 0, end: 3 }], // missing tail
+        vec![
+            LayerRange { start: 2, end: 4 },
+            LayerRange { start: 0, end: 2 },
+        ], // out of order
+        vec![
+            LayerRange { start: 0, end: 2 },
+            LayerRange { start: 2, end: 5 },
+        ], // exceeds num_layers
+        vec![LayerRange { start: 2, end: 2 }], // empty span
+        vec![LayerRange { start: 3, end: 1 }], // reversed span
     ];
 
     for (i, ranges) in bad_range_sets.into_iter().enumerate() {
@@ -632,7 +668,10 @@ fn s2_invalid_layer_ranges_and_unclassified_tensors_rejected() {
     for (name, desc) in &hdr.tensors {
         let s = (hdr.data_start + desc.data_offsets.0) as usize;
         let e = (hdr.data_start + desc.data_offsets.1) as usize;
-        tensors.insert(name.clone(), (desc.dtype, desc.shape.clone(), raw[s..e].to_vec()));
+        tensors.insert(
+            name.clone(),
+            (desc.dtype, desc.shape.clone(), raw[s..e].to_vec()),
+        );
     }
     tensors.insert(
         "mystery.unknown.weight".to_string(),
@@ -648,7 +687,10 @@ fn s2_invalid_layer_ranges_and_unclassified_tensors_rejected() {
     let opts = SplitOptions::new(
         &hf_unclassified,
         tmp.path().join("out_unclassified"),
-        vec![LayerRange::new(0, 2).unwrap(), LayerRange::new(2, 4).unwrap()],
+        vec![
+            LayerRange::new(0, 2).unwrap(),
+            LayerRange::new(2, 4).unwrap(),
+        ],
     );
     let err = split_model(&opts).unwrap_err();
     assert!(matches!(err, ShardError::UnclassifiedTensor(_)));
@@ -660,4 +702,592 @@ fn s2_invalid_layer_ranges_and_unclassified_tensors_rejected() {
         load_manifest_file(&bad_manifest),
         Err(ShardError::Json { .. })
     ));
+}
+
+#[test]
+fn s2_swapped_layer_ranges_incomplete_layers_and_contradictory_metadata_rejected() {
+    // 1. Swapping layer_range labels between two valid shards without modifying any shard bytes
+    //    or hashes must fail full verify, stage verify, AND direct verify_shard_entry.
+    {
+        let (_tmp, store_dir, mut manifest) = split_fixture(512);
+        let manifest_path = store_dir.join("manifest.json");
+        let layer_indices: Vec<usize> = manifest
+            .shards
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == ShardKind::LayerRange)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(layer_indices.len(), 2);
+        let r0 = manifest.shards[layer_indices[0]].layer_range;
+        let r1 = manifest.shards[layer_indices[1]].layer_range;
+        manifest.shards[layer_indices[0]].layer_range = r1;
+        manifest.shards[layer_indices[1]].layer_range = r0;
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+        assert!(matches!(
+            verify_stage_range(&manifest_path, LayerRange::new(0, 2).unwrap()),
+            Err(ShardError::ManifestValidation(_))
+        ));
+        assert!(matches!(
+            verify_shard_entry(&store_dir, &manifest, &manifest.shards[layer_indices[0]]),
+            Err(ShardError::ManifestValidation(_))
+        ));
+    }
+
+    // 2. Contradictory metadata (zeroed per_layer_bytes, empty per_layer_stats, invalid dtype,
+    //    mismatched shared_tensors) must be rejected before accepting a manifest.
+    {
+        let (_tmp, store_dir, base) = split_fixture(512);
+        let manifest_path = store_dir.join("manifest.json");
+
+        // Zeroed per_layer_bytes
+        let mut m = base.clone();
+        m.per_layer_bytes = vec![0; m.num_layers as usize];
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+
+        // Empty per_layer_stats
+        let mut m = base.clone();
+        m.per_layer_stats.clear();
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+
+        // Invalid model dtype
+        let mut m = base.clone();
+        m.dtype = "NOT_A_REAL_DTYPE".to_string();
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+
+        // Mismatched shared_tensors boundary summary
+        let mut m = base;
+        m.shared_tensors.embed.clear();
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+    }
+
+    // 3. Incomplete source model (2 layers configured, only layer 0 present) rejected during split.
+    {
+        let tmp = tempdir().unwrap();
+        let hf_dir = tmp.path().join("incomplete_hf");
+        let out_dir = tmp.path().join("incomplete_out");
+        fs::create_dir_all(&hf_dir).unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0u8; 256]),
+        );
+        write_safetensors_from_slices(
+            &hf_dir.join("model.safetensors"),
+            &tensors,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let opts = SplitOptions::new(&hf_dir, &out_dir, vec![LayerRange::new(0, 2).unwrap()]);
+        let err = split_model(&opts).unwrap_err();
+        assert!(
+            matches!(err, ShardError::InvalidConfig(_)),
+            "expected InvalidConfig for missing layer 1 tensors, got: {err}"
+        );
+        assert!(!out_dir.exists());
+    }
+}
+
+#[test]
+fn s2_bounded_resource_checks_reject_oversize_index_metadata_and_layer_counts() {
+    // 1. Huge sparse chunks.idx (2 GiB when 32 B expected) rejected BEFORE reading/allocation.
+    {
+        let (_tmp, store_dir, manifest) = split_fixture(1_048_576);
+        let manifest_path = store_dir.join("manifest.json");
+        let idx_path = store_dir.join(&manifest.shards[0].chunks_index_path);
+        let expected_idx_bytes = u64::from(manifest.shards[0].n_chunks) * 32;
+        let sparse_len = 2 * 1024 * 1024 * 1024u64; // 2 GiB sparse file
+        let f = File::create(&idx_path).unwrap();
+        f.set_len(sparse_len).unwrap();
+        drop(f);
+
+        let err = verify_manifest_file(&manifest_path).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShardError::ChunksIndexMismatch {
+                    expected_bytes,
+                    actual_bytes,
+                    ..
+                } if expected_bytes == expected_idx_bytes && actual_bytes == sparse_len
+            ),
+            "expected ChunksIndexMismatch before reading 2 GiB sparse index, got: {err}"
+        );
+
+        // Also confirm CLI reports ChunksIndexMismatch cleanly (not OOM).
+        let bin = env!("CARGO_BIN_EXE_pu-shards");
+        let out = Command::new(bin)
+            .args(["verify", "--manifest", manifest_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("chunks index size mismatch"),
+            "unexpected CLI stderr: {stderr}"
+        );
+    }
+
+    // 2. Oversize sparse manifest.json, config.json, and model.safetensors.index.json rejected
+    //    BEFORE allocation with FileTooLarge.
+    {
+        let tmp = tempdir().unwrap();
+        let big_manifest = tmp.path().join("manifest.json");
+        File::create(&big_manifest)
+            .unwrap()
+            .set_len(MAX_MANIFEST_JSON_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            load_manifest_file(&big_manifest),
+            Err(ShardError::FileTooLarge { .. })
+        ));
+
+        let hf_cfg = tmp.path().join("hf_big_cfg");
+        fs::create_dir_all(&hf_cfg).unwrap();
+        File::create(hf_cfg.join("config.json"))
+            .unwrap()
+            .set_len(MAX_CONFIG_JSON_BYTES + 1)
+            .unwrap();
+        let opts = SplitOptions::new(
+            &hf_cfg,
+            tmp.path().join("out_big_cfg"),
+            vec![LayerRange::new(0, 1).unwrap()],
+        );
+        assert!(matches!(
+            split_model(&opts),
+            Err(ShardError::FileTooLarge { .. })
+        ));
+
+        let hf_idx = tmp.path().join("hf_big_idx");
+        fs::create_dir_all(&hf_idx).unwrap();
+        make_small_model(&hf_idx);
+        File::create(hf_idx.join("model.safetensors.index.json"))
+            .unwrap()
+            .set_len(MAX_INDEX_JSON_BYTES + 1)
+            .unwrap();
+        let opts = SplitOptions::new(
+            &hf_idx,
+            tmp.path().join("out_big_idx"),
+            vec![LayerRange::new(0, 4).unwrap()],
+        );
+        assert!(matches!(
+            split_model(&opts),
+            Err(ShardError::FileTooLarge { .. })
+        ));
+    }
+
+    // 3. Unbounded num_hidden_layers (> MAX_MODEL_LAYERS) rejected BEFORE vector allocation.
+    {
+        let tmp = tempdir().unwrap();
+        for bad_layers in [MAX_MODEL_LAYERS + 1, u32::MAX] {
+            let hf_dir = tmp.path().join(format!("hf_layers_{bad_layers}"));
+            fs::create_dir_all(&hf_dir).unwrap();
+            let config = serde_json::json!({
+                "model_type": "llama",
+                "num_hidden_layers": bad_layers,
+                "hidden_size": 16,
+                "vocab_size": 32
+            });
+            fs::write(
+                hf_dir.join("config.json"),
+                serde_json::to_vec_pretty(&config).unwrap(),
+            )
+            .unwrap();
+            let opts = SplitOptions::new(
+                &hf_dir,
+                tmp.path().join(format!("out_layers_{bad_layers}")),
+                vec![LayerRange::new(0, bad_layers).unwrap()],
+            );
+            assert!(matches!(
+                split_model(&opts),
+                Err(ShardError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    // 4. Direct public verify_shard_entry validates chunk_size fail-closed.
+    {
+        let (_tmp, store_dir, mut manifest) = split_fixture(512);
+        let shard = manifest.shards[0].clone();
+        for bad_chunk_size in [0u32, MAX_CHUNK_SIZE + 1] {
+            manifest.chunk_size = bad_chunk_size;
+            assert!(matches!(
+                verify_shard_entry(&store_dir, &manifest, &shard),
+                Err(ShardError::InvalidChunkSize { .. })
+            ));
+        }
+    }
+
+    // 5. Exact official safetensors 0.6.2 header limit (100,000,000 bytes, not 104,857,600).
+    {
+        assert_eq!(MAX_SAFETENSORS_HEADER_BYTES, 100_000_000);
+        let tmp = tempdir().unwrap();
+        let p = tmp.path().join("over_100mb.safetensors");
+        let mut f = File::create(&p).unwrap();
+        f.write_all(&100_000_001u64.to_le_bytes()).unwrap();
+        f.write_all(b"{}").unwrap();
+        let mut rf = File::open(&p).unwrap();
+        assert!(matches!(
+            parse_safetensors_header(&mut rf, &p),
+            Err(ShardError::HeaderTooLarge {
+                size: 100_000_001,
+                max: 100_000_000
+            })
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn s2_symlink_ancestor_directories_rejected_for_input_store_and_output() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let real_root = tmp.path().join("real");
+    let alias_root = tmp.path().join("alias");
+    let hf_dir = real_root.join("hf");
+    let store_dir = real_root.join("store");
+    fs::create_dir_all(&hf_dir).unwrap();
+    make_small_model(&hf_dir);
+    symlink(&real_root, &alias_root).unwrap();
+
+    // Create a valid store under real_root/store.
+    let ranges = vec![
+        LayerRange::new(0, 2).unwrap(),
+        LayerRange::new(2, 4).unwrap(),
+    ];
+    let opts = SplitOptions::new(&hf_dir, &store_dir, ranges.clone());
+    split_model(&opts).unwrap();
+
+    // 1. Verification & reassembly through symlinked ancestor `alias/store/manifest.json` must fail.
+    let alias_manifest = alias_root.join("store/manifest.json");
+    assert!(matches!(
+        verify_manifest_file(&alias_manifest),
+        Err(ShardError::SymlinkNotAllowed(_))
+    ));
+    assert!(matches!(
+        verify_stage_range(&alias_manifest, LayerRange::new(0, 2).unwrap()),
+        Err(ShardError::SymlinkNotAllowed(_))
+    ));
+    let reassemble_target = tmp.path().join("never_written.safetensors");
+    assert!(matches!(
+        reassemble_model(&alias_manifest, &reassemble_target),
+        Err(ShardError::SymlinkNotAllowed(_))
+    ));
+    assert!(!reassemble_target.exists());
+
+    // 2. Splitting to `alias/other-store` must reject with SymlinkNotAllowed and write NOTHING in `real/`.
+    let alias_out = alias_root.join("other-store");
+    let err = split_model(&SplitOptions::new(&hf_dir, &alias_out, ranges.clone())).unwrap_err();
+    assert!(
+        matches!(err, ShardError::SymlinkNotAllowed(_)),
+        "expected SymlinkNotAllowed for symlinked output ancestor, got: {err}"
+    );
+    assert!(
+        !real_root.join("other-store").exists(),
+        "split through symlink ancestor must not create directories in linked tree"
+    );
+
+    // 3. Reassembling to `alias/nested/out.safetensors` must reject and create NOTHING in `real/`.
+    let alias_reassemble_out = alias_root.join("nested/out.safetensors");
+    let err =
+        reassemble_model(&store_dir.join("manifest.json"), &alias_reassemble_out).unwrap_err();
+    assert!(matches!(err, ShardError::SymlinkNotAllowed(_)));
+    assert!(!real_root.join("nested").exists());
+
+    // 4. Splitting from `alias/hf` (symlinked input ancestor) must reject.
+    let err = split_model(&SplitOptions::new(
+        alias_root.join("hf"),
+        tmp.path().join("out_from_alias_input"),
+        ranges.clone(),
+    ))
+    .unwrap_err();
+    assert!(matches!(err, ShardError::SymlinkNotAllowed(_)));
+    assert!(!tmp.path().join("out_from_alias_input").exists());
+
+    // 5. CLI verification and split through relative symlink paths must also fail with zero writes.
+    let bin = env!("CARGO_BIN_EXE_pu-shards");
+    let cli_verify = Command::new(bin)
+        .current_dir(tmp.path())
+        .args(["verify", "--manifest", "alias/store/manifest.json"])
+        .output()
+        .unwrap();
+    assert!(!cli_verify.status.success());
+
+    let cli_split = Command::new(bin)
+        .current_dir(tmp.path())
+        .args([
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            "alias/cli-other-store",
+            "--ranges",
+            "0-2,2-4",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_split.status.success());
+    assert!(!real_root.join("cli-other-store").exists());
+
+    // 6. Broken symlink `model.safetensors.index.json` inside input dir must fail (never fall through).
+    let broken_hf = tmp.path().join("broken_idx_hf");
+    fs::create_dir_all(&broken_hf).unwrap();
+    make_small_model(&broken_hf);
+    symlink(
+        tmp.path().join("does_not_exist.json"),
+        broken_hf.join("model.safetensors.index.json"),
+    )
+    .unwrap();
+    let err = split_model(&SplitOptions::new(
+        &broken_hf,
+        tmp.path().join("broken_idx_out"),
+        ranges,
+    ))
+    .unwrap_err();
+    assert!(matches!(err, ShardError::SymlinkNotAllowed(_)));
+}
+
+#[test]
+fn s2_failed_or_repeat_split_preserves_existing_immutable_store_without_part_files() {
+    let tmp = tempdir().unwrap();
+    let hf_a = tmp.path().join("hf_a");
+    let hf_b_bad_kv = tmp.path().join("hf_b_bad_kv");
+    let hf_b_valid = tmp.path().join("hf_b_valid");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&hf_a).unwrap();
+    fs::create_dir_all(&hf_b_bad_kv).unwrap();
+    fs::create_dir_all(&hf_b_valid).unwrap();
+
+    make_small_model(&hf_a);
+    make_small_model(&hf_b_bad_kv);
+    make_small_model(&hf_b_valid);
+
+    // Mutate weights in hf_b_bad_kv and set KV heads/head_dim so kv_bytes exceeds u32::MAX.
+    let bad_cfg = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 4,
+        "hidden_size": 16,
+        "vocab_size": 32,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1_000_000,
+        "head_dim": 10_000,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_b_bad_kv.join("config.json"),
+        serde_json::to_vec_pretty(&bad_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let ranges = vec![
+        LayerRange::new(0, 2).unwrap(),
+        LayerRange::new(2, 4).unwrap(),
+    ];
+    let manifest_a = split_model(&SplitOptions::new(&hf_a, &store_dir, ranges.clone())).unwrap();
+
+    // Snapshot every published file in `store_dir`.
+    let manifest_path = store_dir.join("manifest.json");
+    let orig_manifest_bytes = fs::read(&manifest_path).unwrap();
+    let mut orig_files = BTreeMap::new();
+    for s in &manifest_a.shards {
+        orig_files.insert(
+            s.relative_path.clone(),
+            fs::read(store_dir.join(&s.relative_path)).unwrap(),
+        );
+        orig_files.insert(
+            s.chunks_index_path.clone(),
+            fs::read(store_dir.join(&s.chunks_index_path)).unwrap(),
+        );
+    }
+
+    // Attempt 1: split with unencodable KV size into the existing store -> must fail!
+    assert!(split_model(&SplitOptions::new(&hf_b_bad_kv, &store_dir, ranges.clone())).is_err());
+
+    // Attempt 2: split valid changed model into the existing store -> must refuse clobber!
+    let err = split_model(&SplitOptions::new(&hf_b_valid, &store_dir, ranges)).unwrap_err();
+    assert!(
+        matches!(err, ShardError::AlreadyExists(_)),
+        "expected AlreadyExists on repeat split into published store, got: {err}"
+    );
+
+    // Original manifest and every shard + index file must remain byte-identical and verifiable.
+    assert_eq!(fs::read(&manifest_path).unwrap(), orig_manifest_bytes);
+    for (rel, expected_bytes) in &orig_files {
+        assert_eq!(fs::read(store_dir.join(rel)).unwrap(), *expected_bytes);
+    }
+    verify_manifest_file(&manifest_path).unwrap();
+
+    // Zero `.part` files left behind in store or shards/.
+    for dir in [&store_dir, &store_dir.join("shards")] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with(".part"), "leftover .part file: {name}");
+        }
+    }
+}
+
+#[test]
+fn s2_duplicate_source_tensors_and_duplicate_json_keys_rejected() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Two referenced sharded files physically containing the same tensor name with conflicting bytes.
+    {
+        let hf_dir = tmp.path().join("dup_sharded_hf");
+        fs::create_dir_all(&hf_dir).unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut f1 = BTreeMap::new();
+        f1.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0xAAu8; 256]),
+        );
+        let mut f2 = BTreeMap::new();
+        // Conflicting duplicate of layer 0 tensor inside file 2!
+        f2.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0xBBu8; 256]),
+        );
+        f2.insert(
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0xCCu8; 256]),
+        );
+
+        write_safetensors_from_slices(&hf_dir.join("part1.safetensors"), &f1, &BTreeMap::new())
+            .unwrap();
+        write_safetensors_from_slices(&hf_dir.join("part2.safetensors"), &f2, &BTreeMap::new())
+            .unwrap();
+
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.layers.0.self_attn.q_proj.weight": "part1.safetensors",
+                "model.layers.1.self_attn.q_proj.weight": "part2.safetensors"
+            }
+        });
+        fs::write(
+            hf_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        let opts = SplitOptions::new(
+            &hf_dir,
+            tmp.path().join("dup_sharded_out"),
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let err = split_model(&opts).unwrap_err();
+        assert!(
+            matches!(err, ShardError::DuplicateTensor(_)),
+            "expected DuplicateTensor for conflicting physical tensor across files, got: {err}"
+        );
+    }
+
+    // 2. Duplicate tensor key inside a safetensors header JSON (both malformed-first and valid-first).
+    for (label, hdr_json) in [
+        (
+            "malformed first duplicate",
+            r#"{"model.layers.0.self_attn.q_proj.weight":{"dtype":"BAD"},"model.layers.0.self_attn.q_proj.weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+        ),
+        (
+            "valid duplicate tensor keys",
+            r#"{"model.layers.0.self_attn.q_proj.weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"model.layers.0.self_attn.q_proj.weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+        ),
+        (
+            "duplicate __metadata__ key",
+            r#"{"__metadata__":{"a":"1"},"__metadata__":{"b":"2"},"t":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+        ),
+        (
+            "duplicate key inside __metadata__",
+            r#"{"__metadata__":{"a":"1","a":"2"},"t":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+        ),
+    ] {
+        let p = tmp
+            .path()
+            .join(format!("{}.safetensors", label.replace(' ', "_")));
+        let mut f = File::create(&p).unwrap();
+        f.write_all(&(hdr_json.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(hdr_json.as_bytes()).unwrap();
+        f.write_all(&[0u8; 8]).unwrap();
+        drop(f);
+
+        let mut rf = File::open(&p).unwrap();
+        let res = parse_safetensors_header(&mut rf, &p);
+        assert!(
+            res.is_err(),
+            "expected error for duplicate JSON header key ({label}), got Ok"
+        );
+    }
+
+    // 3. Duplicate key inside `model.safetensors.index.json` `weight_map` rejected.
+    {
+        let hf_dir = tmp.path().join("dup_index_json_hf");
+        fs::create_dir_all(&hf_dir).unwrap();
+        make_small_model(&hf_dir);
+        let dup_index = r#"{"weight_map":{"model.layers.0.self_attn.q_proj.weight":"model.safetensors","model.layers.0.self_attn.q_proj.weight":"model.safetensors"}}"#;
+        fs::write(hf_dir.join("model.safetensors.index.json"), dup_index).unwrap();
+
+        let opts = SplitOptions::new(
+            &hf_dir,
+            tmp.path().join("dup_index_json_out"),
+            vec![LayerRange::new(0, 4).unwrap()],
+        );
+        assert!(split_model(&opts).is_err());
+    }
 }

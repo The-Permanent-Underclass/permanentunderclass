@@ -20,6 +20,10 @@ pub const MANIFEST_BINARY_VERSION_V1: u16 = 1;
 /// (`layer_start`, `layer_end`, `expert_id`).
 pub const NONE_U16: u16 = u16::MAX;
 
+/// Maximum supported transformer layer count representable in `ShardManifestV1`
+/// (`layer_end` is `u16` with `0xFFFF` reserved for `NONE_U16`).
+pub const MAX_MODEL_LAYERS: u32 = (NONE_U16 - 1) as u32;
+
 /// Bit flags for `ModelManifestV1::flags`.
 pub const MODEL_FLAG_IS_MOE: u16 = 1 << 0;
 pub const MODEL_FLAG_HAS_MLA: u16 = 1 << 1;
@@ -28,7 +32,9 @@ const MODEL_FLAGS_KNOWN_MASK: u16 =
     MODEL_FLAG_IS_MOE | MODEL_FLAG_HAS_MLA | MODEL_FLAG_TIED_EMBEDDINGS;
 
 /// Shard role discriminant matching `ShardKind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[repr(u16)]
 pub enum ShardKind {
     LayerRange = 0,
@@ -123,10 +129,11 @@ impl ModelManifestV1 {
                 self.flags
             )));
         }
-        if self.num_layers == 0 {
-            return Err(ShardError::BinaryCodec(
-                "ModelManifestV1 num_layers must be > 0".to_string(),
-            ));
+        if self.num_layers == 0 || self.num_layers > MAX_MODEL_LAYERS {
+            return Err(ShardError::BinaryCodec(format!(
+                "ModelManifestV1 num_layers {} must be in 1..={MAX_MODEL_LAYERS}",
+                self.num_layers
+            )));
         }
         if self.shard_count == 0 {
             return Err(ShardError::BinaryCodec(

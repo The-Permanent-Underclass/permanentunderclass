@@ -1,13 +1,16 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::binary_manifest::{
-    ModelManifestV1, ShardKind, ShardManifestV1, MANIFEST_BINARY_VERSION_V1, MODEL_FLAG_HAS_MLA,
-    MODEL_FLAG_IS_MOE, MODEL_FLAG_TIED_EMBEDDINGS, NONE_U16,
+    ModelManifestV1, ShardKind, ShardManifestV1, MANIFEST_BINARY_VERSION_V1, MAX_MODEL_LAYERS,
+    MODEL_FLAG_HAS_MLA, MODEL_FLAG_IS_MOE, MODEL_FLAG_TIED_EMBEDDINGS, NONE_U16,
 };
-use crate::classify::{validate_layer_ranges, LayerRange};
+use crate::classify::{
+    classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
+    TensorPlacement,
+};
 use crate::error::{Result, ShardError};
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
@@ -15,6 +18,12 @@ use crate::safetensors_io::TensorDtype;
 
 /// Current JSON manifest schema version.
 pub const MANIFEST_JSON_VERSION: u32 = 1;
+
+/// Maximum permitted `manifest.json` byte size (`100,000,000` bytes).
+pub const MAX_MANIFEST_JSON_BYTES: u64 = 100_000_000;
+
+/// Maximum permitted shard entries in a single manifest.
+pub const MAX_SHARDS: usize = 65_536;
 
 /// Expected tensor entry recorded in `manifest.json` for exact stage verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +113,185 @@ impl ShardEntry {
         }
         *hasher.finalize().as_bytes()
     }
+
+    /// Strictly validate this shard entry's paths, bounds, chunk count, root encoding,
+    /// tensor descriptors, and binding of every tensor's classification to `kind` and `layer_range` (`INV-2`, `S2`).
+    pub fn validate_entry(&self, num_layers: u32, chunk_size: u32) -> Result<()> {
+        if num_layers == 0 || num_layers > MAX_MODEL_LAYERS {
+            return Err(ShardError::ManifestValidation(format!(
+                "num_layers ({num_layers}) must be in 1..={MAX_MODEL_LAYERS}"
+            )));
+        }
+        validate_chunk_size(chunk_size)?;
+
+        if self.shard_id.trim().is_empty() {
+            return Err(ShardError::ManifestValidation(
+                "shard_id must not be empty".to_string(),
+            ));
+        }
+
+        validate_safe_rel_path(&self.relative_path)?;
+        validate_safe_rel_path(&self.chunks_index_path)?;
+        if self.relative_path == self.chunks_index_path {
+            return Err(ShardError::DuplicateShardPath(self.relative_path.clone()));
+        }
+
+        if self.total_bytes == 0 {
+            return Err(ShardError::ManifestValidation(format!(
+                "shard '{}' has total_bytes == 0",
+                self.shard_id
+            )));
+        }
+        let expected_chunks = self.total_bytes.div_ceil(u64::from(chunk_size));
+        if self.n_chunks == 0 || u64::from(self.n_chunks) != expected_chunks {
+            return Err(ShardError::ManifestValidation(format!(
+                "shard '{}' n_chunks ({}) != ceil({}/{}) ({expected_chunks})",
+                self.shard_id, self.n_chunks, self.total_bytes, chunk_size
+            )));
+        }
+        u64::from(self.n_chunks)
+            .checked_mul(32)
+            .ok_or(ShardError::ArithmeticOverflow("chunks.idx byte length"))?;
+
+        self.chunk_root_bytes()?;
+
+        if self.expected_tensors.is_empty() {
+            return Err(ShardError::ManifestValidation(format!(
+                "shard '{}' must declare at least one expected tensor",
+                self.shard_id
+            )));
+        }
+
+        // Validate layer_range presence and bounds according to kind.
+        let required_range = match self.kind {
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => {
+                if self.layer_range.is_some() {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "shared boundary shard '{}' ({:?}) must not declare layer_range",
+                        self.shard_id, self.kind
+                    )));
+                }
+                None
+            }
+            ShardKind::LayerRange
+            | ShardKind::RoutedExpert
+            | ShardKind::SharedExpert
+            | ShardKind::Attn
+            | ShardKind::DenseMlp => {
+                let range = self.layer_range.ok_or_else(|| {
+                    ShardError::ManifestValidation(format!(
+                        "layer shard '{}' ({:?}) is missing layer_range",
+                        self.shard_id, self.kind
+                    ))
+                })?;
+                if range.start >= range.end || range.end > num_layers {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "shard '{}' has invalid layer_range [{}, {}) for num_layers {num_layers}",
+                        self.shard_id, range.start, range.end
+                    )));
+                }
+                Some(range)
+            }
+        };
+
+        let mut covered_layers = match (self.kind, required_range) {
+            (ShardKind::LayerRange, Some(r)) => {
+                if self.expected_tensors.len() < r.len() as usize {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "LayerRange shard '{}' declares {} layers [{}, {}) but only lists {} expected tensors",
+                        self.shard_id,
+                        r.len(),
+                        r.start,
+                        r.end,
+                        self.expected_tensors.len()
+                    )));
+                }
+                Some(vec![false; r.len() as usize])
+            }
+            _ => None,
+        };
+
+        let mut prev_name: Option<&str> = None;
+        for t in &self.expected_tensors {
+            t.validate()?;
+            if let Some(prev) = prev_name {
+                if t.name.as_str() <= prev {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "expected_tensors in shard '{}' must be strictly sorted by name",
+                        self.shard_id
+                    )));
+                }
+            }
+            prev_name = Some(t.name.as_str());
+
+            let placement = classify_tensor(&t.name, num_layers)?;
+            match (self.kind, placement, required_range) {
+                (ShardKind::Embed, TensorPlacement::Shared(SharedBoundaryKind::Embed), None)
+                | (ShardKind::Norm, TensorPlacement::Shared(SharedBoundaryKind::Norm), None)
+                | (ShardKind::LmHead, TensorPlacement::Shared(SharedBoundaryKind::LmHead), None) => {
+                }
+                (ShardKind::LayerRange, TensorPlacement::Layer { layer_idx, .. }, Some(range))
+                    if range.contains(layer_idx) =>
+                {
+                    if let Some(ref mut cov) = covered_layers {
+                        cov[(layer_idx - range.start) as usize] = true;
+                    }
+                }
+                (
+                    ShardKind::RoutedExpert,
+                    TensorPlacement::Layer {
+                        layer_idx,
+                        role: LayerTensorRole::RoutedExpert(_),
+                    },
+                    Some(range),
+                ) if range.contains(layer_idx) => {}
+                (
+                    ShardKind::SharedExpert,
+                    TensorPlacement::Layer {
+                        layer_idx,
+                        role: LayerTensorRole::SharedExpert,
+                    },
+                    Some(range),
+                ) if range.contains(layer_idx) => {}
+                (
+                    ShardKind::Attn,
+                    TensorPlacement::Layer {
+                        layer_idx,
+                        role: LayerTensorRole::Attention,
+                    },
+                    Some(range),
+                ) if range.contains(layer_idx) => {}
+                (
+                    ShardKind::DenseMlp,
+                    TensorPlacement::Layer {
+                        layer_idx,
+                        role: LayerTensorRole::Dense,
+                    },
+                    Some(range),
+                ) if range.contains(layer_idx) => {}
+                _ => {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "tensor '{}' (classified as {:?}) does not belong to shard '{}' (kind {:?}, layer_range {:?})",
+                        t.name, placement, self.shard_id, self.kind, self.layer_range
+                    )));
+                }
+            }
+        }
+
+        if let (Some(range), Some(cov)) = (required_range, covered_layers) {
+            for (offset, present) in cov.into_iter().enumerate() {
+                if !present {
+                    let missing_layer = range.start + offset as u32;
+                    return Err(ShardError::ManifestValidation(format!(
+                        "LayerRange shard '{}' declares [{}, {}) but contains zero tensors for layer {missing_layer}",
+                        self.shard_id, range.start, range.end
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Rich JSON model manifest (`manifest.json`) indexing all immutable shards (`INV-2`, `R07`).
@@ -133,12 +321,16 @@ pub struct ModelManifest {
     pub kv_bytes_per_token_per_layer: u64,
     pub shared_tensors: SharedTensorsSummary,
     pub shards: Vec<ShardEntry>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::safetensors_io::deserialize_unique_string_map"
+    )]
     pub source_metadata: BTreeMap<String, String>,
 }
 
 impl ModelManifest {
-    /// Strictly validate every schema invariant, path rule, range coverage, and tensor list (`S2`).
+    /// Strictly validate every schema invariant, path rule, range coverage, tensor placement,
+    /// and metadata reconciliation (`INV-2`, `S2`).
     pub fn validate(&self) -> Result<()> {
         if self.manifest_version != MANIFEST_JSON_VERSION {
             return Err(ShardError::ManifestValidation(format!(
@@ -151,18 +343,58 @@ impl ModelManifest {
                 "model_id must not be empty".to_string(),
             ));
         }
-        if self.num_layers == 0 {
+        if self.architecture.trim().is_empty() {
             return Err(ShardError::ManifestValidation(
-                "num_layers must be > 0".to_string(),
+                "architecture must not be empty".to_string(),
+            ));
+        }
+        // Require a valid canonical safetensors dtype.
+        TensorDtype::from_str(&self.dtype).map_err(|_| {
+            ShardError::ManifestValidation(format!("invalid model dtype '{}'", self.dtype))
+        })?;
+
+        if self.num_layers == 0 || self.num_layers > MAX_MODEL_LAYERS {
+            return Err(ShardError::ManifestValidation(format!(
+                "num_layers ({}) must be in 1..={MAX_MODEL_LAYERS}",
+                self.num_layers
+            )));
+        }
+        if self.hidden_size == 0 {
+            return Err(ShardError::ManifestValidation(
+                "hidden_size must be > 0".to_string(),
+            ));
+        }
+        if self.vocab_size == 0 {
+            return Err(ShardError::ManifestValidation(
+                "vocab_size must be > 0".to_string(),
+            ));
+        }
+        if self.first_k_dense_replace > self.num_layers {
+            return Err(ShardError::ManifestValidation(format!(
+                "first_k_dense_replace ({}) exceeds num_layers ({})",
+                self.first_k_dense_replace, self.num_layers
+            )));
+        }
+        if self.kv_bytes_per_token_per_layer == 0 {
+            return Err(ShardError::ManifestValidation(
+                "kv_bytes_per_token_per_layer must be > 0".to_string(),
             ));
         }
         validate_chunk_size(self.chunk_size)?;
         decode_hex_32(&self.config_digest, "config_digest")?;
 
-        if self.per_layer_bytes.len() != self.num_layers as usize {
+        let n_layers = self.num_layers as usize;
+        if self.per_layer_bytes.len() != n_layers {
             return Err(ShardError::ManifestValidation(format!(
                 "per_layer_bytes length {} does not match num_layers {}",
                 self.per_layer_bytes.len(),
+                self.num_layers
+            )));
+        }
+        if self.per_layer_stats.len() != n_layers {
+            return Err(ShardError::ManifestValidation(format!(
+                "per_layer_stats length {} does not match num_layers {}",
+                self.per_layer_stats.len(),
                 self.num_layers
             )));
         }
@@ -179,19 +411,21 @@ impl ModelManifest {
                 ));
             }
         }
-        if let Some(&last) = self.legal_cut_indices.last() {
-            if last > self.num_layers {
-                return Err(ShardError::ManifestValidation(format!(
-                    "legal_cut_indices entry {last} exceeds num_layers {}",
-                    self.num_layers
-                )));
-            }
+        if self.legal_cut_indices.first() != Some(&0)
+            || self.legal_cut_indices.last() != Some(&self.num_layers)
+        {
+            return Err(ShardError::ManifestValidation(format!(
+                "legal_cut_indices must start at 0 and end at num_layers ({})",
+                self.num_layers
+            )));
         }
+        let legal_cuts: HashSet<u32> = self.legal_cut_indices.iter().copied().collect();
 
-        if self.shards.is_empty() {
-            return Err(ShardError::ManifestValidation(
-                "manifest must contain at least one shard".to_string(),
-            ));
+        if self.shards.is_empty() || self.shards.len() > MAX_SHARDS {
+            return Err(ShardError::ManifestValidation(format!(
+                "manifest shard count {} must be in 1..={MAX_SHARDS}",
+                self.shards.len()
+            )));
         }
 
         let mut seen_ids = HashSet::new();
@@ -199,22 +433,28 @@ impl ModelManifest {
         let mut seen_tensors = HashSet::new();
         let mut layer_ranges = Vec::new();
 
+        let mut computed_per_layer_bytes = vec![0u64; n_layers];
+        let mut computed_attn_bytes = vec![0u64; n_layers];
+        let mut computed_dense_bytes = vec![0u64; n_layers];
+        let mut computed_moe_routed_bytes = vec![0u64; n_layers];
+        let mut computed_moe_shared_bytes = vec![0u64; n_layers];
+        let mut computed_moe_router_bytes = vec![0u64; n_layers];
+        let mut computed_expert_ids: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_layers];
+        let mut computed_layer_tensor_counts = vec![0usize; n_layers];
+
+        let mut computed_embed = Vec::new();
+        let mut computed_norm = Vec::new();
+        let mut computed_lm_head = Vec::new();
+
         for shard in &self.shards {
-            if shard.shard_id.trim().is_empty() {
-                return Err(ShardError::ManifestValidation(
-                    "shard_id must not be empty".to_string(),
-                ));
-            }
+            shard.validate_entry(self.num_layers, self.chunk_size)?;
+
             if !seen_ids.insert(shard.shard_id.clone()) {
                 return Err(ShardError::ManifestValidation(format!(
                     "duplicate shard_id '{}'",
                     shard.shard_id
                 )));
             }
-
-            // Path safety & uniqueness (`S2`).
-            validate_safe_rel_path(&shard.relative_path)?;
-            validate_safe_rel_path(&shard.chunks_index_path)?;
             if !seen_paths.insert(shard.relative_path.clone()) {
                 return Err(ShardError::DuplicateShardPath(shard.relative_path.clone()));
             }
@@ -224,43 +464,56 @@ impl ModelManifest {
                 ));
             }
 
-            if shard.total_bytes == 0 {
-                return Err(ShardError::ManifestValidation(format!(
-                    "shard '{}' has total_bytes == 0",
-                    shard.shard_id
-                )));
-            }
-            let expected_chunks = shard.total_bytes.div_ceil(u64::from(self.chunk_size));
-            if u64::from(shard.n_chunks) != expected_chunks {
-                return Err(ShardError::ManifestValidation(format!(
-                    "shard '{}' n_chunks ({}) != ceil({}/{}) ({expected_chunks})",
-                    shard.shard_id, shard.n_chunks, shard.total_bytes, self.chunk_size
-                )));
-            }
-
-            shard.chunk_root_bytes()?;
-
-            if shard.expected_tensors.is_empty() {
-                return Err(ShardError::ManifestValidation(format!(
-                    "shard '{}' must declare at least one expected tensor",
-                    shard.shard_id
-                )));
-            }
-
-            let mut prev_name: Option<&str> = None;
             for t in &shard.expected_tensors {
-                t.validate()?;
-                if let Some(prev) = prev_name {
-                    if t.name.as_str() <= prev {
-                        return Err(ShardError::ManifestValidation(format!(
-                            "expected_tensors in shard '{}' must be strictly sorted by name",
-                            shard.shard_id
-                        )));
-                    }
-                }
-                prev_name = Some(t.name.as_str());
                 if !seen_tensors.insert(t.name.clone()) {
                     return Err(ShardError::DuplicateTensor(t.name.clone()));
+                }
+
+                match classify_tensor(&t.name, self.num_layers)? {
+                    TensorPlacement::Shared(SharedBoundaryKind::Embed) => {
+                        computed_embed.push(t.clone());
+                    }
+                    TensorPlacement::Shared(SharedBoundaryKind::Norm) => {
+                        computed_norm.push(t.clone());
+                    }
+                    TensorPlacement::Shared(SharedBoundaryKind::LmHead) => {
+                        computed_lm_head.push(t.clone());
+                    }
+                    TensorPlacement::Layer { layer_idx, role } => {
+                        let idx = layer_idx as usize;
+                        computed_layer_tensor_counts[idx] += 1;
+                        computed_per_layer_bytes[idx] = computed_per_layer_bytes[idx]
+                            .checked_add(t.byte_len)
+                            .ok_or(ShardError::ArithmeticOverflow("per_layer_bytes"))?;
+                        match role {
+                            LayerTensorRole::Attention => {
+                                computed_attn_bytes[idx] = computed_attn_bytes[idx]
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("attention_bytes"))?;
+                            }
+                            LayerTensorRole::Dense => {
+                                computed_dense_bytes[idx] = computed_dense_bytes[idx]
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("dense_bytes"))?;
+                            }
+                            LayerTensorRole::MoeRouter => {
+                                computed_moe_router_bytes[idx] = computed_moe_router_bytes[idx]
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("moe_router_bytes"))?;
+                            }
+                            LayerTensorRole::SharedExpert => {
+                                computed_moe_shared_bytes[idx] = computed_moe_shared_bytes[idx]
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("moe_shared_bytes"))?;
+                            }
+                            LayerTensorRole::RoutedExpert(eid) => {
+                                computed_moe_routed_bytes[idx] = computed_moe_routed_bytes[idx]
+                                    .checked_add(t.byte_len)
+                                    .ok_or(ShardError::ArithmeticOverflow("moe_routed_bytes"))?;
+                                computed_expert_ids[idx].insert(eid);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -271,12 +524,85 @@ impl ModelManifest {
                         shard.shard_id
                     ))
                 })?;
+                if !legal_cuts.contains(&range.start) || !legal_cuts.contains(&range.end) {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "LayerRange shard '{}' [{}, {}) boundaries are not in legal_cut_indices",
+                        shard.shard_id, range.start, range.end
+                    )));
+                }
                 layer_ranges.push(range);
             }
         }
 
         layer_ranges.sort();
         validate_layer_ranges(&layer_ranges, self.num_layers)?;
+
+        // Reconcile per-layer byte totals and detailed per-layer stats.
+        let mut observed_moe = false;
+        for idx in 0..n_layers {
+            if computed_layer_tensor_counts[idx] == 0 {
+                return Err(ShardError::ManifestValidation(format!(
+                    "layer {idx} has zero tensors across manifest shards"
+                )));
+            }
+            if self.per_layer_bytes[idx] != computed_per_layer_bytes[idx] {
+                return Err(ShardError::ManifestValidation(format!(
+                    "per_layer_bytes[{idx}] ({}) does not match expected tensors total ({})",
+                    self.per_layer_bytes[idx], computed_per_layer_bytes[idx]
+                )));
+            }
+
+            let num_experts = u32::try_from(computed_expert_ids[idx].len())
+                .map_err(|_| ShardError::ArithmeticOverflow("num_routed_experts_present"))?;
+            let layer_is_moe = num_experts > 0
+                || computed_moe_routed_bytes[idx] > 0
+                || computed_moe_router_bytes[idx] > 0;
+            if layer_is_moe {
+                observed_moe = true;
+            }
+            let expected_stat = LayerByteBreakdown {
+                layer_index: idx as u32,
+                total_bytes: computed_per_layer_bytes[idx],
+                attention_bytes: computed_attn_bytes[idx],
+                dense_bytes: computed_dense_bytes[idx],
+                moe_routed_bytes: computed_moe_routed_bytes[idx],
+                moe_shared_bytes: computed_moe_shared_bytes[idx],
+                moe_router_bytes: computed_moe_router_bytes[idx],
+                is_moe: layer_is_moe,
+                num_routed_experts_present: num_experts,
+            };
+            if self.per_layer_stats[idx] != expected_stat {
+                return Err(ShardError::ManifestValidation(format!(
+                    "per_layer_stats[{idx}] does not match expected tensors breakdown"
+                )));
+            }
+        }
+
+        if observed_moe && !self.is_moe {
+            return Err(ShardError::ManifestValidation(
+                "manifest declares is_moe=false despite MoE layer tensors".to_string(),
+            ));
+        }
+
+        // Reconcile shared boundary tensor summaries.
+        computed_embed.sort_by(|a, b| a.name.cmp(&b.name));
+        computed_norm.sort_by(|a, b| a.name.cmp(&b.name));
+        computed_lm_head.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.shared_tensors.embed != computed_embed {
+            return Err(ShardError::ManifestValidation(
+                "shared_tensors.embed does not match embed shard expected_tensors".to_string(),
+            ));
+        }
+        if self.shared_tensors.norm != computed_norm {
+            return Err(ShardError::ManifestValidation(
+                "shared_tensors.norm does not match norm shard expected_tensors".to_string(),
+            ));
+        }
+        if self.shared_tensors.lm_head != computed_lm_head {
+            return Err(ShardError::ManifestValidation(
+                "shared_tensors.lm_head does not match lm_head shard expected_tensors".to_string(),
+            ));
+        }
 
         Ok(())
     }
@@ -287,10 +613,7 @@ impl ModelManifest {
 
         let model_id_hash = *blake3::hash(self.model_id.as_bytes()).as_bytes();
         let config_digest = decode_hex_32(&self.config_digest, "config_digest")?;
-        let dtype_id = TensorDtype::from_str(&self.dtype)
-            .ok()
-            .or_else(|| TensorDtype::from_torch_dtype(&self.dtype))
-            .map_or(0, TensorDtype::to_code);
+        let dtype_id = TensorDtype::from_str(&self.dtype)?.to_code();
 
         let mut flags = 0u16;
         if self.is_moe {
@@ -385,9 +708,8 @@ pub(crate) fn decode_hex_32(s: &str, field: &str) -> Result<[u8; 32]> {
             s.len()
         )));
     }
-    let bytes = hex::decode(s).map_err(|e| {
-        ShardError::ManifestValidation(format!("{field} is not valid hex: {e}"))
-    })?;
+    let bytes = hex::decode(s)
+        .map_err(|e| ShardError::ManifestValidation(format!("{field} is not valid hex: {e}")))?;
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)

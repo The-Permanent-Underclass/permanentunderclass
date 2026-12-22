@@ -24,6 +24,20 @@ pub enum ShardError {
     #[error("safetensors header size {size} exceeds maximum allowed {max} bytes")]
     HeaderTooLarge { size: u64, max: u64 },
 
+    #[error("file '{path}' size {size} exceeds maximum allowed {max} bytes")]
+    FileTooLarge { path: PathBuf, size: u64, max: u64 },
+
+    #[error("refusing to clobber existing immutable path '{0}'")]
+    AlreadyExists(PathBuf),
+
+    #[error("payload integrity mismatch for shard '{shard_id}' tensor '{tensor}': expected {expected}, got {actual}")]
+    PayloadIntegrityMismatch {
+        shard_id: String,
+        tensor: String,
+        expected: String,
+        actual: String,
+    },
+
     #[error("invalid tensor bounds for '{tensor}': offsets [{start}, {end}) outside data length {data_len}")]
     InvalidTensorBounds {
         tensor: String,

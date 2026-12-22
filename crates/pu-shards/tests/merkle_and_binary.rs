@@ -2,10 +2,10 @@ use pu_shards::binary_manifest::{
     MANIFEST_BINARY_VERSION_V1, MODEL_FLAG_HAS_MLA, MODEL_FLAG_IS_MOE, NONE_U16,
 };
 use pu_shards::{
-    compute_merkle_root, hash_chunk_leaf, proof_for_chunk, validate_chunk_size,
+    compute_merkle_root, hash_chunk_leaf, hash_internal_node, proof_for_chunk, validate_chunk_size,
     verify_chunk_proof, ModelManifestV1, ShardError, ShardKind, ShardManifestV1,
-    StreamingChunkHasher, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MODEL_MANIFEST_V1_BYTES,
-    SHARD_MANIFEST_V1_BYTES,
+    StreamingChunkHasher, StreamingMerkleRoot, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
+    MAX_SAFETENSORS_HEADER_BYTES, MODEL_MANIFEST_V1_BYTES, SHARD_MANIFEST_V1_BYTES,
 };
 
 #[test]
@@ -41,9 +41,7 @@ fn merkle_proofs_pass_and_reject_tampering_across_all_tree_shapes() {
             // Wrong total_chunks changing tree height must fail.
             let mut wrong_depth_proof = proof.clone();
             wrong_depth_proof.total_chunks = n_chunks * 2 + 1;
-            assert!(
-                verify_chunk_proof(&chunks[i as usize], &wrong_depth_proof, &root).is_err()
-            );
+            assert!(verify_chunk_proof(&chunks[i as usize], &wrong_depth_proof, &root).is_err());
 
             // For an unpaired rightmost leaf, incrementing total_chunks requires a missing sibling.
             if n_chunks % 2 == 1 && i == n_chunks - 1 {
@@ -80,7 +78,9 @@ fn merkle_proofs_pass_and_reject_tampering_across_all_tree_shapes() {
 fn streaming_chunk_hasher_matches_direct_chunking_on_exact_and_partial_boundaries() {
     let chunk_size = 128u32;
     for total_len in [1usize, 127, 128, 129, 256, 300, 1024] {
-        let data: Vec<u8> = (0..total_len).map(|i| (i.wrapping_mul(19) & 0xFF) as u8).collect();
+        let data: Vec<u8> = (0..total_len)
+            .map(|i| (i.wrapping_mul(19) & 0xFF) as u8)
+            .collect();
         let mut streamer = StreamingChunkHasher::new(chunk_size).unwrap();
         // Feed in irregular small slices to stress boundary splitting.
         let mut pos = 0;
@@ -116,7 +116,10 @@ fn chunk_size_bounds_enforced() {
         Err(ShardError::InvalidChunkSize { .. })
     ));
     assert_eq!(validate_chunk_size(1).unwrap(), 1);
-    assert_eq!(validate_chunk_size(DEFAULT_CHUNK_SIZE).unwrap(), DEFAULT_CHUNK_SIZE);
+    assert_eq!(
+        validate_chunk_size(DEFAULT_CHUNK_SIZE).unwrap(),
+        DEFAULT_CHUNK_SIZE
+    );
     assert_eq!(validate_chunk_size(MAX_CHUNK_SIZE).unwrap(), MAX_CHUNK_SIZE);
 }
 
@@ -234,4 +237,42 @@ fn shard_manifest_v1_exact_160_byte_roundtrip_and_negative_checks() {
     bad_range[8..10].copy_from_slice(&8u16.to_le_bytes());
     bad_range[10..12].copy_from_slice(&8u16.to_le_bytes());
     assert!(ShardManifestV1::unpack(&bad_range).is_err());
+}
+
+#[test]
+fn streaming_merkle_root_matches_level_by_level_tree_for_all_sizes_1_to_100() {
+    assert_eq!(MAX_SAFETENSORS_HEADER_BYTES, 100_000_000);
+
+    fn reference_level_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+        let mut level = leaves.to_vec();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut i = 0;
+            while i < level.len() {
+                if i + 1 < level.len() {
+                    next.push(hash_internal_node(&level[i], &level[i + 1]));
+                } else {
+                    next.push(level[i]);
+                }
+                i += 2;
+            }
+            level = next;
+        }
+        level[0]
+    }
+
+    for n in 1..=100u32 {
+        let leaves: Vec<[u8; 32]> = (0..n)
+            .map(|i| hash_chunk_leaf(i, &i.to_le_bytes()))
+            .collect();
+        let expected = reference_level_root(&leaves);
+
+        let mut streaming = StreamingMerkleRoot::new();
+        for &leaf in &leaves {
+            streaming.push_leaf(leaf).unwrap();
+        }
+        assert_eq!(streaming.leaf_count(), u64::from(n));
+        assert_eq!(streaming.finalize().unwrap(), expected);
+        assert_eq!(compute_merkle_root(&leaves).unwrap(), expected);
+    }
 }

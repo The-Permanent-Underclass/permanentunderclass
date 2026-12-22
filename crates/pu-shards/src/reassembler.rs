@@ -1,15 +1,20 @@
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, ShardError};
-use crate::path_safety::{atomic_write_file, open_regular_file_no_symlink};
-use crate::safetensors_io::{
-    build_canonical_safetensors_header, copy_exact_range, parse_safetensors_header,
-    SafetensorsHeader, TensorDescriptor, WriteTensorSpec,
+use crate::path_safety::{
+    atomic_write_file_in_dir, extract_normal_file_name, normalized_parent_dir, CheckedDir,
 };
-use crate::verifier::{load_manifest_file, verify_manifest_file};
+use crate::safetensors_io::{
+    build_canonical_safetensors_header, copy_exact_range_hashed, parse_safetensors_header,
+    TensorDescriptor, WriteTensorSpec,
+};
+use crate::splitter::read_up_to;
+use crate::verifier::{load_manifest_anchored, verify_shard_anchored};
+
+/// Fixed streaming read buffer for staged output verification (`64 KiB`).
+const STAGED_REASSEMBLE_BUF_BYTES: usize = 64 * 1024;
 
 /// Summary returned after verifying and reassembling all shards into one `safetensors` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,50 +26,61 @@ pub struct ReassembleReport {
     pub blake3_hex: String,
 }
 
-struct VerifiedShardSource {
-    path: PathBuf,
-    file: File,
-    header: SafetensorsHeader,
+/// Fail-closed reassembly: pins and verifies the manifest and every shard once, retains
+/// the verified file handles and Merkle-bound per-tensor BLAKE3 digests, verifies every
+/// copied tensor payload against its pinned digest while streaming into a staged `.part`
+/// file, and atomically publishes `output_path` without following any symlinks (`INV-2`, `S2`).
+pub fn reassemble_model(manifest_path: &Path, output_path: &Path) -> Result<ReassembleReport> {
+    reassemble_model_with_hook(manifest_path, output_path, || Ok(()))
 }
 
-/// Fail-closed reassembly: verifies every shard in `manifest_path` first, then streams
-/// all tensors in deterministic sorted name order into a single `safetensors` file at `output_path`.
-pub fn reassemble_model(manifest_path: &Path, output_path: &Path) -> Result<ReassembleReport> {
-    // 1. Mandatory fail-closed verification of all shards before touching output.
-    verify_manifest_file(manifest_path)?;
+pub(crate) fn reassemble_model_with_hook<F>(
+    manifest_path: &Path,
+    output_path: &Path,
+    after_verify_hook: F,
+) -> Result<ReassembleReport>
+where
+    F: FnOnce() -> Result<()>,
+{
+    // 1. Check output path ancestors for symlinks early and validate filename before heavy I/O.
+    let out_parent = normalized_parent_dir(output_path)?;
+    let out_file_name = extract_normal_file_name(output_path)?;
+    CheckedDir::check_existing_ancestors_no_symlink(out_parent)?;
 
-    let manifest = load_manifest_file(manifest_path)?;
-    let store_root = manifest_path.parent().ok_or_else(|| ShardError::UnsafePath {
-        path: manifest_path.display().to_string(),
-        reason: "manifest path has no parent directory".to_string(),
-    })?;
+    // 2. Pin ONE validated manifest and ONE anchored store directory handle.
+    let (store_dir, manifest) = load_manifest_anchored(manifest_path)?;
 
-    // 2. Open all verified shards and index every tensor globally sorted by name.
+    // 3. Verify every shard ONCE anchored to `store_dir`, retaining the opened File handles
+    //    and Merkle-bound per-tensor BLAKE3 digests.
     let mut sources = Vec::with_capacity(manifest.shards.len());
-    let mut tensor_index: BTreeMap<String, (usize, TensorDescriptor)> = BTreeMap::new();
+    let mut tensor_index: BTreeMap<String, (usize, TensorDescriptor, [u8; 32])> = BTreeMap::new();
 
     for shard in &manifest.shards {
-        let (shard_path, mut file, _) =
-            open_regular_file_no_symlink(store_root, &shard.relative_path)?;
-        let header = parse_safetensors_header(&mut file, &shard_path)?;
+        let verified = verify_shard_anchored(&store_dir, &manifest, shard, true)?;
         let src_idx = sources.len();
-        for (name, desc) in &header.tensors {
+        for (name, desc) in &verified.header.tensors {
+            let expected_digest = *verified.tensor_digests.get(name).ok_or_else(|| {
+                ShardError::TensorListMismatch {
+                    shard_id: verified.shard_id.clone(),
+                    details: format!("missing verified digest for tensor '{name}'"),
+                }
+            })?;
             if tensor_index
-                .insert(name.clone(), (src_idx, desc.clone()))
+                .insert(name.clone(), (src_idx, desc.clone(), expected_digest))
                 .is_some()
             {
                 return Err(ShardError::DuplicateTensor(name.clone()));
             }
         }
-        sources.push(VerifiedShardSource {
-            path: shard_path,
-            file,
-            header,
-        });
+        sources.push(verified);
     }
 
+    // Hook used by regression tests to inject a deterministic same-size in-place mutation
+    // between verification and copying.
+    after_verify_hook()?;
+
     let mut specs = Vec::with_capacity(tensor_index.len());
-    for (_, desc) in tensor_index.values() {
+    for (_, desc, _) in tensor_index.values() {
         specs.push(WriteTensorSpec {
             name: desc.name.clone(),
             dtype: desc.dtype,
@@ -75,17 +91,16 @@ pub fn reassemble_model(manifest_path: &Path, output_path: &Path) -> Result<Reas
 
     let (header_bytes, _) = build_canonical_safetensors_header(&specs, &manifest.source_metadata)?;
 
-    // Ensure output parent directory exists if specified.
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| ShardError::io(parent, e))?;
-        }
-    }
+    // Ensure output parent directory tree exists without following any symlink.
+    let out_dir = CheckedDir::ensure_dir_tree(out_parent)?;
 
-    // 3. Stream deterministically into `.part` file, compute BLAKE3 digest, sync, and rename.
-    let (total_bytes, digest) = atomic_write_file(
-        output_path,
-        |part_file| {
+    // 4. Stream deterministically into `.part` file inside `out_dir`, verifying EVERY copied
+    //    tensor payload against its Merkle-verified digest before committing.
+    let (total_bytes, digest) = atomic_write_file_in_dir(
+        &out_dir,
+        out_file_name,
+        false,
+        |part_file, part_path| {
             let mut hasher = blake3::Hasher::new();
             let mut writer = HashingWriter {
                 inner: BufWriter::new(part_file),
@@ -95,48 +110,88 @@ pub fn reassemble_model(manifest_path: &Path, output_path: &Path) -> Result<Reas
 
             writer
                 .write_all(&(header_bytes.len() as u64).to_le_bytes())
-                .map_err(|e| ShardError::io(output_path, e))?;
+                .map_err(|e| ShardError::io(part_path, e))?;
             writer
                 .write_all(&header_bytes)
-                .map_err(|e| ShardError::io(output_path, e))?;
+                .map_err(|e| ShardError::io(part_path, e))?;
 
-            for (src_idx, desc) in tensor_index.values() {
+            for (name, (src_idx, desc, expected_digest)) in &tensor_index {
                 let src = &mut sources[*src_idx];
                 let abs_offset = src
                     .header
                     .data_start
                     .checked_add(desc.data_offsets.0)
                     .ok_or(ShardError::ArithmeticOverflow("reassemble source offset"))?;
-                copy_exact_range(
+                let copied_digest = copy_exact_range_hashed(
                     &mut src.file,
                     &src.path,
                     abs_offset,
                     desc.byte_len(),
                     &mut writer,
-                    output_path,
+                    part_path,
                 )?;
+                if copied_digest != *expected_digest {
+                    return Err(ShardError::PayloadIntegrityMismatch {
+                        shard_id: src.shard_id.clone(),
+                        tensor: name.clone(),
+                        expected: hex::encode(expected_digest),
+                        actual: hex::encode(copied_digest),
+                    });
+                }
             }
 
-            writer.flush().map_err(|e| ShardError::io(output_path, e))?;
+            writer.flush().map_err(|e| ShardError::io(part_path, e))?;
             let total_bytes = writer.written;
             let digest = *hasher.finalize().as_bytes();
             Ok((total_bytes, digest))
         },
-        |part_path, (expected_bytes, _)| {
-            // Confirm staged reassembled file parses cleanly as valid safetensors.
-            let mut f = File::open(part_path).map_err(|e| ShardError::io(part_path, e))?;
-            let len = f
-                .metadata()
-                .map_err(|e| ShardError::io(part_path, e))?
-                .len();
+        |dir, part_name, (expected_bytes, expected_digest)| {
+            // Reopen staged `.part` anchored to `out_dir` (`O_NOFOLLOW`), verify exact byte
+            // length, full-file BLAKE3 digest, and exact safetensors tensor descriptors.
+            let (part_path, mut f, len) = dir.open_regular_name(part_name)?;
             if len != *expected_bytes {
                 return Err(ShardError::FileSizeMismatch {
-                    path: part_path.to_path_buf(),
+                    path: part_path,
                     expected: *expected_bytes,
                     actual: len,
                 });
             }
-            let hdr = parse_safetensors_header(&mut f, part_path)?;
+
+            let mut buf = vec![0u8; STAGED_REASSEMBLE_BUF_BYTES];
+            let mut hasher = blake3::Hasher::new();
+            let mut remaining = *expected_bytes;
+            while remaining > 0 {
+                let want = (buf.len() as u64).min(remaining) as usize;
+                let n = read_up_to(&mut f, &mut buf[..want], &part_path)?;
+                if n < want {
+                    return Err(ShardError::FileSizeMismatch {
+                        path: part_path,
+                        expected: *expected_bytes,
+                        actual: *expected_bytes - remaining + (n as u64),
+                    });
+                }
+                hasher.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            let mut extra = [0u8; 1];
+            if read_up_to(&mut f, &mut extra, &part_path)? != 0 {
+                return Err(ShardError::FileSizeMismatch {
+                    path: part_path,
+                    expected: *expected_bytes,
+                    actual: expected_bytes.saturating_add(1),
+                });
+            }
+            let actual_digest = *hasher.finalize().as_bytes();
+            if actual_digest != *expected_digest {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: "reassembled".to_string(),
+                    tensor: "<full-file>".to_string(),
+                    expected: hex::encode(expected_digest),
+                    actual: hex::encode(actual_digest),
+                });
+            }
+
+            let hdr = parse_safetensors_header(&mut f, &part_path)?;
             if hdr.tensors.len() != tensor_index.len() {
                 return Err(ShardError::TensorListMismatch {
                     shard_id: "reassembled".to_string(),
@@ -146,6 +201,25 @@ pub fn reassemble_model(manifest_path: &Path, output_path: &Path) -> Result<Reas
                         hdr.tensors.len()
                     ),
                 });
+            }
+            for (name, (_, exp_desc, _)) in &tensor_index {
+                let Some(actual) = hdr.tensors.get(name) else {
+                    return Err(ShardError::TensorListMismatch {
+                        shard_id: "reassembled".to_string(),
+                        details: format!("missing tensor '{name}' in staged output"),
+                    });
+                };
+                if actual.dtype != exp_desc.dtype
+                    || actual.shape != exp_desc.shape
+                    || actual.byte_len() != exp_desc.byte_len()
+                {
+                    return Err(ShardError::TensorListMismatch {
+                        shard_id: "reassembled".to_string(),
+                        details: format!(
+                            "descriptor mismatch for tensor '{name}' in staged output"
+                        ),
+                    });
+                }
             }
             Ok(())
         },
@@ -179,5 +253,186 @@ impl<W: Write> Write for HashingWriter<'_, W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::classify::LayerRange;
+    use crate::safetensors_io::{write_safetensors_from_slices, TensorDtype};
+    use crate::splitter::{split_model, SplitOptions};
+
+    #[test]
+    fn reassemble_rejects_deterministic_same_size_mutation_between_verify_and_copy() {
+        let tmp = tempdir().unwrap();
+        let hf_dir = tmp.path().join("hf");
+        let store_dir = tmp.path().join("store");
+        let out_path = tmp.path().join("reassembled.safetensors");
+        fs::create_dir_all(&hf_dir).unwrap();
+
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0x11u8; 256]),
+        );
+        tensors.insert(
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0x22u8; 256]),
+        );
+        write_safetensors_from_slices(
+            &hf_dir.join("model.safetensors"),
+            &tensors,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let opts = SplitOptions::new(
+            &hf_dir,
+            &store_dir,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let manifest = split_model(&opts).unwrap();
+        let shard_path = store_dir.join(&manifest.shards[0].relative_path);
+        let manifest_path = store_dir.join("manifest.json");
+
+        // Deterministically overwrite 1 payload byte IN PLACE (same inode, same exact file size!)
+        // right after verification succeeds and right before copying begins.
+        let err = reassemble_model_with_hook(&manifest_path, &out_path, || {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shard_path)
+                .unwrap();
+            let len = f.metadata().unwrap().len();
+            f.seek(SeekFrom::Start(len - 1)).unwrap();
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b).unwrap();
+            b[0] ^= 0xFF;
+            f.seek(SeekFrom::Start(len - 1)).unwrap();
+            f.write_all(&b).unwrap();
+            f.sync_all().unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(err, ShardError::PayloadIntegrityMismatch { .. }),
+            "expected PayloadIntegrityMismatch, got: {err}"
+        );
+        // Output file must NOT be published and no `.part` files may remain.
+        assert!(!out_path.exists());
+        for entry in fs::read_dir(tmp.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with(".part"), "leftover part file: {name}");
+        }
+    }
+
+    #[test]
+    fn reassemble_uses_pinned_verified_snapshot_even_if_shard_replaced_via_rename() {
+        let tmp = tempdir().unwrap();
+        let hf_dir = tmp.path().join("hf");
+        let store_dir = tmp.path().join("store");
+        let out_path = tmp.path().join("reassembled.safetensors");
+        fs::create_dir_all(&hf_dir).unwrap();
+
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let orig_bytes_0 = vec![0x33u8; 256];
+        let orig_bytes_1 = vec![0x44u8; 256];
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], orig_bytes_0.clone()),
+        );
+        tensors.insert(
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], orig_bytes_1.clone()),
+        );
+        write_safetensors_from_slices(
+            &hf_dir.join("model.safetensors"),
+            &tensors,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let opts = SplitOptions::new(
+            &hf_dir,
+            &store_dir,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let manifest = split_model(&opts).unwrap();
+        let shard_path = store_dir.join(&manifest.shards[0].relative_path);
+        let manifest_path = store_dir.join("manifest.json");
+
+        // Replace the shard path via atomic rename to a same-size corrupted file between
+        // verification and copy. Because `reassemble_model` holds the verified open fd
+        // and verifies every copied tensor's BLAKE3 digest, the output MUST contain the
+        // exact verified original bytes (never the attacker's replacement).
+        let report = reassemble_model_with_hook(&manifest_path, &out_path, || {
+            let mut tampered = fs::read(&shard_path).unwrap();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xAA;
+            let attacker = store_dir.join("shards/attacker.tmp");
+            fs::write(&attacker, &tampered).unwrap();
+            fs::rename(&attacker, &shard_path).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(report.tensor_count, 2);
+        let raw = fs::read(&out_path).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        assert_eq!(
+            st.tensor("model.layers.0.self_attn.q_proj.weight")
+                .unwrap()
+                .data(),
+            orig_bytes_0.as_slice()
+        );
+        assert_eq!(
+            st.tensor("model.layers.1.self_attn.q_proj.weight")
+                .unwrap()
+                .data(),
+            orig_bytes_1.as_slice()
+        );
     }
 }

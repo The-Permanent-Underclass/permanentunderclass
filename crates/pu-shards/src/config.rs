@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::binary_manifest::MAX_MODEL_LAYERS;
 use crate::error::{Result, ShardError};
 use crate::safetensors_io::TensorDtype;
 
@@ -49,18 +50,19 @@ pub struct HfModelConfig {
 impl HfModelConfig {
     /// Parse `config.json` raw bytes and validate required structural fields.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
-        let cfg: Self = serde_json::from_slice(bytes)
-            .map_err(|e| ShardError::json("config.json", e))?;
+        let cfg: Self =
+            serde_json::from_slice(bytes).map_err(|e| ShardError::json("config.json", e))?;
         cfg.validate()?;
         Ok(cfg)
     }
 
     /// Validate structural invariants of `config.json`.
     pub fn validate(&self) -> Result<()> {
-        if self.num_hidden_layers == 0 {
-            return Err(ShardError::InvalidConfig(
-                "num_hidden_layers must be > 0".to_string(),
-            ));
+        if self.num_hidden_layers == 0 || self.num_hidden_layers > MAX_MODEL_LAYERS {
+            return Err(ShardError::InvalidConfig(format!(
+                "num_hidden_layers ({}) must be in 1..={MAX_MODEL_LAYERS}",
+                self.num_hidden_layers
+            )));
         }
         if self.hidden_size == 0 {
             return Err(ShardError::InvalidConfig(

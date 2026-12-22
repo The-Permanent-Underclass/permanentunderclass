@@ -17,7 +17,8 @@ pub mod splitter;
 pub mod verifier;
 
 pub use binary_manifest::{
-    ModelManifestV1, ShardKind, ShardManifestV1, MODEL_MANIFEST_V1_BYTES, SHARD_MANIFEST_V1_BYTES,
+    ModelManifestV1, ShardKind, ShardManifestV1, MAX_MODEL_LAYERS, MODEL_MANIFEST_V1_BYTES,
+    SHARD_MANIFEST_V1_BYTES,
 };
 pub use classify::{
     classify_tensor, parse_layer_ranges, validate_layer_ranges, LayerRange, LayerTensorRole,
@@ -27,11 +28,12 @@ pub use config::HfModelConfig;
 pub use error::{Result, ShardError};
 pub use manifest::{
     ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
+    MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
 };
 pub use merkle::{
     compute_merkle_root, decode_chunks_index, encode_chunks_index, hash_chunk_leaf,
-    hash_internal_node, proof_for_chunk, validate_chunk_size, verify_chunk_proof,
-    ChunkMerkleProof, StreamingChunkHasher, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
+    hash_internal_node, proof_for_chunk, validate_chunk_size, verify_chunk_proof, ChunkMerkleProof,
+    StreamingChunkHasher, StreamingMerkleRoot, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
 };
 pub use path_safety::{check_no_symlinks, validate_safe_rel_path};
 pub use reassembler::{reassemble_model, ReassembleReport};
@@ -39,7 +41,7 @@ pub use safetensors_io::{
     parse_safetensors_header, write_safetensors_from_slices, SafetensorsHeader, TensorDescriptor,
     TensorDtype, MAX_SAFETENSORS_HEADER_BYTES,
 };
-pub use splitter::{split_model, SplitOptions};
+pub use splitter::{split_model, SplitOptions, MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES};
 pub use verifier::{
     load_manifest_file, verify_manifest_dir, verify_manifest_file, verify_shard_entry,
     verify_stage_range, VerificationReport,

@@ -45,6 +45,72 @@ pub fn hash_internal_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// O(log N) streaming binary Merkle root accumulator matching `compute_merkle_root` identically.
+///
+/// Uses fixed stack memory (~1 KiB) regardless of chunk count (`u32::MAX` leaves max),
+/// avoiding O(N) leaf buffering during streaming shard and `chunks.idx` verification (`INV-7`, `S2`).
+#[derive(Debug, Clone)]
+pub struct StreamingMerkleRoot {
+    peaks: [Option<[u8; 32]>; 33],
+    leaf_count: u64,
+}
+
+impl Default for StreamingMerkleRoot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingMerkleRoot {
+    pub const fn new() -> Self {
+        Self {
+            peaks: [None; 33],
+            leaf_count: 0,
+        }
+    }
+
+    /// Push the next sequential leaf digest into the binary Merkle frontier.
+    pub fn push_leaf(&mut self, leaf: [u8; 32]) -> Result<()> {
+        if self.leaf_count >= u64::from(u32::MAX) {
+            return Err(ShardError::ArithmeticOverflow("merkle leaf_count"));
+        }
+        let mut node = leaf;
+        let mut height = 0usize;
+        while let Some(left) = self.peaks[height].take() {
+            node = hash_internal_node(&left, &node);
+            height += 1;
+        }
+        self.peaks[height] = Some(node);
+        self.leaf_count += 1;
+        Ok(())
+    }
+
+    pub const fn leaf_count(&self) -> u64 {
+        self.leaf_count
+    }
+
+    /// Finalize the binary Merkle tree by folding remaining right-to-left peaks.
+    pub fn finalize(self) -> Result<[u8; 32]> {
+        if self.leaf_count == 0 {
+            return Err(ShardError::ManifestValidation(
+                "cannot compute Merkle root over zero chunks".to_string(),
+            ));
+        }
+        let mut acc: Option<[u8; 32]> = None;
+        for peak in self.peaks.into_iter().flatten() {
+            acc = Some(match acc {
+                None => peak,
+                Some(right) => hash_internal_node(&peak, &right),
+            });
+        }
+        acc.ok_or_else(|| {
+            ShardError::ManifestValidation(
+                "cannot compute Merkle root over zero chunks".to_string(),
+            )
+        })
+    }
+}
+
 /// Compute the deterministic binary Merkle root over non-empty leaf digests.
 ///
 /// Tree rule:
@@ -60,24 +126,11 @@ pub fn compute_merkle_root(leaves: &[[u8; 32]]) -> Result<[u8; 32]> {
             "cannot compute Merkle root over zero chunks".to_string(),
         ));
     }
-
-    let mut level = leaves.to_vec();
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0;
-        while i < level.len() {
-            if i + 1 < level.len() {
-                next.push(hash_internal_node(&level[i], &level[i + 1]));
-            } else {
-                // Odd rightmost node promoted unchanged.
-                next.push(level[i]);
-            }
-            i += 2;
-        }
-        level = next;
+    let mut acc = StreamingMerkleRoot::new();
+    for &leaf in leaves {
+        acc.push_leaf(leaf)?;
     }
-
-    Ok(level[0])
+    acc.finalize()
 }
 
 /// Merkle inclusion proof for a single chunk in a binary Merkle tree.
@@ -91,8 +144,8 @@ pub struct ChunkMerkleProof {
 
 /// Generate a Merkle inclusion proof for `chunk_index` given all chunk leaf digests.
 pub fn proof_for_chunk(leaves: &[[u8; 32]], chunk_index: u32) -> Result<ChunkMerkleProof> {
-    let total_chunks = u32::try_from(leaves.len())
-        .map_err(|_| ShardError::ArithmeticOverflow("total_chunks"))?;
+    let total_chunks =
+        u32::try_from(leaves.len()).map_err(|_| ShardError::ArithmeticOverflow("total_chunks"))?;
     if total_chunks == 0 || chunk_index >= total_chunks {
         return Err(ShardError::InvalidMerkleProof {
             chunk_index,
@@ -159,22 +212,23 @@ pub fn verify_chunk_proof(
     while level_len > 1 {
         if idx.is_multiple_of(2) {
             if idx + 1 < level_len {
-                let sibling = sibling_iter.next().ok_or_else(|| {
-                    ShardError::InvalidMerkleProof {
-                        chunk_index: proof.chunk_index,
-                        reason: "proof truncated: missing right sibling".to_string(),
-                    }
-                })?;
+                let sibling =
+                    sibling_iter
+                        .next()
+                        .ok_or_else(|| ShardError::InvalidMerkleProof {
+                            chunk_index: proof.chunk_index,
+                            reason: "proof truncated: missing right sibling".to_string(),
+                        })?;
                 acc = hash_internal_node(&acc, sibling);
             }
             // Else unpaired rightmost node promoted unchanged.
         } else {
-            let sibling = sibling_iter.next().ok_or_else(|| {
-                ShardError::InvalidMerkleProof {
+            let sibling = sibling_iter
+                .next()
+                .ok_or_else(|| ShardError::InvalidMerkleProof {
                     chunk_index: proof.chunk_index,
                     reason: "proof truncated: missing left sibling".to_string(),
-                }
-            })?;
+                })?;
             acc = hash_internal_node(sibling, &acc);
         }
 

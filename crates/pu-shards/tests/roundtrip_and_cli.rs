@@ -27,9 +27,7 @@ fn deterministic_bytes(seed: u64, len: usize) -> Vec<u8> {
 
 /// Build a real single-file dense Llama/Qwen-style Hugging Face model fixture in `dir`.
 /// Returns the map of all original tensors `(dtype, shape, raw_bytes)`.
-fn build_dense_hf_fixture(
-    dir: &Path,
-) -> BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)> {
+fn build_dense_hf_fixture(dir: &Path) -> BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)> {
     let config = serde_json::json!({
         "architectures": ["LlamaForCausalLM"],
         "model_type": "llama",
@@ -51,11 +49,19 @@ fn build_dense_hf_fixture(
     let mut tensors = BTreeMap::new();
     let mut add = |name: &str, dtype: TensorDtype, shape: Vec<u64>, seed: u64| {
         let len = dtype.checked_byte_len(&shape).unwrap() as usize;
-        tensors.insert(name.to_string(), (dtype, shape, deterministic_bytes(seed, len)));
+        tensors.insert(
+            name.to_string(),
+            (dtype, shape, deterministic_bytes(seed, len)),
+        );
     };
 
     // Shared boundary tensors
-    add("model.embed_tokens.weight", TensorDtype::BF16, vec![32, 16], 10);
+    add(
+        "model.embed_tokens.weight",
+        TensorDtype::BF16,
+        vec![32, 16],
+        10,
+    );
     add("model.norm.weight", TensorDtype::F32, vec![16], 11);
     add("lm_head.weight", TensorDtype::BF16, vec![32, 16], 12);
 
@@ -129,9 +135,7 @@ fn build_dense_hf_fixture(
 /// - Layers 1..3: MoE with 4 routed experts + shared expert + router gate
 /// - MLA KV config (`kv_lora_rank = 64`, `qk_rope_head_dim = 16`)
 /// - Split across 2 source `*.safetensors` files indexed by `model.safetensors.index.json`.
-fn build_sharded_moe_hf_fixture(
-    dir: &Path,
-) -> BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)> {
+fn build_sharded_moe_hf_fixture(dir: &Path) -> BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)> {
     let config = serde_json::json!({
         "architectures": ["DeepseekV3ForCausalLM"],
         "model_type": "deepseek_v3",
@@ -158,11 +162,11 @@ fn build_sharded_moe_hf_fixture(
     let mut all = BTreeMap::new();
 
     let add = |target: &mut BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)>,
-                   all_map: &mut BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)>,
-                   name: &str,
-                   dtype: TensorDtype,
-                   shape: Vec<u64>,
-                   seed: u64| {
+               all_map: &mut BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)>,
+               name: &str,
+               dtype: TensorDtype,
+               shape: Vec<u64>,
+               seed: u64| {
         let len = dtype.checked_byte_len(&shape).unwrap() as usize;
         let entry = (dtype, shape, deterministic_bytes(seed, len));
         target.insert(name.to_string(), entry.clone());
@@ -321,7 +325,11 @@ fn assert_safetensors_matches_original(
             exp_dtype.as_str(),
             "dtype mismatch for {name}"
         );
-        assert_eq!(view.data(), exp_bytes.as_slice(), "byte mismatch for {name}");
+        assert_eq!(
+            view.data(),
+            exp_bytes.as_slice(),
+            "byte mismatch for {name}"
+        );
     }
 }
 
@@ -335,7 +343,10 @@ fn dense_single_file_split_verify_reassemble_byte_exact() {
 
     let original = build_dense_hf_fixture(&hf_dir);
 
-    let ranges = vec![LayerRange::new(0, 2).unwrap(), LayerRange::new(2, 4).unwrap()];
+    let ranges = vec![
+        LayerRange::new(0, 2).unwrap(),
+        LayerRange::new(2, 4).unwrap(),
+    ];
     let mut opts_a = SplitOptions::new(&hf_dir, &out_dir_a, ranges.clone());
     opts_a.chunk_size = 512; // Small chunk size so every shard exercises multi-chunk Merkle trees.
     opts_a.model_id = Some("llama-tiny-4l".to_string());
@@ -354,7 +365,10 @@ fn dense_single_file_split_verify_reassemble_byte_exact() {
     // Confirm shared tensors are separated into their own shards (`INV-4`).
     assert!(manifest_a.shards.iter().any(|s| s.kind == ShardKind::Embed));
     assert!(manifest_a.shards.iter().any(|s| s.kind == ShardKind::Norm));
-    assert!(manifest_a.shards.iter().any(|s| s.kind == ShardKind::LmHead));
+    assert!(manifest_a
+        .shards
+        .iter()
+        .any(|s| s.kind == ShardKind::LmHead));
 
     // Confirm every individual emitted shard is valid Hugging Face safetensors.
     for shard in &manifest_a.shards {
@@ -604,4 +618,84 @@ fn cli_split_verify_reassemble_end_to_end() {
         .unwrap();
     assert!(!bad_reassemble.status.success());
     assert!(!bad_reassembled.exists());
+}
+
+#[test]
+fn cli_bare_manifest_filename_from_store_working_directory() {
+    let bin = env!("CARGO_BIN_EXE_pu-shards");
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let original = build_dense_hf_fixture(&hf_dir);
+
+    let split_out = Command::new(bin)
+        .args([
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            store_dir.to_str().unwrap(),
+            "--ranges",
+            "0-2,2-4",
+            "--chunk-size",
+            "512",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        split_out.status.success(),
+        "split failed: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+
+    // 1. Full verify using bare `manifest.json` from inside the store directory.
+    let verify_bare = Command::new(bin)
+        .current_dir(&store_dir)
+        .args(["verify", "--manifest", "manifest.json"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_bare.status.success(),
+        "bare verify failed: {}",
+        String::from_utf8_lossy(&verify_bare.stderr)
+    );
+
+    // 2. Stage-range verify using bare `manifest.json` from inside the store directory.
+    let stage_bare = Command::new(bin)
+        .current_dir(&store_dir)
+        .args([
+            "verify",
+            "--manifest",
+            "manifest.json",
+            "--stage-range",
+            "0-2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stage_bare.status.success(),
+        "bare stage verify failed: {}",
+        String::from_utf8_lossy(&stage_bare.stderr)
+    );
+
+    // 3. Reassemble using bare `manifest.json` and bare output filename from inside the store directory.
+    let reassemble_bare = Command::new(bin)
+        .current_dir(&store_dir)
+        .args([
+            "reassemble",
+            "--manifest",
+            "manifest.json",
+            "--output",
+            "bare_reassembled.safetensors",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reassemble_bare.status.success(),
+        "bare reassemble failed: {}",
+        String::from_utf8_lossy(&reassemble_bare.stderr)
+    );
+    assert_safetensors_matches_original(&store_dir.join("bare_reassembled.safetensors"), &original);
 }

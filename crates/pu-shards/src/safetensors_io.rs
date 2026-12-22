@@ -5,13 +5,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::error::{Result, ShardError};
 
-/// Upstream Hugging Face safetensors maximum JSON header size (`100 MiB`).
-pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+/// Official Hugging Face `safetensors` (0.6.2) maximum JSON header size (`100,000,000` bytes).
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100_000_000;
 
 /// Copy buffer size for streaming tensor payloads (`256 KiB`).
 const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
@@ -210,31 +211,130 @@ pub struct SafetensorsHeader {
     pub tensors: BTreeMap<String, TensorDescriptor>,
 }
 
-/// Parse and strictly validate a `safetensors` binary header from an opened file (`S2`).
-///
-/// Validates header size BEFORE allocating the JSON buffer, validates all tensor
-/// `dtype`, `shape`, overflow-safe byte sizes, in-bounds `data_offsets`, and exact
-/// non-overlapping tight coverage of `[0, data_len)`.
-pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<SafetensorsHeader> {
-    let file_len = file
-        .metadata()
-        .map_err(|e| ShardError::io(path, e))?
-        .len();
-    if file_len < 8 {
-        return Err(ShardError::InvalidSafetensorsHeader(format!(
-            "file '{}' is too short ({file_len} bytes, minimum 8)",
-            path.display()
-        )));
+/// Deserialize a JSON object of `String -> String` while strictly rejecting duplicate keys.
+pub(crate) fn deserialize_unique_string_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct UniqueStringMapVisitor;
+
+    impl<'de> Visitor<'de> for UniqueStringMapVisitor {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object with unique string keys and string values")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, String>()? {
+                if out.insert(k.clone(), v).is_some() {
+                    return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
+                }
+            }
+            Ok(out)
+        }
     }
 
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| ShardError::io(path, e))?;
+    deserializer.deserialize_map(UniqueStringMapVisitor)
+}
 
-    let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)
-        .map_err(|e| ShardError::io(path, e))?;
-    let header_len = u64::from_le_bytes(len_buf);
+#[derive(Deserialize)]
+struct UniqueStringMap(
+    #[serde(deserialize_with = "deserialize_unique_string_map")] BTreeMap<String, String>,
+);
 
+#[derive(Deserialize)]
+struct RawTensorInfo {
+    dtype: String,
+    shape: Vec<u64>,
+    data_offsets: [u64; 2],
+}
+
+struct ParsedRawHeader {
+    metadata: BTreeMap<String, String>,
+    tensors: BTreeMap<String, RawTensorInfo>,
+}
+
+struct SafetensorsHeaderSeed<'a> {
+    duplicate_tensor: &'a mut Option<String>,
+    header_error: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for SafetensorsHeaderSeed<'_> {
+    type Value = ParsedRawHeader;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SafetensorsHeaderSeed<'_> {
+    type Value = ParsedRawHeader;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a safetensors JSON header object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut metadata: Option<BTreeMap<String, String>> = None;
+        let mut tensors: BTreeMap<String, RawTensorInfo> = BTreeMap::new();
+
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "__metadata__" {
+                if metadata.is_some() {
+                    *self.header_error =
+                        Some("duplicate '__metadata__' key in safetensors header".to_string());
+                    return Err(de::Error::custom("duplicate '__metadata__' key"));
+                }
+                let parsed = map.next_value::<UniqueStringMap>()?;
+                metadata = Some(parsed.0);
+                continue;
+            }
+
+            if key.is_empty() {
+                *self.header_error = Some("tensor name must not be empty".to_string());
+                return Err(de::Error::custom("empty tensor name"));
+            }
+
+            if tensors.contains_key(&key) {
+                *self.duplicate_tensor = Some(key.clone());
+                return Err(de::Error::custom(format!("duplicate tensor key '{key}'")));
+            }
+
+            let info = map.next_value::<RawTensorInfo>()?;
+            tensors.insert(key, info);
+        }
+
+        Ok(ParsedRawHeader {
+            metadata: metadata.unwrap_or_default(),
+            tensors,
+        })
+    }
+}
+
+/// Parse and strictly validate a `safetensors` binary header from already-read header bytes (`S2`).
+///
+/// Rejects duplicate JSON keys during streaming deserialization before any map collapsing,
+/// validates all tensor `dtype`, `shape`, overflow-safe byte sizes, in-bounds `data_offsets`,
+/// and exact non-overlapping tight coverage of `[0, data_len)`.
+pub fn parse_safetensors_header_bytes(
+    header_bytes: &[u8],
+    file_len: u64,
+    path: &Path,
+) -> Result<SafetensorsHeader> {
+    let header_len = header_bytes.len() as u64;
     if header_len == 0 {
         return Err(ShardError::InvalidSafetensorsHeader(
             "header length must be > 0".to_string(),
@@ -257,115 +357,55 @@ pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<Safetens
     }
     let data_len = file_len - data_start;
 
-    let header_len_usize = usize::try_from(header_len)
-        .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
-    let mut header_bytes = vec![0u8; header_len_usize];
-    file.read_exact(&mut header_bytes)
-        .map_err(|e| ShardError::io(path, e))?;
-
-    let header_str = std::str::from_utf8(&header_bytes).map_err(|e| {
+    let header_str = std::str::from_utf8(header_bytes).map_err(|e| {
         ShardError::InvalidSafetensorsHeader(format!("header is not valid UTF-8: {e}"))
     })?;
 
-    let root: Value = serde_json::from_str(header_str)
-        .map_err(|e| ShardError::json(format!("safetensors header {}", path.display()), e))?;
-    let map = root.as_object().ok_or_else(|| {
-        ShardError::InvalidSafetensorsHeader("header JSON must be an object".to_string())
-    })?;
-
-    let mut metadata = BTreeMap::new();
-    let mut tensors = BTreeMap::new();
-
-    for (key, val) in map {
-        if key == "__metadata__" {
-            let meta_obj = val.as_object().ok_or_else(|| {
-                ShardError::InvalidSafetensorsHeader(
-                    "__metadata__ must be a JSON object of string values".to_string(),
-                )
-            })?;
-            for (mk, mv) in meta_obj {
-                let s = mv.as_str().ok_or_else(|| {
-                    ShardError::InvalidSafetensorsHeader(format!(
-                        "__metadata__.{mk} must be a string"
-                    ))
-                })?;
-                metadata.insert(mk.clone(), s.to_string());
+    let mut duplicate_tensor: Option<String> = None;
+    let mut header_error: Option<String> = None;
+    let mut de = serde_json::Deserializer::from_str(header_str);
+    let parsed = match (SafetensorsHeaderSeed {
+        duplicate_tensor: &mut duplicate_tensor,
+        header_error: &mut header_error,
+    })
+    .deserialize(&mut de)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(dup) = duplicate_tensor {
+                return Err(ShardError::DuplicateTensor(dup));
             }
-            continue;
+            if let Some(msg) = header_error {
+                return Err(ShardError::InvalidSafetensorsHeader(msg));
+            }
+            return Err(ShardError::json(
+                format!("safetensors header {}", path.display()),
+                e,
+            ));
         }
+    };
+    de.end()
+        .map_err(|e| ShardError::json(format!("safetensors header {}", path.display()), e))?;
 
-        let obj = val.as_object().ok_or_else(|| {
-            ShardError::InvalidSafetensorsHeader(format!(
-                "tensor entry '{key}' must be a JSON object"
-            ))
-        })?;
-
-        let dtype_str = obj
-            .get("dtype")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                ShardError::InvalidSafetensorsHeader(format!(
-                    "tensor '{key}' missing string field 'dtype'"
-                ))
-            })?;
-        let dtype = TensorDtype::from_str(dtype_str)?;
-
-        let shape_arr = obj
-            .get("shape")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ShardError::InvalidSafetensorsHeader(format!(
-                    "tensor '{key}' missing array field 'shape'"
-                ))
-            })?;
-        let mut shape = Vec::with_capacity(shape_arr.len());
-        for dim in shape_arr {
-            let d = dim.as_u64().ok_or_else(|| {
-                ShardError::InvalidSafetensorsHeader(format!(
-                    "tensor '{key}' has non-unsigned integer dimension in 'shape'"
-                ))
-            })?;
-            shape.push(d);
-        }
-
-        let offsets_arr = obj
-            .get("data_offsets")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ShardError::InvalidSafetensorsHeader(format!(
-                    "tensor '{key}' missing array field 'data_offsets'"
-                ))
-            })?;
-        if offsets_arr.len() != 2 {
-            return Err(ShardError::InvalidSafetensorsHeader(format!(
-                "tensor '{key}' data_offsets must have exactly 2 elements"
-            )));
-        }
-        let start = offsets_arr[0].as_u64().ok_or_else(|| {
-            ShardError::InvalidSafetensorsHeader(format!(
-                "tensor '{key}' data_offsets[0] must be unsigned integer"
-            ))
-        })?;
-        let end = offsets_arr[1].as_u64().ok_or_else(|| {
-            ShardError::InvalidSafetensorsHeader(format!(
-                "tensor '{key}' data_offsets[1] must be unsigned integer"
-            ))
-        })?;
+    let mut tensors = BTreeMap::new();
+    for (key, info) in parsed.tensors {
+        let dtype = TensorDtype::from_str(&info.dtype)?;
+        let [start, end] = info.data_offsets;
 
         if start > end || end > data_len {
             return Err(ShardError::InvalidTensorBounds {
-                tensor: key.clone(),
+                tensor: key,
                 start,
                 end,
                 data_len,
             });
         }
 
-        let expected_bytes = dtype.checked_byte_len(&shape)?;
+        let expected_bytes = dtype.checked_byte_len(&info.shape)?;
         let actual_bytes = end - start;
         if actual_bytes != expected_bytes {
             return Err(ShardError::TensorByteLengthMismatch {
-                tensor: key.clone(),
+                tensor: key,
                 expected: expected_bytes,
                 actual: actual_bytes,
             });
@@ -374,9 +414,9 @@ pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<Safetens
         tensors.insert(
             key.clone(),
             TensorDescriptor {
-                name: key.clone(),
+                name: key,
                 dtype,
-                shape,
+                shape: info.shape,
                 data_offsets: (start, end),
             },
         );
@@ -417,9 +457,61 @@ pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<Safetens
         header_len,
         data_start,
         file_len,
-        metadata,
+        metadata: parsed.metadata,
         tensors,
     })
+}
+
+/// Parse and strictly validate a `safetensors` binary header from an opened file (`S2`).
+///
+/// Validates header size BEFORE allocating the JSON buffer, rejects duplicate JSON keys,
+/// validates all tensor `dtype`, `shape`, overflow-safe byte sizes, in-bounds `data_offsets`,
+/// and exact non-overlapping tight coverage of `[0, data_len)`.
+pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<SafetensorsHeader> {
+    let file_len = file.metadata().map_err(|e| ShardError::io(path, e))?.len();
+    if file_len < 8 {
+        return Err(ShardError::InvalidSafetensorsHeader(format!(
+            "file '{}' is too short ({file_len} bytes, minimum 8)",
+            path.display()
+        )));
+    }
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| ShardError::io(path, e))?;
+
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| ShardError::io(path, e))?;
+    let header_len = u64::from_le_bytes(len_buf);
+
+    if header_len == 0 {
+        return Err(ShardError::InvalidSafetensorsHeader(
+            "header length must be > 0".to_string(),
+        ));
+    }
+    if header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        return Err(ShardError::HeaderTooLarge {
+            size: header_len,
+            max: MAX_SAFETENSORS_HEADER_BYTES,
+        });
+    }
+
+    let data_start = 8u64
+        .checked_add(header_len)
+        .ok_or(ShardError::ArithmeticOverflow("safetensors data_start"))?;
+    if data_start > file_len {
+        return Err(ShardError::InvalidSafetensorsHeader(format!(
+            "header extends past EOF: 8 + {header_len} > {file_len}"
+        )));
+    }
+
+    let header_len_usize = usize::try_from(header_len)
+        .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
+    let mut header_bytes = vec![0u8; header_len_usize];
+    file.read_exact(&mut header_bytes)
+        .map_err(|e| ShardError::io(path, e))?;
+
+    parse_safetensors_header_bytes(&header_bytes, file_len, path)
 }
 
 /// Spec for a tensor to be written into a deterministic `safetensors` file.
@@ -495,22 +587,38 @@ pub fn copy_exact_range<W: Write>(
     src: &mut File,
     src_path: &Path,
     offset: u64,
-    mut len: u64,
+    len: u64,
     dst: &mut W,
     dst_path: &Path,
 ) -> Result<()> {
+    let _ = copy_exact_range_hashed(src, src_path, offset, len, dst, dst_path)?;
+    Ok(())
+}
+
+/// Stream exactly `len` bytes from `src` starting at absolute byte `offset` into `dst`,
+/// returning the BLAKE3 digest of the exact bytes copied.
+pub(crate) fn copy_exact_range_hashed<W: Write>(
+    src: &mut File,
+    src_path: &Path,
+    offset: u64,
+    mut len: u64,
+    dst: &mut W,
+    dst_path: &Path,
+) -> Result<[u8; 32]> {
     src.seek(SeekFrom::Start(offset))
         .map_err(|e| ShardError::io(src_path, e))?;
+    let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; STREAM_COPY_BUF_BYTES];
     while len > 0 {
         let want = (buf.len() as u64).min(len) as usize;
         src.read_exact(&mut buf[..want])
             .map_err(|e| ShardError::io(src_path, e))?;
+        hasher.update(&buf[..want]);
         dst.write_all(&buf[..want])
             .map_err(|e| ShardError::io(dst_path, e))?;
         len -= want as u64;
     }
-    Ok(())
+    Ok(*hasher.finalize().as_bytes())
 }
 
 /// Write a complete `safetensors` file in memory-safe tests or small fixtures from raw tensor bytes.

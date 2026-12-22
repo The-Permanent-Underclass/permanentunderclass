@@ -58,9 +58,7 @@ impl FromStr for LayerRange {
             )));
         }
         let start = parse_strict_u32(start_str).ok_or_else(|| {
-            ShardError::InvalidLayerRanges(format!(
-                "invalid range start '{start_str}' in '{s}'"
-            ))
+            ShardError::InvalidLayerRanges(format!("invalid range start '{start_str}' in '{s}'"))
         })?;
         let end = parse_strict_u32(end_str).ok_or_else(|| {
             ShardError::InvalidLayerRanges(format!("invalid range end '{end_str}' in '{s}'"))
@@ -183,10 +181,7 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
         return Ok(TensorPlacement::Shared(SharedBoundaryKind::Norm));
     }
 
-    if name.starts_with("lm_head.")
-        || name == "lm_head"
-        || name.starts_with("embed_out.")
-    {
+    if name.starts_with("lm_head.") || name == "lm_head" || name.starts_with("embed_out.") {
         return Ok(TensorPlacement::Shared(SharedBoundaryKind::LmHead));
     }
 
@@ -257,8 +252,7 @@ fn extract_after_segment<'a>(s: &'a str, marker: &str) -> Option<&'a str> {
         return Some(rest);
     }
     let dot_marker = format!(".{marker}");
-    s.find(&dot_marker)
-        .map(|pos| &s[pos + dot_marker.len()..])
+    s.find(&dot_marker).map(|pos| &s[pos + dot_marker.len()..])
 }
 
 /// Strictly parse an unsigned base-10 integer (digits only, no sign, no leading zeros unless `"0"`).
