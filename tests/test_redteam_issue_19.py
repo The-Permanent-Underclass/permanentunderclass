@@ -405,6 +405,161 @@ class RedTeamTests(unittest.TestCase):
         shard.write_bytes(struct.pack("<Q", len(header)) + header)
         self.assert_exit2(command="size")
 
+    # --- S2: header length exactly at cap, deep JSON header, huge offsets ---
+    def test_safetensors_boundary_header_length_and_deep_json(self):
+        self.write()
+        shard = self.root / "m.safetensors"
+        # Exactly at 100 MB cap with sparse payload: bounded read, JSON error.
+        with shard.open("wb") as f:
+            f.write(struct.pack("<Q", 100_000_000))
+            f.truncate(2_000_000_000)
+        run = self.run_cli(command="size", timeout=8)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        # Deeply nested header JSON must not crash; duplicate keys/desc types.
+        for raw in (
+            b"[" * 5000 + b"]" * 5000,
+            b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},'
+            b'"__metadata__":{"k":1}}',
+            b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},'
+            b'"__metadata__":{"k":"v"},"__metadata__":{"k":"w"}}',
+        ):
+            shard.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\0" * 4)
+            with self.subTest(prefix=raw[:24]):
+                run = self.assert_exit2(command="size")
+                self.assertNotIn("Traceback", run.stderr)
+
+    def test_tensor_shape_count_boundary_and_sidecar_ambiguity(self):
+        # 64-bit element boundary: 2**64-1 accepted exactly, 2**64 rejected
+        # before bigint growth.
+        dim = (1 << 64) - 1
+        self.write(index={"weight_map": {TENSOR1: "m.safetensors"},
+                          "tensor_shapes": {TENSOR1: [dim]}})
+        run = self.run_cli(command="size")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout)
+        # BF16 = 128 bytes per 64 elements, rounded up per tensor.
+        self.assertEqual(out["model_summary"]["layer_weight_bytes"], [(dim * 128 + 63) // 64])
+        self.write(index={"weight_map": {TENSOR1: "m.safetensors"},
+                          "tensor_shapes": {TENSOR1: [1 << 64]}})
+        run = self.assert_exit2(command="size")
+        self.assertNotIn("Traceback", run.stderr)
+
+    # --- S2: shard swap race (symlink/FIFO after lstat) never escapes/hangs ---
+    def test_shard_swap_race_symlink_and_fifo_rejected(self):
+        shard_name = "canary.safetensors"
+        shard = self.root / shard_name
+        for mode in ("symlink", "fifo"):
+            with self.subTest(mode=mode):
+                shard.unlink(missing_ok=True)
+                self.write(index={"weight_map": {TENSOR1: shard_name}})
+                shard.write_bytes(b"\0" * 16)
+                real_open = os.open
+
+                def swap(path, flags):
+                    if Path(path) == shard:
+                        shard.unlink()
+                        if mode == "symlink":
+                            shard.symlink_to(self.config)
+                        else:
+                            os.mkfifo(shard)
+                    return real_open(path, flags)
+
+                with mock.patch.object(os, "open", swap), self.assertRaises(ValueError) as caught:
+                    load_model(self.config, self.index)
+                self.assertNotIn("canary", str(caught.exception))
+                self.assertNotIn("Traceback", repr(caught.exception))
+                if shard.is_dir():
+                    shard.rmdir()
+                else:
+                    shard.unlink(missing_ok=True)
+
+    # --- S2: shard header missing an indexed tensor or unindexed extra ---
+    def test_shard_header_set_must_match_index_both_directions(self):
+        self.write()
+        shard = self.root / "m.safetensors"
+        other = "model.layers.0.input_layernorm.weight"
+        idx = {"weight_map": {TENSOR1: "m.safetensors", other: "m.safetensors"}}
+        self.write(index=idx)
+        # Header lists only TENSOR1 while index maps two tensors to shard.
+        shard.write_bytes(st_bytes({TENSOR1: ("F32", [2], 0, 8)}, 8))
+        self.assert_exit2(command="size")
+        # Header bakes in extra unindexed tensor with canary route marker.
+        canary = "model.layers.0.canary.weight"
+        shard.write_bytes(st_bytes({TENSOR1: ("F32", [2], 0, 8),
+                                    other: ("F32", [2], 8, 16),
+                                    canary: ("F32", [1], 16, 20)}, 20))
+        run = self.assert_exit2(command="size")
+        self.assertNotIn("canary", run.stderr)
+        # Sidecar tensor_bytes conflicts with header size.
+        self.write(index={"weight_map": {TENSOR1: "m.safetensors"},
+                          "tensor_bytes": {TENSOR1: 16}})
+        shard.write_bytes(st_bytes({TENSOR1: ("F32", [2], 0, 8)}, 8))
+        self.assert_exit2(command="size")
+
+    # --- fleet alias, top-level forbidden key echo suppression, pending multiset ---
+    def test_fleet_alias_top_level_identity_and_pending_multiset(self):
+        self.write()
+        self.fleet.write_text(json.dumps(
+            {"hardware_classes": [GPU], "node_id": "canary-route-secret"}))
+        run = self.assert_exit2()
+        self.assertNotIn("canary-route-secret", run.stderr)
+        # hardware_classes wrapper is accepted and yields zero IDs.
+        self.write()
+        self.fleet.write_text(json.dumps({"hardware_classes": [GPU]}))
+        run = self.run_cli("--ctx-len", "1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout)
+        for key in ('"peer_id"', '"node_id"', '"onion"', '"ip"', '"host"', '"address"'):
+            self.assertNotIn(key, json.dumps(out).lower())
+
+        # Three layers, three slots with distinct pending reservations; both
+        # strategies must use each reservation at most once and exact headroom.
+        config = dict(num_hidden_layers=3, hidden_size=2, vocab_size=4,
+                      num_attention_heads=1, intermediate_size=4)
+        sizes = {f"model.layers.{i}.mlp.up_proj.weight": 40 for i in range(3)}
+        idx = {"weight_map": dict.fromkeys(sizes, "m.safetensors"), "tensor_bytes": sizes}
+        bucket = dict(GPU, count=3, usable_memory_bytes=60, pending_bytes=[0, 5, 10])
+        self.write(config=config, index=idx, fleet={"classes": [bucket]})
+        for strategy in ("dp", "largest-remainder"):
+            run = self.run_cli("--ctx-len", "1", "--strategy", strategy)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            stages = json.loads(run.stdout)["stages"]
+            self.assertEqual(sorted(s["pending_bytes"] for s in stages), [0, 5, 10])
+            for s in stages:
+                self.assertEqual(s["available_bytes"], 60 - s["pending_bytes"])
+                self.assertEqual(s["headroom_bytes"], s["available_bytes"] - 48)
+                self.assertGreaterEqual(s["headroom_bytes"], 0)
+
+    # --- planner purity/determinism + strategy fallback + full forbidden block ---
+    def test_planner_purity_determinism_and_forbidden_fallback(self):
+        weights = [40, 40, 40, 40]
+        config = dict(num_hidden_layers=4, hidden_size=2, vocab_size=4,
+                      num_attention_heads=1, intermediate_size=4)
+        sizes = {f"model.layers.{i}.mlp.up_proj.weight": w for i, w in enumerate(weights)}
+        idx = {"weight_map": dict.fromkeys(sizes, "m.safetensors"), "tensor_bytes": sizes}
+        self.write(config=config, index=idx)
+        self.fleet.write_text(json.dumps({"classes": [
+            dict(GPU, class_name="A", count=1, usable_memory_bytes=97, pending_bytes=1),
+            dict(GPU, class_name="B", count=1, usable_memory_bytes=97, pending_bytes=0),
+        ]}))
+        model = load_model(self.config, self.index)
+        fleet = load_fleet(self.fleet)
+        before = dict(fleet)
+        for strategy in ("dp", "largest-remainder"):
+            first = plan(model, fleet, ctx_len=1, strategy=strategy)
+            second = plan(model, fleet, ctx_len=1, strategy=strategy)
+            self.assertEqual(first, second)
+            self.assertEqual(dict(fleet), before)
+        # Forbid every internal boundary -> clean Infeasible on both strategies.
+        for strategy in ("dp", "largest-remainder"):
+            with self.assertRaises(Infeasible):
+                plan(model, fleet, ctx_len=1, strategy=strategy, forbidden_cuts={1, 2, 3})
+            run = self.run_cli("--ctx-len", "1", "--strategy", strategy,
+                               "--forbidden-cuts", "1,2,3")
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertEqual(run.stdout, "")
+
 
 if __name__ == "__main__":
     unittest.main()
