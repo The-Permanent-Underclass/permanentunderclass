@@ -18,6 +18,7 @@ from pu_diloco.spec import (
     ResourceLimitError,
     ValidationError,
     estimate_model_parameter_bytes,
+    snapshot_flat_bytes,
     validate_batch_limits,
     validate_eval_limits,
     validate_model_limits,
@@ -444,17 +445,14 @@ def iter_eval_batches(
             f"Evaluation exceeded max_wall_time_s ({limits.max_wall_time_s:.3f}s) before preparation"
         )
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=limits)
-    if len(eval_bytes) > limits.max_shard_bytes:
-        raise ResourceLimitError(
-            f"eval_bytes length ({len(eval_bytes)}) exceeds local max_shard_bytes "
-            f"({limits.max_shard_bytes})"
-        )
-    if len(eval_bytes) < seq_len + 1:
-        raise ValidationError(
-            f"eval_bytes length ({len(eval_bytes)}) must be >= seq_len + 1 ({seq_len + 1})"
-        )
+    eval_snap = snapshot_flat_bytes(
+        eval_bytes,
+        label="eval_bytes",
+        max_bytes=limits.max_shard_bytes,
+        min_bytes=seq_len + 1,
+    )
 
-    num_windows = (len(eval_bytes) - 1) // seq_len
+    num_windows = (len(eval_snap) - 1) // seq_len
     total_batches = (num_windows + batch_size - 1) // batch_size
     for batch_idx, start in enumerate(range(0, num_windows, batch_size)):
         if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
@@ -466,7 +464,7 @@ def iter_eval_batches(
         byte_start = start * seq_len
         byte_end = (start + count) * seq_len + 1
         # Copy only this single batch's contiguous byte span (count * seq_len + 1 bytes).
-        buf = bytearray(eval_bytes[byte_start:byte_end])
+        buf = bytearray(eval_snap[byte_start:byte_end])
         u8 = torch.frombuffer(buf, dtype=torch.uint8)
         span = count * seq_len
         bx = u8[:span].view(count, seq_len).to(torch.long)
@@ -484,16 +482,13 @@ def make_eval_batches(
     """Materialize non-overlapping ``(x, y)`` eval batches if total int64 buffers fit in cap."""
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=limits)
-    if len(eval_bytes) > limits.max_shard_bytes:
-        raise ResourceLimitError(
-            f"eval_bytes length ({len(eval_bytes)}) exceeds local max_shard_bytes "
-            f"({limits.max_shard_bytes})"
-        )
-    if len(eval_bytes) < seq_len + 1:
-        raise ValidationError(
-            f"eval_bytes length ({len(eval_bytes)}) must be >= seq_len + 1 ({seq_len + 1})"
-        )
-    num_windows = (len(eval_bytes) - 1) // seq_len
+    eval_snap = snapshot_flat_bytes(
+        eval_bytes,
+        label="eval_bytes",
+        max_bytes=limits.max_shard_bytes,
+        min_bytes=seq_len + 1,
+    )
+    num_windows = (len(eval_snap) - 1) // seq_len
     materialized_bytes = num_windows * 2 * seq_len * 8
     if materialized_bytes > limits.max_activation_bytes:
         raise ResourceLimitError(
@@ -503,7 +498,7 @@ def make_eval_batches(
         )
     return list(
         iter_eval_batches(
-            eval_bytes,
+            eval_snap,
             seq_len=seq_len,
             batch_size=batch_size,
             execution_limits=limits,
@@ -523,8 +518,15 @@ def evaluate_loss(
 ) -> float:
     """Compute deterministic mean cross-entropy loss on held-out ``eval_bytes`` lazily."""
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    if not isinstance(limits, ExecutionLimits):
+        raise ValidationError("execution_limits must be an ExecutionLimits instance")
     t_start = time.monotonic()
     deadline = t_start + limits.max_wall_time_s
+    eval_snap = snapshot_flat_bytes(
+        eval_bytes,
+        label="eval_bytes",
+        max_bytes=limits.max_shard_bytes,
+    )
     first_param = next(model.parameters(), None)
     dtype_bytes = first_param.element_size() if first_param is not None else 4
     validate_eval_limits(
@@ -538,19 +540,19 @@ def evaluate_loss(
         n_layers=model.config.n_layers,
         dtype_bytes=dtype_bytes,
         training=False,
-        eval_len_bytes=len(eval_bytes),
+        eval_len_bytes=len(eval_snap),
         limits=limits,
     )
     was_training = model.training
     model.eval()
     try:
-        num_windows = (len(eval_bytes) - 1) // seq_len
+        num_windows = (len(eval_snap) - 1) // seq_len
         total_batches = (num_windows + batch_size - 1) // batch_size
         total_loss = 0.0
         total_tokens = 0
         for batch_idx, (bx, by) in enumerate(
             iter_eval_batches(
-                eval_bytes,
+                eval_snap,
                 seq_len=seq_len,
                 batch_size=batch_size,
                 execution_limits=limits,

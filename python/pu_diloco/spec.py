@@ -179,6 +179,125 @@ class ExecutionLimits:
 DEFAULT_EXECUTION_LIMITS = ExecutionLimits()
 
 
+def merge_execution_limits(*candidates: ExecutionLimits | None) -> ExecutionLimits:
+    """Return the strictest field-by-field intersection of all provided ``ExecutionLimits``."""
+    active: list[ExecutionLimits] = []
+    for item in candidates:
+        if item is None:
+            continue
+        if not isinstance(item, ExecutionLimits):
+            raise ValidationError("execution_limits must be an ExecutionLimits instance")
+        active.append(item)
+    if not active:
+        return DEFAULT_EXECUTION_LIMITS
+    if len(active) == 1:
+        return active[0]
+    return ExecutionLimits(
+        max_batch_size=min(lim.max_batch_size for lim in active),
+        max_seq_len=min(lim.max_seq_len for lim in active),
+        max_tokens_per_step=min(lim.max_tokens_per_step for lim in active),
+        max_inner_steps_H=min(lim.max_inner_steps_H for lim in active),
+        max_total_tokens_per_round=min(lim.max_total_tokens_per_round for lim in active),
+        max_attention_bytes=min(lim.max_attention_bytes for lim in active),
+        max_activation_bytes=min(lim.max_activation_bytes for lim in active),
+        max_shard_bytes=min(lim.max_shard_bytes for lim in active),
+        max_wall_time_s=min(lim.max_wall_time_s for lim in active),
+        max_model_layers=min(lim.max_model_layers for lim in active),
+        max_model_dim=min(lim.max_model_dim for lim in active),
+        max_vocab_size=min(lim.max_vocab_size for lim in active),
+        max_model_heads=min(lim.max_model_heads for lim in active),
+        max_parameter_bytes=min(lim.max_parameter_bytes for lim in active),
+    )
+
+
+def snapshot_flat_bytes(
+    raw: Any,
+    *,
+    label: str = "data",
+    max_bytes: int | None = None,
+    min_bytes: int = 0,
+) -> bytes:
+    """Validate flat 1D unsigned-byte layout and exact byte count BEFORE hashing or copying.
+
+    Accepts exact ``bytes`` (returned without copying), exact ``bytearray`` (copied once),
+    or a 1D C-contiguous uint8 (``format == 'B'``, ``itemsize == 1``) ``memoryview``
+    (copied once). Rejects shaped, multi-byte, strided, released, or oversized views
+    before any hash or payload copy (INV-6, INV-7, S2, S9).
+    """
+    if max_bytes is not None:
+        _require_strict_int(max_bytes, "max_bytes", min_value=0)
+    _require_strict_int(min_bytes, "min_bytes", min_value=0)
+
+    raw_type = type(raw)
+    if raw_type is bytes:
+        nbytes = len(raw)
+        if max_bytes is not None and nbytes > max_bytes:
+            raise ResourceLimitError(
+                f"{label} length ({nbytes}) exceeds local max_shard_bytes ({max_bytes})"
+            )
+        if nbytes < min_bytes:
+            raise ValidationError(f"{label} length ({nbytes}) must be >= {min_bytes}")
+        return raw
+
+    if raw_type is bytearray:
+        nbytes = len(raw)
+        if max_bytes is not None and nbytes > max_bytes:
+            raise ResourceLimitError(
+                f"{label} length ({nbytes}) exceeds local max_shard_bytes ({max_bytes})"
+            )
+        if nbytes < min_bytes:
+            raise ValidationError(f"{label} length ({nbytes}) must be >= {min_bytes}")
+        snapshot = bytes(raw)
+        actual_len = len(snapshot)
+        if max_bytes is not None and actual_len > max_bytes:
+            raise ResourceLimitError(
+                f"{label} length ({actual_len}) exceeds local max_shard_bytes ({max_bytes})"
+            )
+        if actual_len != nbytes or actual_len < min_bytes:
+            raise ValidationError(
+                f"{label} changed length concurrently during snapshot ({nbytes} -> {actual_len})"
+            )
+        return snapshot
+
+    if isinstance(raw, memoryview):
+        try:
+            ndim = raw.ndim
+            itemsize = raw.itemsize
+            fmt = raw.format
+            c_contig = raw.c_contiguous
+            nbytes = raw.nbytes
+        except ValueError as exc:
+            raise ValidationError(f"{label} is an invalid or released memoryview: {exc}") from exc
+        if ndim != 1 or itemsize != 1 or fmt != "B" or not c_contig:
+            raise ValidationError(
+                f"{label} must be flat immutable bytes or a 1D C-contiguous uint8 ('B') "
+                f"memoryview, got memoryview(ndim={ndim}, format={fmt!r}, "
+                f"itemsize={itemsize}, c_contiguous={c_contig}, nbytes={nbytes})"
+            )
+        if max_bytes is not None and nbytes > max_bytes:
+            raise ResourceLimitError(
+                f"{label} length ({nbytes}) exceeds local max_shard_bytes ({max_bytes})"
+            )
+        if nbytes < min_bytes:
+            raise ValidationError(f"{label} length ({nbytes}) must be >= {min_bytes}")
+        snapshot = raw.tobytes()
+        actual_len = len(snapshot)
+        if max_bytes is not None and actual_len > max_bytes:
+            raise ResourceLimitError(
+                f"{label} length ({actual_len}) exceeds local max_shard_bytes ({max_bytes})"
+            )
+        if actual_len != nbytes or actual_len < min_bytes:
+            raise ValidationError(
+                f"{label} changed length concurrently during snapshot ({nbytes} -> {actual_len})"
+            )
+        return snapshot
+
+    raise ValidationError(
+        f"{label} must be immutable bytes, bytearray, or 1D C-contiguous uint8 memoryview, "
+        f"got {raw_type.__name__}"
+    )
+
+
 def estimate_model_parameter_bytes(
     *,
     vocab_size: int,

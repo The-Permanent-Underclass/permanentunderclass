@@ -233,6 +233,8 @@ def _parent_cv(
 def blake3_pure(data: bytes | bytearray | memoryview) -> bytes:
     """Pure-Python BLAKE3-256 digest (32 bytes)."""
     view = memoryview(data)
+    if view.ndim != 1 or view.format != "B":
+        view = view.cast("B")
     key_words = list(_IV)
     chunk_state = _ChunkState(key_words, 0, 0)
     cv_stack: list[list[int]] = []

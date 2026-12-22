@@ -33,6 +33,7 @@ from pu_diloco.spec import (
     ExecutionLimits,
     RoundSpec,
     ValidationError,
+    merge_execution_limits,
 )
 
 try:
@@ -68,6 +69,7 @@ def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
     ):
         raise CheckpointIntegrityError("Corrupted applied_rounds.json ledger schema")
     ledger: dict[tuple[str, int], str] = {}
+    seen_children: dict[str, tuple[str, int]] = {}
     for entry in data["applied"]:
         if not isinstance(entry, dict):
             raise CheckpointIntegrityError("Malformed entry in applied_rounds.json")
@@ -83,6 +85,10 @@ def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
             validate_hex_digest(child, "child_checkpoint_digest")
         except ValueError as exc:
             raise CheckpointIntegrityError(f"Invalid digest in applied_rounds.json: {exc}") from exc
+        if parent == GENESIS_DIGEST or child == GENESIS_DIGEST:
+            raise CheckpointIntegrityError(
+                f"Zero genesis digest is invalid in applied_rounds.json for round {rid}"
+            )
         if child == parent:
             raise CheckpointIntegrityError(
                 f"Self-referential entry in applied_rounds.json for round {rid}"
@@ -92,7 +98,14 @@ def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
             raise CheckpointIntegrityError(
                 f"Duplicate entry in applied_rounds.json for ({parent[:12]}..., round_id={rid})"
             )
+        if child in seen_children:
+            prev_key = seen_children[child]
+            raise CheckpointIntegrityError(
+                f"Duplicate child_checkpoint_digest {child} in applied_rounds.json: "
+                f"mapped by both {prev_key} and {key}"
+            )
         ledger[key] = child
+        seen_children[child] = key
     return ledger
 
 _VALID_WEIGHT_FORMATS = ("safetensors", "pu-tensors-v1")
@@ -621,6 +634,7 @@ def compute_checkpoint_digest(
     eval_shard_digest: str | None = None,
     eval_seq_len: int | None = None,
     eval_batch_size: int | None = None,
+    spec_digest: str | None = None,
 ) -> str:
     """Compute content-addressed 32-byte BLAKE3 checkpoint digest bound to lineage & eval context."""
     if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
@@ -640,19 +654,28 @@ def compute_checkpoint_digest(
             error_cls=ValidationError,
         )
     )
+    norm_spec_digest: str | None = None
+    if spec_digest is not None:
+        if not isinstance(spec_digest, str):
+            raise ValidationError(f"spec_digest must be a string, got {spec_digest!r}")
+        try:
+            validate_hex_digest(spec_digest, "spec_digest")
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        norm_spec_digest = spec_digest
+
     w_hash = blake3_digest(weights_bytes)
     o_hash = blake3_digest(outer_state_bytes)
     cfg_hash = blake3_digest(canonical_json_bytes(model_config.to_dict()))
-    eval_ctx_hash = blake3_digest(
-        canonical_json_bytes(
-            {
-                "parent_val_loss": norm_parent_loss,
-                "eval_shard_digest": norm_eval_digest,
-                "eval_seq_len": norm_seq_len,
-                "eval_batch_size": norm_batch_size,
-            }
-        )
-    )
+    eval_ctx_dict: dict[str, Any] = {
+        "parent_val_loss": norm_parent_loss,
+        "eval_shard_digest": norm_eval_digest,
+        "eval_seq_len": norm_seq_len,
+        "eval_batch_size": norm_batch_size,
+    }
+    if norm_spec_digest is not None:
+        eval_ctx_dict["spec_digest"] = norm_spec_digest
+    eval_ctx_hash = blake3_digest(canonical_json_bytes(eval_ctx_dict))
     return blake3_hex(
         CHECKPOINT_DOMAIN
         + w_hash
@@ -684,10 +707,17 @@ class CheckpointManifest:
     eval_shard_digest: str | None = None
     eval_seq_len: int | None = None
     eval_batch_size: int | None = None
+    spec_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
-        for opt_key in ("parent_val_loss", "eval_shard_digest", "eval_seq_len", "eval_batch_size"):
+        for opt_key in (
+            "parent_val_loss",
+            "eval_shard_digest",
+            "eval_seq_len",
+            "eval_batch_size",
+            "spec_digest",
+        ):
             if raw[opt_key] is None:
                 del raw[opt_key]
         return raw
@@ -730,6 +760,13 @@ class CheckpointManifest:
                     error_cls=ValueError,
                 )
             )
+            raw_spec_digest = data.get("spec_digest")
+            norm_spec_digest: str | None = None
+            if raw_spec_digest is not None:
+                if not isinstance(raw_spec_digest, str):
+                    raise ValueError(f"Invalid manifest spec_digest: {raw_spec_digest!r}")
+                validate_hex_digest(raw_spec_digest, "spec_digest")
+                norm_spec_digest = raw_spec_digest
 
             manifest = cls(
                 format_version=raw_ver,
@@ -747,6 +784,7 @@ class CheckpointManifest:
                 eval_shard_digest=norm_eval_digest,
                 eval_seq_len=norm_seq_len,
                 eval_batch_size=norm_batch_size,
+                spec_digest=norm_spec_digest,
             )
             validate_hex_digest(manifest.parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(manifest.child_checkpoint_digest, "child_checkpoint_digest")
@@ -835,11 +873,12 @@ class LineageEdge:
 
 @dataclass(frozen=True)
 class CheckpointRecord:
-    """Loaded and BLAKE3-verified checkpoint tensors and manifest."""
+    """Loaded and BLAKE3-verified checkpoint tensors, manifest, and optional persisted RoundSpec."""
 
     manifest: CheckpointManifest
     weights: dict[str, torch.Tensor]
     outer_state: dict[str, torch.Tensor]
+    round_spec: RoundSpec | None = None
 
     @property
     def digest(self) -> str:
@@ -1022,6 +1061,8 @@ class CheckpointStore:
         eval_shard_digest: str | None = None,
         eval_seq_len: int | None = None,
         eval_batch_size: int | None = None,
+        spec_digest: str | None = None,
+        round_spec: RoundSpec | None = None,
     ) -> tuple[CheckpointManifest, Path]:
         """Serialize and fsync a candidate checkpoint into a hidden staging directory."""
         if not weights:
@@ -1043,6 +1084,37 @@ class CheckpointStore:
             validate_hex_digest(lineage_hash, "lineage_hash")
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+
+        norm_spec_digest: str | None = None
+        round_spec_raw: bytes | None = None
+        if round_spec is not None:
+            if not isinstance(round_spec, RoundSpec):
+                raise ValidationError("round_spec must be a RoundSpec instance")
+            if round_id == 0:
+                raise ValidationError("Genesis checkpoint (round_id=0) cannot carry round_spec")
+            if round_spec.parent_checkpoint_digest != parent_checkpoint_digest:
+                raise ValidationError("round_spec.parent_checkpoint_digest mismatch")
+            if round_spec.round_id != round_id:
+                raise ValidationError("round_spec.round_id mismatch")
+            if round_spec.lineage_hash() != lineage_hash:
+                raise ValidationError("round_spec.lineage_hash() mismatch")
+            computed_spec_digest = round_spec.spec_digest()
+            if spec_digest is not None and spec_digest != computed_spec_digest:
+                raise ValidationError(
+                    f"spec_digest ({spec_digest}) does not match round_spec.spec_digest() "
+                    f"({computed_spec_digest})"
+                )
+            norm_spec_digest = computed_spec_digest
+            round_spec_raw = round_spec.to_canonical_bytes()
+            if len(round_spec_raw) > self.max_metadata_bytes:
+                raise CheckpointIntegrityError(
+                    f"Serialized round_spec.json ({len(round_spec_raw)} bytes) exceeds "
+                    f"max_metadata_bytes ({self.max_metadata_bytes} bytes)"
+                )
+        elif spec_digest is not None:
+            raise ValidationError(
+                "round_spec must be provided when spec_digest is set so spec binding is verifiable on restart"
+            )
 
         # Enforce local architecture/parameter bounds and exact tensor schema BEFORE serializing (INV-7/S2)
         if not isinstance(model_config, ModelConfig):
@@ -1094,6 +1166,7 @@ class CheckpointStore:
             eval_shard_digest=norm_eval_digest,
             eval_seq_len=norm_seq_len,
             eval_batch_size=norm_batch_size,
+            spec_digest=norm_spec_digest,
         )
         if round_id >= 1 and child_digest == parent_checkpoint_digest:
             raise CheckpointIntegrityError(
@@ -1117,6 +1190,7 @@ class CheckpointStore:
             eval_shard_digest=norm_eval_digest,
             eval_seq_len=norm_seq_len,
             eval_batch_size=norm_batch_size,
+            spec_digest=norm_spec_digest,
         )
         manifest_raw = canonical_json_bytes(manifest.to_dict())
         if len(manifest_raw) > self.max_metadata_bytes:
@@ -1138,6 +1212,8 @@ class CheckpointStore:
                     "outer_state.safetensors" if outer_fmt == "safetensors" else "outer_state.bin"
                 )
                 _write_and_fsync(tmp_dir / o_filename, outer_bytes)
+            if round_spec_raw is not None:
+                _write_and_fsync(tmp_dir / "round_spec.json", round_spec_raw)
             _write_and_fsync(tmp_dir / "manifest.json", manifest_raw)
             _fsync_dir(tmp_dir)
         except Exception:
@@ -1222,6 +1298,8 @@ class CheckpointStore:
         eval_shard_digest: str | None = None,
         eval_seq_len: int | None = None,
         eval_batch_size: int | None = None,
+        spec_digest: str | None = None,
+        round_spec: RoundSpec | None = None,
     ) -> CheckpointManifest:
         """Atomically persist an immutable BLAKE3-addressed checkpoint."""
         manifest, tmp_dir = self.stage_checkpoint(
@@ -1236,6 +1314,8 @@ class CheckpointStore:
             eval_shard_digest=eval_shard_digest,
             eval_seq_len=eval_seq_len,
             eval_batch_size=eval_batch_size,
+            spec_digest=spec_digest,
+            round_spec=round_spec,
         )
         self.publish_staged_checkpoint(manifest, tmp_dir)
         return manifest

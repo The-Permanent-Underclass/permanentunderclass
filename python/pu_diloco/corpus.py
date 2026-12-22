@@ -7,6 +7,7 @@ shard are strictly disjoint and content-addressed with BLAKE3-256 digests.
 from __future__ import annotations
 
 import struct
+import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -26,6 +27,7 @@ from pu_diloco.spec import (
     ResourceLimitError,
     RoundSpec,
     ValidationError,
+    snapshot_flat_bytes,
 )
 
 # Public-domain prose passages (classical 18th/19th-century literature & essays,
@@ -285,14 +287,71 @@ class WorkerAssignment:
 _DISJOINT_WINDOW_BYTES = 64
 
 
-def _has_substring_overlap_bounded(a: bytes, b: bytes, window: int) -> bool:
+def _check_corpus_deadline(
+    deadline_monotonic: float | None,
+    *,
+    phase: str,
+    max_wall_time_s: float | None = None,
+) -> None:
+    if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+        budget_msg = (
+            f" ({max_wall_time_s:.3f}s)"
+            if max_wall_time_s is not None
+            else ""
+        )
+        raise ResourceLimitError(
+            f"Corpus disjointness check exceeded max_wall_time_s{budget_msg} during {phase}"
+        )
+
+
+def _scan_uniform_run_end(buf: bytes, start: int, ch: int) -> int:
+    """Advance past consecutive ``ch`` bytes starting at ``start`` using C-level slice compares."""
+    n = len(buf)
+    i = start
+    block_size = 4096
+    block = bytes([ch]) * block_size
+    while i + block_size <= n and buf[i : i + block_size] == block:
+        i += block_size
+    small_size = 64
+    small = block[:small_size]
+    while i + small_size <= n and buf[i : i + small_size] == small:
+        i += small_size
+    while i < n and buf[i] == ch:
+        i += 1
+    return i
+
+
+def _scan_uniform_run_start(buf: bytes, end: int, ch: int) -> int:
+    """Scan backward over consecutive ``ch`` bytes ending at ``end`` using C-level slice compares."""
+    i = end
+    block_size = 4096
+    block = bytes([ch]) * block_size
+    while i >= block_size and buf[i - block_size : i] == block:
+        i -= block_size
+    small_size = 64
+    small = block[:small_size]
+    while i >= small_size and buf[i - small_size : i] == small:
+        i -= small_size
+    while i > 0 and buf[i - 1] == ch:
+        i -= 1
+    return i
+
+
+def _has_substring_overlap_bounded(
+    a: bytes,
+    b: bytes,
+    window: int,
+    *,
+    deadline_monotonic: float | None = None,
+    max_wall_time_s: float | None = None,
+) -> bool:
     """Return True if ``a`` and ``b`` share any exact ``window``-byte substring using O(1) extra RAM.
 
     Uses pigeonhole probes of length ``probe_len = window - step + 1`` at stride
     ``step = window // 2`` over the shorter buffer so every ``window``-byte substring
-    is mathematically guaranteed to contain at least one probe completely. Matching
-    probes are extended left/right up to ``step - 1`` bytes via C-level ``bytes.find``
-    with uniform-byte run fast-skipping to avoid quadratic blowup on repetitive inputs.
+    is mathematically guaranteed to contain at least one probe completely. Uniform
+    byte runs are scanned at most once (never rescanned at subsequent strides) and
+    work is strictly bounded by ``deadline_monotonic``.
     """
     if window < 1 or len(a) < window or len(b) < window:
         return False
@@ -302,54 +361,94 @@ def _has_substring_overlap_bounded(a: bytes, b: bytes, window: int) -> bool:
     max_ext = step - 1
     n_s = len(shorter)
     n_l = len(longer)
+    max_pos_s = n_s - probe_len
 
-    for pos_s in range(0, n_s - probe_len + 1, step):
+    pos_s = 0
+    outer_iters = 0
+    while pos_s <= max_pos_s:
+        if (outer_iters & 15) == 0:
+            _check_corpus_deadline(
+                deadline_monotonic,
+                phase="substring overlap scan",
+                max_wall_time_s=max_wall_time_s,
+            )
+        outer_iters += 1
+
         probe = shorter[pos_s : pos_s + probe_len]
         is_uniform = probe == probe[:1] * probe_len
+        pos_l = longer.find(probe)
+
         if is_uniform:
             ch = probe[0]
-            s_run_start = pos_s
-            while s_run_start > 0 and shorter[s_run_start - 1] == ch:
-                s_run_start -= 1
-            s_run_end = pos_s + probe_len
-            while s_run_end < n_s and shorter[s_run_end] == ch:
-                s_run_end += 1
-            s_run_len = s_run_end - s_run_start
-        else:
-            ch = 0
-            s_run_start = pos_s
-            s_run_end = pos_s + probe_len
-            s_run_len = probe_len
+            s_run_end = _scan_uniform_run_end(shorter, pos_s + probe_len, ch)
+            if pos_l != -1:
+                s_run_start = _scan_uniform_run_start(shorter, pos_s, ch)
+                s_run_len = s_run_end - s_run_start
+                inner_iters = 0
+                while pos_l != -1:
+                    if (inner_iters & 31) == 0:
+                        _check_corpus_deadline(
+                            deadline_monotonic,
+                            phase="uniform-run overlap scan",
+                            max_wall_time_s=max_wall_time_s,
+                        )
+                    inner_iters += 1
 
-        pos_l = longer.find(probe)
-        while pos_l != -1:
-            if is_uniform:
-                l_run_start = pos_l
-                while l_run_start > 0 and longer[l_run_start - 1] == ch:
-                    l_run_start -= 1
-                l_run_end = pos_l + probe_len
-                while l_run_end < n_l and longer[l_run_end] == ch:
-                    l_run_end += 1
-                if min(s_run_len, l_run_end - l_run_start) >= window:
-                    return True
-                candidates = (
-                    l_run_start + (pos_s - s_run_start),
-                    l_run_end - (s_run_end - pos_s),
-                )
-                for cand in candidates:
-                    if l_run_start <= cand <= l_run_end - probe_len:
-                        left = 0
-                        lim_l = min(max_ext, pos_s, cand)
-                        while left < lim_l and shorter[pos_s - 1 - left] == longer[cand - 1 - left]:
-                            left += 1
-                        right = 0
-                        lim_r = min(max_ext, n_s - pos_s - probe_len, n_l - cand - probe_len)
-                        while right < lim_r and shorter[pos_s + probe_len + right] == longer[cand + probe_len + right]:
+                    l_run_start = _scan_uniform_run_start(longer, pos_l, ch)
+                    l_run_end = _scan_uniform_run_end(longer, pos_l + probe_len, ch)
+                    l_run_len = l_run_end - l_run_start
+                    common = min(s_run_len, l_run_len)
+                    if common >= window:
+                        return True
+
+                    # Left-boundary alignment: align s_run_start with l_run_start
+                    left = 0
+                    lim_l = min(window - common, s_run_start, l_run_start)
+                    while (
+                        left < lim_l
+                        and shorter[s_run_start - 1 - left] == longer[l_run_start - 1 - left]
+                    ):
+                        left += 1
+                    right = 0
+                    if s_run_len == l_run_len:
+                        lim_r = min(window - common - left, n_s - s_run_end, n_l - l_run_end)
+                        while (
+                            right < lim_r
+                            and shorter[s_run_end + right] == longer[l_run_end + right]
+                        ):
                             right += 1
-                        if left + probe_len + right >= window:
+                    if left + common + right >= window:
+                        return True
+
+                    # Right-boundary alignment: align s_run_end with l_run_end when lengths differ
+                    if s_run_len != l_run_len:
+                        right = 0
+                        lim_r = min(window - common, n_s - s_run_end, n_l - l_run_end)
+                        while (
+                            right < lim_r
+                            and shorter[s_run_end + right] == longer[l_run_end + right]
+                        ):
+                            right += 1
+                        if common + right >= window:
                             return True
-                pos_l = longer.find(probe, l_run_end)
-                continue
+
+                    pos_l = longer.find(probe, l_run_end)
+
+            # Skip past this entire uniform run so we never rescan it; the next probe starts
+            # at s_run_end - probe_len + 1 so any match exiting the run is still covered.
+            next_pos = s_run_end - probe_len + 1
+            pos_s = next_pos if next_pos > pos_s + step else pos_s + step
+            continue
+
+        inner_iters = 0
+        while pos_l != -1:
+            if (inner_iters & 31) == 0:
+                _check_corpus_deadline(
+                    deadline_monotonic,
+                    phase="substring match extension",
+                    max_wall_time_s=max_wall_time_s,
+                )
+            inner_iters += 1
 
             left = 0
             lim_l = min(max_ext, pos_s, pos_l)
@@ -363,6 +462,8 @@ def _has_substring_overlap_bounded(a: bytes, b: bytes, window: int) -> bool:
                 return True
             pos_l = longer.find(probe, pos_l + 1)
 
+        pos_s += step
+
     return False
 
 
@@ -370,10 +471,14 @@ def _has_chunk_join_overlap_bytes(
     chunks: tuple[DatasetChunk, ...],
     eval_bytes: bytes,
     window_len: int,
+    *,
+    deadline_monotonic: float | None = None,
+    max_wall_time_s: float | None = None,
 ) -> bool:
     """Return True if any ``window_len``-byte slice of ``eval_bytes`` spans any distinct chunk join (a != b).
 
-    Runs in O(1) extra RAM using C-level ``eval_bytes.find`` on chunk tail/head half-keys.
+    Runs in O(1) extra RAM using C-level ``eval_bytes.find`` on chunk tail/head half-keys,
+    fast-skipping uniform eval runs and enforcing ``deadline_monotonic``.
     """
     if window_len < 2 or len(eval_bytes) < window_len or len(chunks) < 2:
         return False
@@ -382,13 +487,36 @@ def _has_chunk_join_overlap_bytes(
     n_e = len(eval_bytes)
 
     # Case 1: left chunk contributes s >= half bytes -> chunk_a.data[-half:] ends at boundary b_pos
+    last_missing_tail: bytes | None = None
     for ch_a in chunks:
+        _check_corpus_deadline(
+            deadline_monotonic,
+            phase="chunk-join tail scan",
+            max_wall_time_s=max_wall_time_s,
+        )
         data_a = ch_a.data
         if len(data_a) < half:
             continue
         tail_key = data_a[-half:]
+        if tail_key == last_missing_tail:
+            continue
         pos = eval_bytes.find(tail_key)
+        if pos == -1:
+            last_missing_tail = tail_key
+            continue
+
+        tail_uniform = tail_key == tail_key[:1] * half
+        tail_ch = tail_key[0]
+        inner_iters = 0
         while pos != -1:
+            if (inner_iters & 31) == 0:
+                _check_corpus_deadline(
+                    deadline_monotonic,
+                    phase="chunk-join tail match",
+                    max_wall_time_s=max_wall_time_s,
+                )
+            inner_iters += 1
+
             b_pos = pos + half
             if b_pos < n_e:
                 s_max = half
@@ -401,16 +529,48 @@ def _has_chunk_join_overlap_bytes(
                     for ch_b in chunks:
                         if ch_b.chunk_id != ch_a.chunk_id and ch_b.data.startswith(rem):
                             return True
+
+            if tail_uniform and b_pos < n_e and eval_bytes[b_pos] == tail_ch:
+                e_run_start = _scan_uniform_run_start(eval_bytes, pos, tail_ch)
+                if pos >= e_run_start + window_len - 1 - half:
+                    e_run_end = _scan_uniform_run_end(eval_bytes, b_pos, tail_ch)
+                    jump_pos = e_run_end - window_len + 1 - half
+                    if jump_pos > pos + 1:
+                        pos = eval_bytes.find(tail_key, jump_pos)
+                        continue
             pos = eval_bytes.find(tail_key, pos + 1)
 
     # Case 2: left chunk contributes 1 <= s < half -> right chunk contributes >= half bytes at b_pos
+    last_missing_head: bytes | None = None
     for ch_b in chunks:
+        _check_corpus_deadline(
+            deadline_monotonic,
+            phase="chunk-join head scan",
+            max_wall_time_s=max_wall_time_s,
+        )
         data_b = ch_b.data
         if len(data_b) < half:
             continue
         head_key = data_b[:half]
+        if head_key == last_missing_head:
+            continue
         b_pos = eval_bytes.find(head_key, 1)
+        if b_pos == -1:
+            last_missing_head = head_key
+            continue
+
+        head_uniform = head_key == head_key[:1] * half
+        head_ch = head_key[0]
+        inner_iters = 0
         while b_pos != -1:
+            if (inner_iters & 31) == 0:
+                _check_corpus_deadline(
+                    deadline_monotonic,
+                    phase="chunk-join head match",
+                    max_wall_time_s=max_wall_time_s,
+                )
+            inner_iters += 1
+
             r_max = half
             lim_r = min(window_len - 1, len(data_b), n_e - b_pos)
             while r_max < lim_r and data_b[r_max] == eval_bytes[b_pos + r_max]:
@@ -421,6 +581,15 @@ def _has_chunk_join_overlap_bytes(
                 for ch_a in chunks:
                     if ch_a.chunk_id != ch_b.chunk_id and ch_a.data.endswith(pref):
                         return True
+
+            if head_uniform and b_pos + half < n_e and eval_bytes[b_pos + half] == head_ch:
+                e_run_start = _scan_uniform_run_start(eval_bytes, b_pos, head_ch)
+                if b_pos >= e_run_start + window_len - 1:
+                    e_run_end = _scan_uniform_run_end(eval_bytes, b_pos + half, head_ch)
+                    jump_pos = e_run_end - window_len + 1
+                    if jump_pos > b_pos + 1:
+                        b_pos = eval_bytes.find(head_key, jump_pos)
+                        continue
             b_pos = eval_bytes.find(head_key, b_pos + 1)
 
     return False
@@ -429,6 +598,9 @@ def _has_chunk_join_overlap_bytes(
 def _example_crosses_chunk_join(
     chunks: tuple[DatasetChunk, ...],
     example: bytes,
+    *,
+    deadline_monotonic: float | None = None,
+    max_wall_time_s: float | None = None,
 ) -> bool:
     """Return True if a single ``example`` spans any distinct 2-chunk join (a != b) in O(1) extra RAM."""
     window_len = len(example)
@@ -440,7 +612,13 @@ def _example_crosses_chunk_join(
     right_half = example[-half:]
 
     # Case A: split s >= half
-    for ch_a in chunks:
+    for idx, ch_a in enumerate(chunks):
+        if (idx & 31) == 0:
+            _check_corpus_deadline(
+                deadline_monotonic,
+                phase="example chunk-join scan",
+                max_wall_time_s=max_wall_time_s,
+            )
         data_a = ch_a.data
         tail_len = min(len(data_a), window_len - 1)
         if tail_len < half:
@@ -457,7 +635,13 @@ def _example_crosses_chunk_join(
             pos = data_a.find(left_half, pos + 1)
 
     # Case B: split 1 <= s < half
-    for ch_b in chunks:
+    for idx, ch_b in enumerate(chunks):
+        if (idx & 31) == 0:
+            _check_corpus_deadline(
+                deadline_monotonic,
+                phase="example chunk-join scan",
+                max_wall_time_s=max_wall_time_s,
+            )
         data_b = ch_b.data
         head_len = min(len(data_b), window_len - 1)
         if head_len < half:
@@ -481,8 +665,16 @@ def _validate_train_eval_disjoint(
     raw_train: bytes,
     eval_bytes: bytes,
     eval_digest: str,
+    *,
+    deadline_monotonic: float | None = None,
+    max_wall_time_s: float | None = None,
 ) -> None:
     """Enforce strict stride-1 and cross-chunk-join disjointness in bounded O(1) extra RAM."""
+    _check_corpus_deadline(
+        deadline_monotonic,
+        phase="disjointness init",
+        max_wall_time_s=max_wall_time_s,
+    )
     chunk_digests = {c.digest for c in chunks}
     if eval_digest in chunk_digests:
         raise ValidationError("Held-out eval shard digest matches a training chunk")
@@ -490,7 +682,13 @@ def _validate_train_eval_disjoint(
     if eval_bytes in raw_train:
         raise ValidationError("Held-out eval shard appears inside training corpus")
 
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks):
+        if (idx & 63) == 0:
+            _check_corpus_deadline(
+                deadline_monotonic,
+                phase="chunk containment scan",
+                max_wall_time_s=max_wall_time_s,
+            )
         if chunk.data in eval_bytes:
             raise ValidationError(
                 f"Training chunk {chunk.chunk_id} appears inside held-out eval shard"
@@ -498,11 +696,23 @@ def _validate_train_eval_disjoint(
 
     window = min(_DISJOINT_WINDOW_BYTES, len(eval_bytes))
     if window >= _DISJOINT_WINDOW_BYTES and len(raw_train) >= window:
-        if _has_substring_overlap_bounded(raw_train, eval_bytes, window):
+        if _has_substring_overlap_bounded(
+            raw_train,
+            eval_bytes,
+            window,
+            deadline_monotonic=deadline_monotonic,
+            max_wall_time_s=max_wall_time_s,
+        ):
             raise ValidationError(
                 "Held-out eval shard shares verbatim byte overlap with training corpus"
             )
-        if _has_chunk_join_overlap_bytes(chunks, eval_bytes, window):
+        if _has_chunk_join_overlap_bytes(
+            chunks,
+            eval_bytes,
+            window,
+            deadline_monotonic=deadline_monotonic,
+            max_wall_time_s=max_wall_time_s,
+        ):
             raise ValidationError(
                 "Held-out eval shard shares verbatim byte overlap across shuffled training chunk joins"
             )
@@ -524,6 +734,7 @@ class PublicCorpus:
         limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
         if not isinstance(limits, ExecutionLimits):
             raise ValidationError("execution_limits must be an ExecutionLimits instance")
+        deadline = time.monotonic() + limits.max_wall_time_s
 
         # Enforce raw corpus / eval size caps BEFORE UTF-8 encoding, chunking, or overlap checks
         if train_text is not None and len(train_text) > limits.max_shard_bytes:
@@ -567,12 +778,25 @@ class PublicCorpus:
         chunks: list[DatasetChunk] = []
         num_full = len(raw_train) // chunk_size
         for cid in range(num_full):
+            if (cid & 63) == 0:
+                _check_corpus_deadline(
+                    deadline,
+                    phase="chunk hashing",
+                    max_wall_time_s=limits.max_wall_time_s,
+                )
             segment = raw_train[cid * chunk_size : (cid + 1) * chunk_size]
             chunks.append(DatasetChunk(chunk_id=cid, data=segment, digest=blake3_hex(segment)))
 
         chunks_tuple = tuple(chunks)
         eval_digest = blake3_hex(raw_eval)
-        _validate_train_eval_disjoint(chunks_tuple, raw_train, raw_eval, eval_digest)
+        _validate_train_eval_disjoint(
+            chunks_tuple,
+            raw_train,
+            raw_eval,
+            eval_digest,
+            deadline_monotonic=deadline,
+            max_wall_time_s=limits.max_wall_time_s,
+        )
 
         self._raw_train: bytes = raw_train
         self._chunks: tuple[DatasetChunk, ...] = chunks_tuple
@@ -747,14 +971,27 @@ class PublicCorpus:
         # When example_len >= _DISJOINT_WINDOW_BYTES and <= chunk_size, every complete
         # eval example inside raw_train or across any 2-chunk join already contains a
         # _DISJOINT_WINDOW_BYTES-byte substring verified disjoint in __init__().
+        deadline = time.monotonic() + self.execution_limits.max_wall_time_s
+        max_wall = self.execution_limits.max_wall_time_s
         if example_len < _DISJOINT_WINDOW_BYTES:
             for i in range(num_windows):
+                if (i & 15) == 0:
+                    _check_corpus_deadline(
+                        deadline,
+                        phase="round disjointness scan",
+                        max_wall_time_s=max_wall,
+                    )
                 ex = self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
                 if ex in self._raw_train:
                     raise ValidationError(
                         f"Held-out eval shard next-token example (len={example_len}) overlaps training corpus"
                     )
-                if _example_crosses_chunk_join(self._chunks, ex):
+                if _example_crosses_chunk_join(
+                    self._chunks,
+                    ex,
+                    deadline_monotonic=deadline,
+                    max_wall_time_s=max_wall,
+                ):
                     raise ValidationError(
                         f"Held-out eval shard next-token example (len={example_len}) overlaps shuffled chunk join"
                     )
@@ -770,6 +1007,11 @@ class PublicCorpus:
                 if not cids:
                     continue
                 for start_idx in range(0, max(1, len(cids) - span_chunks + 1)):
+                    _check_corpus_deadline(
+                        deadline,
+                        phase="multi-chunk round disjointness scan",
+                        max_wall_time_s=max_wall,
+                    )
                     window_slice = b"".join(
                         self._chunks[cid].data for cid in cids[start_idx : start_idx + span_chunks]
                     )
@@ -784,6 +1026,12 @@ class PublicCorpus:
         # Check any caller-supplied slices lazily (one example at a time, O(1) extra RAM)
         for sl in extra_slices:
             for i in range(num_windows):
+                if (i & 31) == 0:
+                    _check_corpus_deadline(
+                        deadline,
+                        phase="extra slice disjointness scan",
+                        max_wall_time_s=max_wall,
+                    )
                 ex = self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
                 if ex in sl:
                     raise ValidationError(
@@ -863,9 +1111,11 @@ class PublicCorpus:
         """Verify caller-supplied slice and seed against the pinned round assignment."""
         assignment = self.derive_worker_assignment(round_spec, worker_id)
         if assigned_slice is not None:
-            if not isinstance(assigned_slice, (bytes, bytearray)):
-                raise ValidationError("assigned_slice must be bytes")
-            provided = bytes(assigned_slice)
+            provided = snapshot_flat_bytes(
+                assigned_slice,
+                label="assigned_slice",
+                max_bytes=self.execution_limits.max_shard_bytes,
+            )
             self.validate_round_disjoint(round_spec, extra_slices=(provided,))
             provided_digest = blake3_hex(provided)
             if (

@@ -18,6 +18,8 @@ from pu_diloco.spec import (
     ResourceLimitError,
     RoundSpec,
     ValidationError,
+    merge_execution_limits,
+    snapshot_flat_bytes,
     validate_batch_limits,
     validate_execution_limits,
     validate_round_spec_limits,
@@ -66,6 +68,13 @@ def run_local_inner_steps(
         ``(delta, mean_local_loss)`` where ``delta[k] = theta_parent[k] - theta_local[k]``.
     """
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    if not isinstance(limits, ExecutionLimits):
+        raise ValidationError("execution_limits must be an ExecutionLimits instance")
+    shard_snap = snapshot_flat_bytes(
+        shard_bytes,
+        label="shard_bytes",
+        max_bytes=limits.max_shard_bytes,
+    )
     validate_execution_limits(
         round_spec,
         d_model=model_config.d_model,
@@ -75,7 +84,7 @@ def run_local_inner_steps(
         max_model_seq_len=model_config.max_seq_len,
         n_layers=model_config.n_layers,
         limits=limits,
-        shard_len_bytes=len(shard_bytes),
+        shard_len_bytes=len(shard_snap),
     )
     # Validate parent_weights schema strictly BEFORE constructing TinyCausalLM (INV-7 / S2)
     model_config.validate_parameter_state(
@@ -95,9 +104,9 @@ def run_local_inner_steps(
     seq_len = int(inner_cfg["seq_len"])
     steps_h = round_spec.inner_steps_H
 
-    if len(shard_bytes) < seq_len + 1:
+    if len(shard_snap) < seq_len + 1:
         raise ValidationError(
-            f"Worker slice too short ({len(shard_bytes)} bytes) for seq_len={seq_len}"
+            f"Worker slice too short ({len(shard_snap)} bytes) for seq_len={seq_len}"
         )
 
     t_start = time.monotonic()
@@ -111,7 +120,7 @@ def run_local_inner_steps(
         weight_decay=weight_decay,
     )
 
-    shard_buf = bytearray(shard_bytes)
+    shard_buf = bytearray(shard_snap)
     shard_tensor = torch.frombuffer(shard_buf, dtype=torch.uint8)
     generator = torch.Generator(device="cpu")
     generator.manual_seed(int(worker_seed))
@@ -183,8 +192,10 @@ class DiLoCoWorker:
         self.checkpoint_store = checkpoint_store
         self.corpus = corpus
         self.device = device
-        self.execution_limits = (
-            execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+        self.execution_limits = merge_execution_limits(
+            checkpoint_store.execution_limits,
+            corpus.execution_limits,
+            execution_limits,
         )
 
     def compute_round_update(
@@ -195,23 +206,38 @@ class DiLoCoWorker:
         worker_seed: int | None = None,
     ) -> WorkerPreparedRound:
         """Verify local limits, pinned manifests/assignment/checkpoint, run H inner steps, and commit."""
+        eff_limits = merge_execution_limits(
+            self.checkpoint_store.execution_limits,
+            self.corpus.execution_limits,
+            self.execution_limits,
+        )
+        slice_snap: bytes | None = None
+        if assigned_slice is not None:
+            slice_snap = snapshot_flat_bytes(
+                assigned_slice,
+                label="assigned_slice",
+                max_bytes=eff_limits.max_shard_bytes,
+            )
+
         # Enforce local admission limits BEFORE loading parent checkpoint or allocating tensors.
         validate_round_spec_limits(
             round_spec,
-            limits=self.execution_limits,
-            shard_len_bytes=(len(assigned_slice) if assigned_slice is not None else None),
+            limits=eff_limits,
+            shard_len_bytes=(len(slice_snap) if slice_snap is not None else None),
+            max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
         )
         assignment = self.corpus.verify_worker_assignment(
             round_spec,
             self.worker_id,
-            assigned_slice,
+            slice_snap,
             worker_seed=worker_seed,
         )
 
-        # Strict BLAKE3-verified parent checkpoint load with local limits & tensor schema check
-        parent_ckpt = self.checkpoint_store.load_checkpoint(
+        # Require verified committed parent ancestry (genesis or ledger+edge+spec committed)
+        # under the strictest of store, corpus, and worker caps BEFORE training.
+        parent_ckpt = self.checkpoint_store.verify_committed_parent(
             round_spec.parent_checkpoint_digest,
-            execution_limits=self.execution_limits,
+            execution_limits=eff_limits,
         )
         if round_spec.round_id <= parent_ckpt.manifest.round_id:
             raise ValidationError(
@@ -234,8 +260,9 @@ class DiLoCoWorker:
             vocab_size=model_config.vocab_size,
             max_model_seq_len=model_config.max_seq_len,
             n_layers=model_config.n_layers,
-            limits=self.execution_limits,
+            limits=eff_limits,
             shard_len_bytes=len(assignment.slice_bytes),
+            max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
         )
 
         delta, local_loss = run_local_inner_steps(
@@ -245,7 +272,7 @@ class DiLoCoWorker:
             shard_bytes=assignment.slice_bytes,
             worker_seed=assignment.worker_seed,
             device=self.device,
-            execution_limits=self.execution_limits,
+            execution_limits=eff_limits,
         )
 
         codec = str(round_spec.outer_optimizer_config["compression"])
