@@ -73,20 +73,76 @@ fn registered_uvm_major(registry: &str) -> Option<u32> {
     uvm
 }
 
-fn uvm_major() -> io::Result<u32> {
+fn proc_text(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open("/proc/devices")?;
+        .open(path)?;
     // SAFETY: fstatfs initializes stat on success; file remains open.
     let mut stat = unsafe { std::mem::zeroed() };
     sys(unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) }.into())?;
     if stat.f_type != libc::PROC_SUPER_MAGIC {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let registry = io::read_to_string(file.take(1 << 20))?;
+    let text = io::read_to_string(file.take(1 << 20))?;
+    if text.len() == 1 << 20 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(text)
+}
+
+fn uvm_major() -> io::Result<u32> {
+    let registry = proc_text(Path::new("/proc/devices"))?;
     registered_uvm_major(&registry).ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+}
+
+// NVIDIA publishes the Linux minor and the physical UUID in the same
+// record. Neither the PCI directory order nor a CUDA ordinal identifies it.
+fn uuid_for_minor(minor: u32, records: impl Iterator<Item = io::Result<String>>) -> Option<String> {
+    let mut selected = None;
+    let mut seen = std::collections::HashSet::new();
+    for record in records {
+        let record = record.ok()?;
+        let field = |key| {
+            let mut values = record.lines().filter_map(|line| line.strip_prefix(key));
+            let value = values.next()?.trim();
+            values.next().is_none().then_some(value)
+        };
+        let number = field("Device Minor:")?.parse::<u32>().ok()?;
+        let uuid = field("GPU UUID:")?.strip_prefix("GPU-")?;
+        if uuid.len() != 36
+            || !uuid.bytes().enumerate().all(|(i, byte)| match i {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+        {
+            return None;
+        }
+        let uuid = format!("GPU-{}", uuid.to_ascii_lowercase());
+        if !seen.insert(uuid.clone()) {
+            return None;
+        }
+        if number == minor && selected.replace(uuid).is_some() {
+            return None;
+        }
+    }
+    selected
+}
+
+/// Local-only pin for a launch cohort. Do not publish this host identifier
+/// in readiness, logs, or the arithmetic class.
+pub fn gpu_uuid(policy: GpuPolicy) -> Result<Option<String>, SandboxError> {
+    policy.validate()?;
+    let GpuPolicy::Nvidia { device_index, .. } = policy else {
+        return Ok(None);
+    };
+    let gpus =
+        fs::read_dir("/proc/driver/nvidia/gpus").map_err(|_| SandboxError::GpuUnavailable)?;
+    let records = gpus.map(|entry| proc_text(&entry?.path().join("information")));
+    uuid_for_minor(device_index, records)
+        .map(Some)
+        .ok_or(SandboxError::GpuUnavailable)
 }
 
 fn verify_device_number(path: &Path, rdev: libc::dev_t, uvm: Option<u32>) -> io::Result<()> {
@@ -428,6 +484,36 @@ impl Landlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_identity_is_independent_of_enumeration_order() {
+        let a = "GPU-aabbccdd-1234-5678-9012-0123456789ab";
+        let b = "GPU-abcdef01-2345-6789-abcd-ef0123456789";
+        let lookup = |records: &[(u32, &str)]| {
+            uuid_for_minor(
+                7,
+                records.iter().map(|(n, id)| {
+                    Ok(format!(
+                        "GPU UUID:\t{id}\nBus Type: PCIe\nDevice Minor:   {n}\n"
+                    ))
+                }),
+            )
+        };
+        assert_eq!(gpu_uuid(GpuPolicy::Disabled).unwrap(), None);
+        for cards in [vec![(7, a)], vec![(7, a), (2, b)], vec![(2, b), (7, a)]] {
+            assert_eq!(lookup(&cards).as_deref(), Some(a));
+        }
+        for cards in [
+            vec![(2, b)],
+            vec![(7, a), (7, b)],
+            vec![(2, a), (7, a)],
+            vec![(7, "GPU-aabb")],
+            vec![(7, "0,1")],
+            vec![(7, "N/A")],
+        ] {
+            assert_eq!(lookup(&cards), None);
+        }
+    }
 
     #[test]
     fn uvm_requires_one_registered_character_major_for_both_nodes() {

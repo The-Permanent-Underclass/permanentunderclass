@@ -47,6 +47,6 @@ def probe(reader, writer, execution):
 if __name__ == '__main__':
     try:
         with open(0, 'wb', closefd=False) as output:
-            probe(sys.stdin.buffer, output, parse_execution(sys.argv[2:]))
+            probe(sys.stdin.buffer, output, parse_execution(sys.argv[2:], sandboxed=True))
     except (EOFError, ValueError, RuntimeError, OSError, IndexError, MemoryError):
         sys.exit('ERR_GPU_UNAVAILABLE')

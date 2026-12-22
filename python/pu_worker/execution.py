@@ -1,6 +1,7 @@
 """Local execution policy. Never selected by a PU01 request or HF metadata."""
 
 from dataclasses import dataclass
+import os
 import re
 
 import torch
@@ -16,7 +17,7 @@ def vram_fraction(limit, total):
     return limit / total
 
 
-def parse_execution(args):
+def parse_execution(args, *, sandboxed=False):
     values = {}
     for i in range(0, len(args), 2):
         flag = args[i]
@@ -31,6 +32,10 @@ def parse_execution(args):
                 raise ValueError
             value = int(value)
         values[key] = value
+    if sandboxed and values.get('device', 'cpu') != 'cpu':
+        # Only the sandbox constructs this environment. An empty, partial or
+        # ordinal mask must never authorize a worker or the readiness probe.
+        values['expected_uuid'] = os.environ.get('CUDA_VISIBLE_DEVICES', '')
     return Execution(**values)
 
 
@@ -39,6 +44,7 @@ class Execution:
     device: str = 'cpu'
     dtype: str = 'fp32'
     vram_limit_bytes: int | None = None
+    expected_uuid: str | None = None
 
     def __post_init__(self):
         if type(self.dtype) is not str or self.dtype not in DTYPES or type(self.device) is not str:
@@ -69,10 +75,17 @@ class Execution:
         """Worker only. Install allocator limits before transferring any weights."""
         if self.device == 'cpu':
             return f'cpu-{self.dtype}'
+        if self.expected_uuid is not None and (self.device != 'cuda:0' or not re.fullmatch(
+                r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', self.expected_uuid)):
+            raise ValueError('ERR_GPU_UNAVAILABLE')
         idx = int(self.device[5:])
         if not torch.cuda.is_available() or idx >= torch.cuda.device_count():
             raise RuntimeError('ERR_GPU_UNAVAILABLE')
         props = torch.cuda.get_device_properties(idx)
+        if self.expected_uuid is not None:
+            actual = str(getattr(props, 'uuid', '')).removeprefix('GPU-').lower()
+            if torch.cuda.device_count() != 1 or actual != self.expected_uuid[4:]:
+                raise RuntimeError('ERR_GPU_UNAVAILABLE')
         fraction = vram_fraction(self.vram_limit_bytes, props.total_memory)
         torch.cuda.set_device(idx)
         torch.cuda.set_per_process_memory_fraction(fraction, device=idx)

@@ -110,6 +110,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut base = SandboxConfig::new(python, plan.dir.path().join("probe"));
     base.allowed_opcodes = OPS;
     base.gpu_policy = execution.gpu;
+    base.expected_gpu_uuid = pu_sandbox::gpu_uuid(execution.gpu)?;
     base.dtype = execution.dtype;
     base.python = Some(runtime);
     let (mut workers, mut arithmetic_class) = launch_pair(

@@ -94,6 +94,23 @@ fn unavailable_card_never_starts_a_worker() {
     assert!(supervisor.logger.events().is_empty());
 }
 
+#[test]
+fn pre_ioctl_landlock_abis_never_enable_gpu_syscalls() {
+    let instructions = |abi, policy| {
+        build_seccomp_policy(100, 101, abi, true, policy)
+            .into_iter()
+            .map(|s| (s.code, s.jt, s.jf, s.k))
+            .collect::<Vec<_>>()
+    };
+    for abi in 1..5 {
+        assert_eq!(
+            instructions(abi, GPU),
+            instructions(abi, GpuPolicy::Disabled)
+        );
+    }
+    assert_ne!(instructions(5, GPU), instructions(5, GpuPolicy::Disabled));
+}
+
 // Run in a separate test process. No synthetic devices or validation bypass
 // exist in the production launcher. Exercise the GPU Landlock grants and
 // seccomp together with a harmless character inode standing in for the card.
@@ -118,14 +135,26 @@ fn gpu_filter_probe() {
     let mut cfg = SandboxConfig::new(exe, root.join("scratch"));
     cfg.gpu_policy = GPU;
     let scratch = Scratch::create(&cfg.scratch_dir).unwrap();
-    let landlock = Landlock::with_pins(
+    let worker = pin(&cfg.worker_bin).unwrap();
+    let rules = Landlock::with_pins(
         &cfg,
-        &pin(&cfg.worker_bin).unwrap(),
+        &worker,
         &scratch.root,
         vec![pin(Path::new("/dev/zero")).unwrap()],
-    )
-    .unwrap();
-    let code = build_seccomp_policy(100, 101, landlock.abi, true, GPU);
+    );
+    // SAFETY: LANDLOCK_CREATE_RULESET_VERSION takes no user buffer.
+    let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) };
+    assert!(abi >= 1);
+    let landlock = if abi < 5 {
+        assert!(matches!(rules, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+        // Exercise the syscall filter even here, with a CPU-only ruleset
+        // that denies *all* devices. Never grant unmediated GPU access.
+        cfg.gpu_policy = GpuPolicy::Disabled;
+        Landlock::prepare(&cfg, &worker, &scratch.root).unwrap()
+    } else {
+        rules.unwrap()
+    };
+    let code = build_seccomp_policy(100, 101, abi.max(5), true, GPU);
     let program = libc::sock_fprog {
         len: code.len() as u16,
         filter: code.as_ptr().cast_mut(),
@@ -185,11 +214,8 @@ fn gpu_filter_probe() {
         .write(true)
         .open(root.join("outside"))
         .is_err());
-    assert!(fs::File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/zero")
-        .is_ok());
+    let zero = fs::File::options().read(true).write(true).open("/dev/zero");
+    assert_eq!(zero.is_ok(), abi >= 5);
     assert!(fs::File::open("/dev/null").is_err());
     // The parent owns cleanup; this process cannot remove directories.
     std::mem::forget(scratch);

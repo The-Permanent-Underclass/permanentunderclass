@@ -113,6 +113,8 @@ pub struct SandboxConfig {
     pub worker_bin: PathBuf,
     pub python: Option<PythonRuntime>,
     pub gpu_policy: GpuPolicy,
+    /// If set, require the same physical GPU across probe and stage launches.
+    pub expected_gpu_uuid: Option<String>,
     pub dtype: ComputeDtype,
     pub ro_shard_dirs: Vec<PathBuf>,
     /// A new directory in a trusted supervisor-owned parent. Never reused.
@@ -133,6 +135,7 @@ impl SandboxConfig {
             worker_bin,
             python: None,
             gpu_policy: GpuPolicy::Disabled,
+            expected_gpu_uuid: None,
             dtype: ComputeDtype::Fp32,
             scratch_dir,
             ro_shard_dirs: Vec::new(),

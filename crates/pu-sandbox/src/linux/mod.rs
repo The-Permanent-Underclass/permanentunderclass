@@ -12,7 +12,7 @@ mod monitor;
 
 use crate::*;
 pub(crate) use filesystem::pin_devices;
-pub use filesystem::validate_gpu_policy_and_paths;
+pub use filesystem::{gpu_uuid, validate_gpu_policy_and_paths};
 pub use filter::build_seccomp_policy;
 use pu_proto::{Frame, ProtoError, ReceivedFrame, SessionQuota};
 use std::{
@@ -77,8 +77,17 @@ impl Supervisor {
         self.start(config, launch::Program::CudaProbe)
     }
 
-    fn start(&self, config: SandboxConfig, program: launch::Program) -> Result<SandboxedWorker> {
+    fn start(
+        &self,
+        mut config: SandboxConfig,
+        program: launch::Program,
+    ) -> Result<SandboxedWorker> {
         config.validate()?;
+        let identity = gpu_uuid(config.gpu_policy)?;
+        if config.expected_gpu_uuid.is_some() && config.expected_gpu_uuid != identity {
+            return Err(SandboxError::GpuUnavailable);
+        }
+        config.expected_gpu_uuid = identity;
         let (tx, rx) = mpsc::sync_channel(1);
         let state = Arc::new(State {
             supervisor: self.clone(),

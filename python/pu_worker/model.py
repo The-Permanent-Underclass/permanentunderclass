@@ -203,6 +203,24 @@ class RoutedMLP:
         return out.view_as(x)
 
 
+def grouped_attention(q, k, v, mask):
+    """Two bounded matmuls. Fold query groups into rows, never expand cached KV."""
+    batch, heads, length, dim = q.shape
+    end, kv_heads = k.shape[1:3]
+    groups = batch * kv_heads
+    # Explicit contiguous operands avoid hidden broadcast copies in matmul.
+    # Scale out of place: a contiguous view may alias the only cache page.
+    scale = dim ** -0.25
+    query = q.contiguous().view(groups, -1, dim) * scale
+    key = k.transpose(1, 2).contiguous().view(groups, end, dim) * scale
+    scores = torch.bmm(query, key.transpose(1, 2)).float()
+    if mask is not None:
+        scores.view(batch, heads, length, end).masked_fill_(~mask, -math.inf)
+    probabilities = scores.softmax(-1).to(q.dtype)
+    value = v.transpose(1, 2).contiguous().view(groups, end, dim)
+    return torch.bmm(probabilities, value).view(batch, heads, length, dim)
+
+
 class DecoderLayer:
     def __init__(self, weights, prefix, plan, execution, remaining):
         cfg = plan['config']
@@ -249,8 +267,12 @@ class DecoderLayer:
                    for weight, bias in self.projections)
         q = cast(rotate(q, cos, sin), self.dtype).transpose(1, 2)
         k, v = state.append(pos, cast(rotate(k, cos, sin), self.dtype), v)
-        attn = F.scaled_dot_product_attention(q, k.transpose(1, 2), v.transpose(1, 2),
-                                              attn_mask=mask, enable_gqa=self.heads != self.kv_heads)
+        if q.is_cuda:
+            # No SDPA backend selection or implicit FP32/GQA fallback on CUDA.
+            attn = grouped_attention(q, k, v, mask)
+        else:
+            attn = F.scaled_dot_product_attention(q, k.transpose(1, 2), v.transpose(1, 2),
+                                                  attn_mask=mask, enable_gqa=self.heads != self.kv_heads)
         x = x + cast(F.linear(attn.transpose(1, 2).flatten(2), self.out), torch.float32)
         return x + cast(self.mlp(rms(x, self.post, self.eps)), torch.float32)
 
@@ -302,6 +324,10 @@ class DecoderStage:
             raise ValueError
         self.freq = 1. / (theta ** (torch.arange(0, dim, 2, device=self.device).float() / dim))
         self.projected = heads * dim
+        self.kv_projected = kv_heads * dim
+        # Include allocator rounding for all resident model tensors.
+        self.resident_bytes = (max(self.weight_bytes, torch.cuda.memory_allocated(self.device))
+                               if self.cuda else self.weight_bytes)
         self.inner = max(cfg['intermediate_size'], cfg.get('moe_intermediate_size', 0))
         self.experts = plan['experts']
         self.top_k = plan['top_k']
@@ -344,7 +370,7 @@ class DecoderStage:
         size = sum(layer.layout.size(batch, tokens, self.dtype) for layer in self.layers)
         if (self.states or batch <= 0 or not 0 < tokens <= self.context
                 or size + 32 * (tokens + 1) > self.max_bytes
-                or self.cuda and self.weight_bytes + size > self.max_vram_bytes):
+                or self.cuda and self.resident_bytes + size > self.max_vram_bytes):
             return False
         self.states = [PagedCache(layer.layout, batch, tokens, self.execution) for layer in self.layers]
         self.anchors = bytearray(32 * (tokens + 1))
@@ -357,13 +383,25 @@ class DecoderStage:
             return False
         if not self.cuda:
             return True
-        # Peak live temporaries: FP32 residuals/angles, QKV, intermediate
-        # projections, router logits/indices, concatenated KV and SDPA math.
+        return self.forward_bytes(batch, length) <= self.max_vram_bytes
+
+    def forward_bytes(self, batch, length):
+        """CUDA live-storage upper bound, before reading a cut's tensor bytes."""
         rows = batch * length
-        workspace = rows * (4 * (6 * width + 8 * self.projected + 3 * self.inner + self.experts)
-                            + 24 * self.top_k + 12 * self.heads * end)
-        workspace += batch * end * self.projected * 8
-        return self.weight_bytes + self.reserved_kv_bytes + workspace <= self.max_vram_bytes
+        end = self.pos + length
+        # One default stream: :4096:8 cuBLAS plus 4096 KiB cuBLASLt.
+        # Allow 512-byte allocator rounding for each KV page and temporary.
+        pages = (self.capacity + PagedCache.PAGE - 1) // PagedCache.PAGE
+        workspace = (36 << 20) + 512 * (pages * len(self.layers) + 256)
+        # Residuals, norms, RoPE, QKV and output projections, SwiGLU, routing.
+        workspace += rows * (4 * (12 * self.width + 16 * self.projected + 4 * self.inner
+                                   + 2 * self.experts) + 64 * self.top_k)
+        # In addition to the reserved pages: concatenated K+V, contiguous
+        # K+V and scaled K. Charge all five at FP32 even for half precision.
+        workspace += 5 * 4 * batch * end * self.kv_projected
+        # Scores, FP32 softmax, cast probabilities and both boolean masks.
+        workspace += 16 * rows * self.heads * end + 8 * end
+        return self.resident_bytes + self.reserved_kv_bytes + workspace
 
     def forward(self, x, positions):
         if not self.fits_forward(*x.shape):

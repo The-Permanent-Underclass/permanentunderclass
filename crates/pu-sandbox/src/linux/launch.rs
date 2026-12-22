@@ -66,6 +66,16 @@ pub(super) fn spawn(
     group: Option<&Cgroup>,
     program: Program,
 ) -> io::Result<Launch> {
+    spawn_with_rules(cfg, scratch, group, program, Landlock::prepare)
+}
+
+fn spawn_with_rules(
+    cfg: &SandboxConfig,
+    scratch: &Scratch,
+    group: Option<&Cgroup>,
+    program: Program,
+    prepare: impl FnOnce(&SandboxConfig, &File, &File) -> io::Result<Landlock>,
+) -> io::Result<Launch> {
     let membership = group.map(Cgroup::membership).transpose()?;
     let memory_max = match cfg.gpu_policy {
         GpuPolicy::Disabled => None,
@@ -78,7 +88,7 @@ pub(super) fn spawn(
     if !stat.is_file() || stat.mode() & 0o111 == 0 || stat.mode() & 0o6000 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let policy = Landlock::prepare(cfg, &worker, &scratch.root)?;
+    let policy = prepare(cfg, &worker, &scratch.root)?;
     let (ipc, endpoint) = UnixStream::pair()?;
     let (control, report) = UnixStream::pair()?;
     let code = filter::build_seccomp_policy(
@@ -119,10 +129,15 @@ pub(super) fn spawn(
         args.push(CString::new(path.as_os_str().as_bytes())?);
     }
     let mut environment = vec![c"PU_WORKER_FD=0".to_owned(), c"TMPDIR=.".to_owned()];
-    if let GpuPolicy::Nvidia { device_index, .. } = cfg.gpu_policy {
+    if let GpuPolicy::Nvidia { .. } = cfg.gpu_policy {
+        let uuid = cfg
+            .expected_gpu_uuid
+            .as_deref()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
         environment.extend([
-            CString::new(format!("CUDA_VISIBLE_DEVICES={device_index}"))?,
+            CString::new(format!("CUDA_VISIBLE_DEVICES={uuid}"))?,
             c"CUBLAS_WORKSPACE_CONFIG=:4096:8".to_owned(),
+            c"CUBLASLT_WORKSPACE_SIZE=4096".to_owned(),
             c"PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True".to_owned(),
             c"CUDA_CACHE_DISABLE=1".to_owned(),
         ]);
@@ -343,6 +358,77 @@ mod tests {
         assert!(
             matches!(spawn(&cfg, &scratch, None, Program::Worker), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
         );
+    }
+
+    // Requires a real writable delegation, but not an NVIDIA card. Exercise
+    // the GPU pre-exec path with a harmless character node and a blocking
+    // native child. A regular directory cannot pass the fstatfs check.
+    #[test]
+    #[ignore = "run from the pu-supervisor leaf of a delegated memory domain on Landlock ABI 5+"]
+    fn delegated_gpu_launch_and_cleanup() {
+        use std::{fs, io::Write, path::Path};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = SandboxConfig::new(
+            Path::new("/usr/bin/cat").canonicalize().unwrap(),
+            tmp.path().join("scratch"),
+        );
+        cfg.gpu_policy = GpuPolicy::Nvidia {
+            device_index: 7,
+            vram_limit_bytes: crate::MIN_VRAM_BYTES,
+        };
+        cfg.expected_gpu_uuid = Some("GPU-01020304-0506-0708-090a-0b0c0d0e0f10".into());
+        let scratch = Scratch::create(&cfg.scratch_dir).unwrap();
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let parent = own
+            .lines()
+            .find_map(|l| l.strip_prefix("0::/"))
+            .unwrap()
+            .strip_suffix("pu-supervisor")
+            .unwrap();
+        let group = Cgroup::create(&cfg).unwrap().expect("memory delegation");
+        let mut launched = spawn_with_rules(
+            &cfg,
+            &scratch,
+            Some(&group),
+            Program::Worker,
+            |cfg, worker, root| {
+                Landlock::with_pins(cfg, worker, root, vec![pin(Path::new("/dev/zero"))?])
+            },
+        )
+        .unwrap();
+        assert!(launched.status(true).unwrap().cgroup_v2_applied);
+        let pid = launched.child.id();
+        let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let rel = membership
+            .lines()
+            .find_map(|l| l.strip_prefix("0::/"))
+            .unwrap();
+        assert!(rel.starts_with(&format!("{parent}pu-{}-", std::process::id())));
+        let path = Path::new("/sys/fs/cgroup").join(rel);
+        assert_eq!(
+            fs::read_to_string(path.join("cgroup.procs"))
+                .unwrap()
+                .trim(),
+            pid.to_string()
+        );
+        assert_eq!(group.memory_limit().unwrap(), cfg.max_rss_bytes);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: query the owned child into a writable limit structure.
+        assert_eq!(
+            unsafe { libc::prlimit(pid as i32, libc::RLIMIT_AS, ptr::null(), &mut limit) },
+            0
+        );
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (64 << 40, 64 << 40));
+        launched.ipc.write_all(b"ok").unwrap();
+        launched.ipc.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(launched.child.wait().unwrap().success());
+        launched.broker.join().unwrap().unwrap();
+        group.cleanup().unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string("/proc/self/cgroup").unwrap(), own);
     }
 
     #[test]

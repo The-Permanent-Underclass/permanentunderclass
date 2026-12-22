@@ -156,6 +156,6 @@ def serve(root, execution):
 
 if __name__ == '__main__':
     try:
-        serve(Path(sys.argv[2]), parse_execution(sys.argv[3:]))
+        serve(Path(sys.argv[2]), parse_execution(sys.argv[3:], sandboxed=True))
     except (ValueError, RuntimeError, OSError, IndexError, MemoryError):
         sys.exit('ERR_WORKER')
