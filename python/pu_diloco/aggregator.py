@@ -102,6 +102,7 @@ from pu_diloco.spec import (
     validate_eval_limits,
     validate_execution_limits,
     validate_id,
+    validate_round_id,
     validate_round_spec_limits,
 )
 from pu_diloco.worker import run_local_inner_steps
@@ -743,7 +744,13 @@ class ByzantineResilientAggregator:
         if raw is None:
             return {}
         data = parse_store_json(raw, self._evictions_path.name)
-        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("runs"), dict):
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"version", "runs"}
+            or type(data["version"]) is not int
+            or data["version"] != 1
+            or not isinstance(data["runs"], dict)
+        ):
             raise CheckpointIntegrityError("Malformed evicted_workers.json schema")
         runs_out: dict[str, dict[str, dict[str, Any]]] = {}
         for run_id, workers_map in data["runs"].items():
@@ -753,11 +760,10 @@ class ByzantineResilientAggregator:
             for wid, info in workers_map.items():
                 if not isinstance(wid, str) or not wid or not isinstance(info, dict):
                     raise CheckpointIntegrityError(f"Malformed worker eviction entry for {wid!r}")
-                rid = info.get("round_id")
-                reason = info.get("reason")
-                if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1 or not isinstance(reason, str):
+                if set(info) != {"round_id", "reason"} or not isinstance(info["reason"], str):
                     raise CheckpointIntegrityError(f"Malformed eviction metadata for {wid!r}")
-                w_out[wid] = {"round_id": rid, "reason": reason}
+                validate_round_id(info["round_id"], error_cls=CheckpointIntegrityError)
+                w_out[wid] = info
             runs_out[run_id] = w_out
         return runs_out
 
@@ -776,13 +782,14 @@ class ByzantineResilientAggregator:
     ) -> None:
         if not failures:
             return
+        validate_round_id(round_id)
         with self._store_lock():
             runs = self._read_evictions_locked()
             run_map = runs.setdefault(run_id, {})
             changed = False
             for wid, reason in sorted(failures.items()):
                 if wid not in run_map:
-                    run_map[wid] = {"round_id": int(round_id), "reason": str(reason)}
+                    run_map[wid] = {"round_id": round_id, "reason": str(reason)}
                     changed = True
             if changed:
                 self._write_evictions_locked(runs)
@@ -816,12 +823,11 @@ class ByzantineResilientAggregator:
             )
 
         version = pending["version"]
-        if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+        if type(version) is not int or version != 1:
             raise CheckpointIntegrityError(f"Unsupported .pending_commit.json version: {version!r}")
 
         round_id = pending["round_id"]
-        if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 1:
-            raise CheckpointIntegrityError(f"Invalid .pending_commit.json round_id: {round_id!r}")
+        validate_round_id(round_id, error_cls=CheckpointIntegrityError)
 
         parent = pending["parent_checkpoint_digest"]
         child_digest = pending["child_checkpoint_digest"]
@@ -1020,6 +1026,8 @@ class ByzantineResilientAggregator:
 
     def abort_round(self, round_id: int | None = None) -> None:
         """Explicitly cancel an active uncommitted round and release retained reveal buffers."""
+        if round_id is not None:
+            validate_round_id(round_id)
         with self._round_lock:
             if self._active is None:
                 return
@@ -1215,20 +1223,25 @@ class ByzantineResilientAggregator:
                 phase="commit",
             )
 
+    def _require_live_round_locked(self, round_id: int) -> _ActiveRoundState:
+        """Check the round key and deadline before processing a commit or reveal."""
+        validate_round_id(round_id)
+        active = self._active
+        if active is None or active.spec.round_id != round_id:
+            raise ValidationError(f"Round {round_id} is not the active round")
+        if active.phase == "finalizing":
+            raise ValidationError(f"Round {round_id} finalization is already in progress")
+        self._check_deadline(active.spec)
+        return active
+
     def submit_commitment(self, round_id: int, commitment: Commitment) -> None:
         """Accept a worker's Phase-1 BLAKE3 hash commitment prior to commit-window close."""
         with self._round_lock:
-            if self._active is None:
-                raise ValidationError("No active round open")
-            if self._active.phase == "finalizing":
-                raise ValidationError(
-                    f"Round {self._active.spec.round_id} finalization is already in progress"
-                )
-            self._check_deadline(self._active.spec)
-            if self._active.phase != "commit":
+            active = self._require_live_round_locked(round_id)
+            if active.phase != "commit":
                 raise ValidationError("Commit window is already closed")
-            if type(commitment) is not Commitment or type(round_id) is not int:
-                raise ValidationError("Expected a Commitment and integer round_id")
+            if type(commitment) is not Commitment:
+                raise ValidationError("Expected a Commitment")
             # Rebuild and validate every scalar before using it as a key or retaining it.
             commitment = Commitment(
                 round_id=commitment.round_id,
@@ -1238,51 +1251,44 @@ class ByzantineResilientAggregator:
                 commit_digest=commitment.commit_digest,
                 timestamp_ms=commitment.timestamp_ms,
             )
-            if round_id != self._active.spec.round_id or commitment.round_id != self._active.spec.round_id:
+            if commitment.round_id != round_id:
                 raise ValidationError(
-                    f"Commitment round_id ({round_id}/{commitment.round_id}) "
-                    f"does not match active round {self._active.spec.round_id}"
+                    f"Commitment round_id ({commitment.round_id}) does not match active round {round_id}"
                 )
-            persisted_evicted = self.evicted_workers_for_run(self._active.spec.run_id)
-            if commitment.worker_id in self._active.evicted_workers or commitment.worker_id in persisted_evicted:
+            persisted_evicted = self.evicted_workers_for_run(active.spec.run_id)
+            if commitment.worker_id in active.evicted_workers or commitment.worker_id in persisted_evicted:
                 reason = persisted_evicted.get(commitment.worker_id, "replay_audit_failed")
                 raise ValidationError(
                     f"Worker {commitment.worker_id!r} is evicted from run "
-                    f"{self._active.spec.run_id!r}: {reason}"
+                    f"{active.spec.run_id!r}: {reason}"
                 )
-            if commitment.worker_id not in self._active.spec.worker_roster:
+            if commitment.worker_id not in active.spec.worker_roster:
                 raise ValidationError(
                     f"Worker {commitment.worker_id!r} is not in pinned worker_roster for round {round_id}"
                 )
-            if commitment.worker_id in self._active.commitments:
+            if commitment.worker_id in active.commitments:
                 raise DuplicateSubmissionError(
                     f"Worker {commitment.worker_id!r} already committed in round {round_id}"
                 )
-            if len(self._active.commitments) >= self._active.max_participants:
+            if len(active.commitments) >= active.max_participants:
                 raise ValidationError(
-                    f"Round {round_id} reached max_participants limit ({self._active.max_participants})"
+                    f"Round {round_id} reached max_participants limit ({active.max_participants})"
                 )
-            self._active.commitments[commitment.worker_id] = commitment
+            active.commitments[commitment.worker_id] = commitment
 
     def close_commit_window(self, round_id: int) -> None:
         """Freeze Phase-1 commitments, derive post-commitment audit order, and open Phase-2 reveals."""
         with self._round_lock:
-            if self._active is None or self._active.spec.round_id != round_id:
-                raise ValidationError(f"Round {round_id} is not the active round")
-            if self._active.phase == "finalizing":
-                raise ValidationError(
-                    f"Round {self._active.spec.round_id} finalization is already in progress"
-                )
-            self._check_deadline(self._active.spec)
-            if self._active.phase != "commit":
+            active = self._require_live_round_locked(round_id)
+            if active.phase != "commit":
                 raise ValidationError(f"Round {round_id} commit window is already closed")
             # Draw only after the transcript is frozen. A last contributor who
             # knows the other updates must not be able to choose its audit rank.
-            self._active.audit_nonce = token_bytes(32)
-            self._active.audit_order = select_audit_order(
-                self._active.spec, self._active.commitments, nonce=self._active.audit_nonce
+            active.audit_nonce = token_bytes(32)
+            active.audit_order = select_audit_order(
+                active.spec, active.commitments, nonce=active.audit_nonce
             )
-            self._active.phase = "reveal"
+            active.phase = "reveal"
 
     def submit_reveal(
         self,
@@ -1292,37 +1298,30 @@ class ByzantineResilientAggregator:
     ) -> None:
         """Bound-check, snapshot, preflight, and verify a worker's Phase-2 reveal against its commitment."""
         with self._round_lock:
-            if self._active is None or self._active.spec.round_id != round_id:
-                raise ValidationError(f"Round {round_id} is not the active round")
-            if self._active.phase == "finalizing":
-                raise ValidationError(
-                    f"Round {self._active.spec.round_id} finalization is already in progress"
-                )
-            self._check_deadline(self._active.spec)
-            if self._active.phase != "reveal":
+            active = self._require_live_round_locked(round_id)
+            if active.phase != "reveal":
                 raise ValidationError("Cannot reveal before commit window closes")
             validate_id(worker_id, "worker_id")
-            persisted_evicted = self.evicted_workers_for_run(self._active.spec.run_id)
-            if worker_id in self._active.evicted_workers or worker_id in persisted_evicted:
+            persisted_evicted = self.evicted_workers_for_run(active.spec.run_id)
+            if worker_id in active.evicted_workers or worker_id in persisted_evicted:
                 reason = persisted_evicted.get(worker_id, "replay_audit_failed")
                 raise ValidationError(
-                    f"Worker {worker_id!r} is evicted from run {self._active.spec.run_id!r}: {reason}"
+                    f"Worker {worker_id!r} is evicted from run {active.spec.run_id!r}: {reason}"
                 )
-            if worker_id not in self._active.commitments:
+            if worker_id not in active.commitments:
                 raise UncommittedWorkerError(
                     f"Worker {worker_id!r} did not submit a commitment for round {round_id}"
                 )
-            if worker_id in self._active.rejected_workers:
+            if worker_id in active.rejected_workers:
                 raise DuplicateSubmissionError(
                     f"Worker {worker_id!r} was already terminally rejected in round {round_id}: "
-                    f"{self._active.rejected_workers[worker_id]}"
+                    f"{active.rejected_workers[worker_id]}"
                 )
-            if worker_id in self._active.reveals:
+            if worker_id in active.reveals:
                 raise DuplicateSubmissionError(
                     f"Worker {worker_id!r} already opened a reveal for round {round_id}"
                 )
 
-            active = self._active
             raw = (
                 compressed_delta.wire_bytes
                 if isinstance(compressed_delta, CompressedDelta)

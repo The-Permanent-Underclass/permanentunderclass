@@ -36,6 +36,7 @@ from pu_diloco.spec import (
     RoundSpec,
     ValidationError,
     merge_execution_limits,
+    validate_round_id,
 )
 
 try:
@@ -92,8 +93,7 @@ def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
         parent = entry.get("parent_checkpoint_digest")
         rid = entry.get("round_id")
         child = entry.get("child_checkpoint_digest")
-        if type(rid) is not int or not 1 <= rid < 2**64:
-            raise CheckpointIntegrityError(f"Invalid round_id in applied_rounds.json: {rid!r}")
+        validate_round_id(rid, error_cls=CheckpointIntegrityError)
         if not isinstance(parent, str) or not isinstance(child, str):
             raise CheckpointIntegrityError("Non-string digest in applied_rounds.json")
         try:
@@ -662,8 +662,7 @@ def compute_checkpoint_digest(
     Lineage binds every RoundSpec field except the submission deadline. The
     manifest and edge separately pin the full canonical spec, including deadline.
     """
-    if type(round_id) is not int or not 0 <= round_id < 2**64:
-        raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
+    validate_round_id(round_id, allow_genesis=True)
     try:
         parent_bytes = validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
         lineage_bytes = validate_hex_digest(lineage_hash, "lineage_hash")
@@ -744,8 +743,7 @@ class CheckpointManifest:
             if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 1:
                 raise ValueError(f"Unsupported manifest format_version: {raw_ver!r}")
             raw_round_id = data["round_id"]
-            if type(raw_round_id) is not int or not 0 <= raw_round_id < 2**64:
-                raise ValueError(f"Invalid manifest round_id: {raw_round_id!r}")
+            validate_round_id(raw_round_id, allow_genesis=True, error_cls=CheckpointIntegrityError)
             weights_fmt = data["weights_format"]
             if not isinstance(weights_fmt, str) or weights_fmt not in _VALID_WEIGHT_FORMATS:
                 raise ValueError(f"Invalid manifest weights_format: {weights_fmt!r}")
@@ -856,8 +854,7 @@ class LineageEdge:
             if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 1:
                 raise ValueError(f"Unsupported LineageEdge format_version: {raw_ver!r}")
             raw_round_id = data["round_id"]
-            if type(raw_round_id) is not int or not 1 <= raw_round_id < 2**64:
-                raise ValueError(f"Invalid round_id in LineageEdge: {raw_round_id!r}")
+            validate_round_id(raw_round_id, error_cls=CheckpointIntegrityError)
             raw_loss = data["val_loss"]
             if isinstance(raw_loss, bool) or not isinstance(raw_loss, (int, float)):
                 raise ValueError(f"Invalid val_loss in LineageEdge: {raw_loss!r}")
@@ -1004,8 +1001,7 @@ class CheckpointStore:
             validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
         except ValueError as exc:
             raise CheckpointIntegrityError(str(exc)) from exc
-        if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 1:
-            raise CheckpointIntegrityError(f"Invalid round_id for lineage edge: {round_id!r}")
+        validate_round_id(round_id, error_cls=CheckpointIntegrityError)
         return self.edges_dir / f"{parent_checkpoint_digest}_r{round_id}.json"
 
     def resolve_staging_dir(
@@ -1095,8 +1091,7 @@ class CheckpointStore:
         """Serialize and fsync a candidate checkpoint into a hidden staging directory."""
         if not weights:
             raise ValidationError("weights state dict cannot be empty")
-        if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
-            raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
+        validate_round_id(round_id, allow_genesis=True)
         val_f = _normalize_finite_loss(val_loss, "val_loss")
         norm_parent_loss, norm_eval_digest, norm_seq_len, norm_batch_size = (
             _normalize_optional_eval_context(
@@ -1456,6 +1451,7 @@ class CheckpointStore:
         ``verify_lineage_chain`` which additionally require a consistent committed
         ledger mapping in ``applied_rounds.json``.
         """
+        validate_round_id(round_id, error_cls=CheckpointIntegrityError)
         if round_spec.parent_checkpoint_digest != parent_checkpoint_digest:
             raise CheckpointIntegrityError("RoundSpec parent_checkpoint_digest mismatch")
         if round_spec.round_id != round_id:
@@ -1626,6 +1622,7 @@ class CheckpointStore:
         execution_limits: ExecutionLimits | None = None,
     ) -> LineageEdge:
         """Public committed-edge verifier requiring a consistent committed ledger entry in ``applied_rounds.json``."""
+        validate_round_id(round_id, error_cls=CheckpointIntegrityError)
         committed_ledger = self.read_committed_ledger()
         key = (parent_checkpoint_digest, round_id)
         committed_child = committed_ledger.get(key)

@@ -29,6 +29,7 @@ from pu_diloco.spec import (
     ValidationError,
     merge_execution_limits,
     snapshot_flat_bytes,
+    validate_round_id,
 )
 
 # Public-domain prose passages (classical 18th/19th-century literature & essays,
@@ -876,8 +877,7 @@ class PublicCorpus:
         worker_ids: list[str] | tuple[str, ...],
     ) -> dict[str, tuple[int, ...]]:
         """Return deterministic, strictly disjoint chunk_id tuples for each worker."""
-        if not isinstance(round_id, int) or isinstance(round_id, bool) or round_id < 1:
-            raise ValidationError(f"round_id must be >= 1, got {round_id!r}")
+        validate_round_id(round_id)
         if not isinstance(shard_assignment_seed, (bytes, bytearray)) or len(shard_assignment_seed) != 32:
             raise ValidationError("shard_assignment_seed must be 32 bytes")
         if not worker_ids:
@@ -926,8 +926,7 @@ class PublicCorpus:
         worker_id: str,
     ) -> int:
         """Derive a deterministic 63-bit integer RNG seed for a worker in a round."""
-        if not isinstance(round_id, int) or isinstance(round_id, bool) or round_id < 1:
-            raise ValidationError(f"round_id must be >= 1, got {round_id!r}")
+        validate_round_id(round_id)
         if not isinstance(shard_assignment_seed, (bytes, bytearray)) or len(shard_assignment_seed) != 32:
             raise ValidationError("shard_assignment_seed must be 32 bytes")
         if not isinstance(worker_id, str) or not worker_id:

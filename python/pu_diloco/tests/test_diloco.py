@@ -88,6 +88,7 @@ from pu_diloco.spec import (
     ResourceLimitError,
     RoundExpiredError,
     RoundSpec,
+    StageWeight,
     UncommittedWorkerError,
     ValidationError,
     ValidationGateError,
@@ -1976,6 +1977,65 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 agg_wrong_cfg.open_round(spec_r2)
 
+    def test_s9_round_key_rejection_precedes_state_changes_and_frame_access(self) -> None:
+        class TaggedInt(int):
+            pass
+
+        invalid = (True, 1.0, TaggedInt(1), "1", 0, -1, 2**64, 2)
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            spec = self._make_spec(root, corpus, ("a", "b", "c"), inner_steps_H=1)
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            update = DiLoCoWorker("a", store, corpus).compute_round_update(spec)
+            agg.open_round(spec)
+            with mock.patch.object(aggregator_mod, "token_bytes") as entropy:
+                for rid in invalid:
+                    with self.subTest(key=rid, phase="commit"):
+                        with self.assertRaises(ValidationError):
+                            agg.submit_commitment(rid, update.commitment)
+                        with self.assertRaises(ValidationError):
+                            agg.close_commit_window(rid)
+                        with self.assertRaises(ValidationError):
+                            agg.abort_round(rid)
+                entropy.assert_not_called()
+            agg.submit_commitment(1, update.commitment)
+            agg.close_commit_window(1)
+            with mock.patch.object(aggregator_mod, "validate_wire_buffer") as preflight:
+                for rid in invalid:
+                    with self.subTest(key=rid, phase="reveal"), self.assertRaises(ValidationError):
+                        agg.submit_reveal(rid, "a", update.compressed_delta)
+                preflight.assert_not_called()
+            agg.submit_reveal(1, "a", update.compressed_delta)
+            agg.abort_round(None)
+            self.assertIsNone(agg._active)
+            self.assertEqual(agg.applied_rounds, {})
+
+    def test_s9_round_key_u64_boundary_across_sharding_and_lineage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            last = 2**64 - 1
+            spec = self._make_spec(root, corpus, ("a", "b", "c"), round_id=last, inner_steps_H=1)
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec)
+            updates = [DiLoCoWorker(w, store, corpus).compute_round_update(spec) for w in spec.worker_roster]
+            for update in updates:
+                agg.submit_commitment(last, update.commitment)
+            agg.close_commit_window(last)
+            for update in updates:
+                agg.submit_reveal(last, update.commitment.worker_id, update.compressed_delta)
+            child = agg.finalize_round(corpus.eval_bytes).child_checkpoint_digest
+            self.assertEqual(store.verify_persisted_edge(root, last, child, spec).round_id, last)
+            for rid in (0, True, 1.0, 2**64, 10**300):
+                with self.subTest(key=rid):
+                    with self.assertRaises(CheckpointIntegrityError):
+                        store.edge_path(root, rid)
+                    with self.assertRaises(ValidationError):
+                        corpus.derive_worker_seed(round_id=rid, shard_assignment_seed=bytes(32), worker_id="a")
+                    with self.assertRaises(ValidationError):
+                        corpus.assign_disjoint_chunk_ids(round_id=rid, shard_assignment_seed=bytes(32), worker_ids=["a"])
+                    with self.assertRaises(ValidationError):
+                        Commitment.create(round_id=rid, worker_id="a", compressed_delta_digest=root, local_loss=1.0)
+
     def test_s9_round_ordering_active_guard_deadlines_and_terminal_rejection(self) -> None:
         """Fix 5: Enforce monotonic round_id, no active replacement, deadlines, and terminal rejection."""
         workers = ["a", "b", "c", "d"]
@@ -2972,8 +3032,13 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             res = agg.finalize_round(corpus.eval_bytes)
             child_digest = res.child_checkpoint_digest
 
-            # Baseline valid chain verifies cleanly
+            # A numeric alias must never verify against the real integer ledger key.
             self.assertTrue(store.verify_lineage_chain([genesis_digest, child_digest], [spec]))
+            for alias in (True, 1.0):
+                with self.assertRaises(CheckpointIntegrityError):
+                    store.verify_persisted_edge(genesis_digest, alias, child_digest, spec)
+                with self.assertRaises(CheckpointIntegrityError):
+                    store.verify_precommit_edge(genesis_digest, alias, child_digest, spec)
 
             manifest_path = store.checkpoint_path(child_digest) / "manifest.json"
             edge_path = store.edge_path(genesis_digest, 1)
@@ -3942,6 +4007,52 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                     [spec1, spec2],
                 )
             e2_path.write_text(orig_e2, encoding="utf-8")
+
+    def test_inv7_manifest_reservations_reduce_training_capacity_before_allocation(self) -> None:
+        # MX groups round up per row, not over the whole table. Only three rows
+        # of the offloaded lookup table are ever simultaneously resident.
+        stage = dict(
+            weights=(StageWeight("MXFP4", 33, 9, 9), StageWeight("MXFP8", 32, 1_000_000, 3)),
+            max_storage_bytes=9 * 34 + 1_000_000 * 33,
+            batch_size=2, seq_len=47, boundary_width=5 * 384, boundary_dtype="BF16",
+            recurrent_bytes_per_sequence=4096, kv_bytes_per_token=1536,
+            num_experts=73, top_k=32,
+        )
+        resident = 9 * 34 + 3 * 33
+        state = 2 * (4096 + 47 * 1536)
+        cut = 2 * 47 * (5 * 384 * 2 + 32 * 8)
+        cfg = _fast_model_cfg()
+        cap = cfg.expected_parameter_bytes() + resident
+        host = ExecutionLimits(max_parameter_bytes=cap)
+        limits = host.reserve_stage(**stage)
+        self.assertEqual(limits.max_parameter_bytes, cfg.expected_parameter_bytes())
+        self.assertEqual(limits.max_attention_bytes, host.max_attention_bytes - state)
+        self.assertEqual(limits.max_activation_bytes, host.max_activation_bytes - state - cut)
+        self.assertEqual(host.max_parameter_bytes, cap)
+        with self.assertRaises(ResourceLimitError):
+            host.reserve_stage(**dict(stage, max_storage_bytes=stage["max_storage_bytes"] - 1))
+        with self.assertRaises(ResourceLimitError):
+            replace(host, max_activation_bytes=state + cut).reserve_stage(**stage)
+        for change in (
+            dict(top_k=33), dict(top_k=True), dict(num_experts=31), dict(boundary_width=0),
+            dict(weights=(StageWeight("MXFP8", 32, 3, 4),)),
+            dict(weights=(StageWeight("unknown", 32, 3, 3),)),
+        ):
+            with self.assertRaises(ValidationError):
+                host.reserve_stage(**dict(stage, **change))
+
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            spec = self._make_spec(root, corpus, ("a", "b", "c"))
+            short = replace(host, max_parameter_bytes=cap - 1).reserve_stage(**stage)
+            blocked = ByzantineResilientAggregator(store, cfg, corpus=corpus, execution_limits=short)
+            with mock.patch.object(store, "load_checkpoint") as load:
+                with self.assertRaises(ResourceLimitError):
+                    blocked.open_round(spec)
+                load.assert_not_called()
+            admitted = ByzantineResilientAggregator(store, cfg, corpus=corpus, execution_limits=limits)
+            admitted.open_round(spec)
+            admitted.abort_round(1)
 
     def test_inv7_local_execution_limits_reject_before_allocation(self) -> None:
         """Finding 3: Local host batch/token/attention/step/time limits fail before tensor allocation."""
@@ -5620,6 +5731,50 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertEqual(agg.applied_rounds, {})
             self.assertEqual(list(store.edges_dir.iterdir()), [])
             self.assertEqual(list(store.checkpoints_dir.iterdir()), [store.checkpoint_path(root)])
+
+    def test_bad_journal_round_key_preserves_recovery_evidence_before_path_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            journal = store.root_dir / ".pending_commit.json"
+            record = {
+                "version": 1, "parent_checkpoint_digest": "a" * 64,
+                "child_checkpoint_digest": "b" * 64, "lineage_hash": "c" * 64,
+                "staging_name": None, "ckpt_existed_before": False, "edge_existed_before": False,
+            }
+            with mock.patch.object(store, "edge_path") as edge_path:
+                for rid in (True, 1.0, 0, -1, 2**64, 10**300):
+                    with self.subTest(key=rid):
+                        raw = canonical_json_bytes(dict(record, round_id=rid))
+                        journal.write_bytes(raw)
+                        with self.assertRaises(CheckpointIntegrityError):
+                            ByzantineResilientAggregator(store, _fast_model_cfg())
+                        self.assertEqual(journal.read_bytes(), raw)
+                edge_path.assert_not_called()
+            journal.write_bytes(canonical_json_bytes(dict(record, round_id=2**64 - 1)))
+            ByzantineResilientAggregator(store, _fast_model_cfg())
+            self.assertFalse(journal.exists())
+
+    def test_eviction_ledger_rejects_ambiguous_version_and_round_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            agg = ByzantineResilientAggregator(store, _fast_model_cfg())
+            ledger = store.root_dir / "evicted_workers.json"
+            info = {"round_id": 2**64 - 1, "reason": "replay_audit_failed"}
+            runs = {"run": {"a": info}}
+            for invalid in (
+                {"version": 1.0, "runs": runs},
+                {"version": True, "runs": runs},
+                {"version": 1, "runs": runs, "extra": {}},
+                {"version": 1, "runs": {"run": {"a": dict(info, extra=1)}}},
+                {"version": 1, "runs": {"run": {"a": dict(info, round_id=2**64)}}},
+            ):
+                raw = canonical_json_bytes(invalid)
+                ledger.write_bytes(raw)
+                with self.assertRaises(CheckpointIntegrityError):
+                    agg._record_run_evictions("run", 1, {"b": "replay_audit_failed"})
+                self.assertEqual(ledger.read_bytes(), raw)
+            ledger.write_bytes(canonical_json_bytes({"version": 1, "runs": runs}))
+            self.assertEqual(agg.evicted_workers_for_run("run"), {"a": info["reason"]})
 
     def test_duplicate_ledger_fields_do_not_shadow_committed_entries(self) -> None:
         with tempfile.TemporaryDirectory() as td:
