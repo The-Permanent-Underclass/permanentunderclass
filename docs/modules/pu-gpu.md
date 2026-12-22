@@ -6,7 +6,7 @@
 
 Imagine two people working through a long calculation. Each has a calculator and a notebook of earlier results. A faster calculator can save time, and shorter numbers take up less space in the notebook. But rounding two close scores to the same number can change a decision. And lending someone a calculator shouldn't give them access to every machine in the room.
 
-Permanent Underclass needs to run the same model layers on machines with different amounts of memory and computing power. Issue #26 lets the person lending a machine (the *donor*) choose **where two parts of the model run** and **how many bits they use for most calculations**. Each part is a *stage*. Each stage runs in its own restricted process, or *worker*. Both use the same local policy:
+Permanent Underclass needs to run the same model layers on machines with different amounts of memory and computing power. Issue #27 lets the person lending a machine (the *donor*) choose **where two parts of the model run** and **how many bits they use for most calculations**. Each part is a *stage*. Each stage runs in its own restricted process, or *worker*. Both use the same local policy:
 
 - **CPU is the default.** Existing callers get 32-bit floating point (`fp32`) and no NVIDIA device access.
 - **Mixed precision works on CPU and CUDA.** `bf16` and `fp16` use 2 bytes per value instead of 4 for projections and cached keys and values. Sensitive calculations and the numbers passed between processes stay FP32.
@@ -280,7 +280,7 @@ If CUDA never becomes ready, check the flag pair, device minor and driver nodes,
 
 ## 6. File and test map
 
-Paths are relative to the repository root. **New** marks files added by Issue #26; other rows are extensions to existing files.
+Paths are relative to the repository root. **New** marks files added by Issue #27; other rows are extensions to existing files.
 
 | File | Responsibility |
 | --- | --- |
@@ -320,7 +320,7 @@ python3 check.py
 git diff --check
 ```
 
-To isolate Issue #26 after building the binaries:
+To isolate Issue #27 after building the binaries:
 
 ```sh
 cargo test -p pu-sandbox --test redteam_issue_26
