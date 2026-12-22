@@ -158,11 +158,20 @@ impl Policy {
     // Every checker maintains its own cache, even on unselected positions.
     // The selection secret never leaves this client.
     pub fn accepts(&self, stage: u16, a: &StepEvidence, b: &StepEvidence) -> Check<bool> {
-        // Sampling controls only the floating-point comparison. Both peers
-        // already sent discrete routing evidence; never ignore a disagreement.
         if a.peer == b.peer || a.meta != b.meta || a.arith_class != b.arith_class {
             return Err(CheckError::Local);
         }
+        // A local admission failure must not turn a disagreement into a peer fault.
+        if self.spot.is_some()
+            && self
+                .admitted
+                .as_ref()
+                .is_some_and(|classes| classes.get(usize::from(stage)) != Some(&a.arith_class))
+        {
+            return Err(CheckError::Local);
+        }
+        // Sampling controls only the floating-point comparison. Both peers
+        // already sent discrete routing evidence; never ignore a disagreement.
         if a.cut.moe_expert_ids != b.cut.moe_expert_ids
             || a.cut.kv_anchor != b.cut.kv_anchor
             || a.cut.position_ids != b.cut.position_ids
@@ -172,15 +181,7 @@ impl Policy {
         let Some(spot) = self.spot else {
             return self.compare(a, b);
         };
-        if self
-            .admitted
-            .as_ref()
-            .is_some_and(|classes| classes.get(usize::from(stage)) != Some(&a.arith_class))
-        {
-            return Err(CheckError::Local);
-        }
-        // Pin/admit calibration and project the original primary row on every
-        // row; only the pairwise floating comparison is sampled.
+        // Project the primary even when the draw misses.
         let (entry, table) = pinned(a, b)?;
         let left = sketch(a)?;
         if !spot.select_step(&self.secret, a.meta.seq_pos.into(), stage) {
