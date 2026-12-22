@@ -335,6 +335,76 @@ class RedTeamTests(unittest.TestCase):
                 self.assertTrue(all(stage["headroom_bytes"] >= 0 for stage in out["stages"]))
                 self.assertLessEqual(out["stage_count"], layers)
 
+    # --- S6: rejected manifest names must not echo canary markers to stderr ---
+    def test_manifest_rejection_never_echoes_canary_tensor_names(self):
+        canary = "canary-route-secret"
+        names = (
+            f"model.layers.0.{canary}.weight",            # unknown mlp projection
+            f"model.layers.0.self_attn.{canary}.weight",  # unknown attention projection
+            f"model.layers.0.{canary}",                   # unsupported suffix token
+            f"model.{canary}.weight",                     # unknown shared boundary
+        )
+        for name in names:
+            with self.subTest(name=name):
+                self.write(config=CFG1, index={"weight_map": {name: "m.safetensors"}})
+                run = self.assert_exit2(command="size")
+                self.assertNotIn(canary, run.stderr)
+
+    # --- zero active + zero KV + pending-exhausted fleet is infeasible exit 1 ---
+    def test_zero_active_pending_exhausted_is_infeasible_not_invalid(self):
+        state = {"kv_elements_per_token": 0, "recurrent_bytes_per_sequence": 0}
+        config = dict(CFG1, num_hidden_layers=2, pu_planner={"layer_states": [state, state]})
+        sizes = {f"model.layers.{i}.x.weight": 100 for i in range(2)}
+        index = {"weight_map": dict.fromkeys(sizes, "m.safetensors"),
+                 "tensor_bytes": sizes, "tensor_active_bytes": dict.fromkeys(sizes, 0)}
+        no_override = {k: v for k, v in GPU.items() if k != "usable_memory_bytes"}
+        exhausted = (dict(no_override, memory_bytes=100),
+                     dict(GPU, usable_memory_bytes=0),
+                     dict(GPU, usable_memory_bytes=50, pending_bytes=[50, 50], count=2),
+                     dict(GPU, usable_memory_bytes=50, pending_bytes=50))
+        for strategy in ("dp", "largest-remainder"):
+            for bucket in exhausted:
+                with self.subTest(strategy=strategy, bucket=bucket):
+                    self.write(config=config, index=index, fleet={"classes": [bucket]})
+                    model, fleet = load_model(self.config, self.index), load_fleet(self.fleet)
+                    with self.assertRaises(Infeasible):
+                        plan(model, fleet, strategy=strategy)
+                    run = self.run_cli("--strategy", strategy)
+                    self.assertEqual(run.returncode, 1, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                    self.assertNotIn("Traceback", run.stderr)
+            # One remaining byte is enough for a single zero-demand stage.
+            self.write(config=config, index=index, fleet={"classes": [dict(
+                GPU, usable_memory_bytes=50, pending_bytes=[50, 49], count=2)]})
+            run = self.run_cli("--strategy", strategy)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["stages"][0]["headroom_bytes"], 1)
+
+    # --- S2: deeply nested/oversized metadata and truncated UTF-8 frames ---
+    def test_deep_nesting_and_invalid_utf8_frames_reject_cleanly(self):
+        self.write()
+        for path, payload in (
+            (self.config, b"[" * 5000 + b"0" + b"]" * 5000),
+            (self.index, b'{"weight_map":' + b'{"a":' * 3000 + b"1" + b"}" * 3000 + b"}"),
+            (self.fleet, b'{"classes":' + b'[' * 5000 + b']' * 5000 + b"}"),
+        ):
+            with self.subTest(path=path.name):
+                self.write()
+                path.write_bytes(payload)
+                self.assert_exit2(command="plan" if path == self.fleet else "size")
+        # Invalid UTF-8 in each JSON input and safetensors header.
+        for path, cmd in ((self.config, "size"), (self.index, "size"),
+                          (self.fleet, "plan")):
+            with self.subTest(invalid_utf8=path.name):
+                self.write()
+                path.write_bytes(b'{"x":"\xff\xfe"}')
+                self.assert_exit2(command=cmd)
+        self.write()
+        shard = self.root / "m.safetensors"
+        header = b'{"aname":"\xff"}'
+        shard.write_bytes(struct.pack("<Q", len(header)) + header)
+        self.assert_exit2(command="size")
+
 
 if __name__ == "__main__":
     unittest.main()
