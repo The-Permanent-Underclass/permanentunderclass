@@ -10,7 +10,7 @@ use crate::manifest::{ModelManifest, ShardEntry, MAX_MANIFEST_JSON_BYTES};
 use crate::merkle::{validate_chunk_size, StreamingMerkleRoot, CHUNK_DOMAIN};
 use crate::path_safety::{open_standalone_regular_file_anchored, read_file_bounded, CheckedDir};
 use crate::safetensors_io::{
-    parse_safetensors_header_bytes, SafetensorsHeader, MAX_SAFETENSORS_HEADER_BYTES,
+    parse_safetensors_header_bytes_opts, SafetensorsHeader, MAX_SAFETENSORS_HEADER_BYTES,
 };
 use crate::splitter::read_up_to;
 
@@ -75,7 +75,7 @@ pub fn verify_manifest_file(manifest_path: &Path) -> Result<VerificationReport> 
     };
 
     for shard in &manifest.shards {
-        verify_shard_anchored(&store_dir, &manifest, shard, false)?;
+        verify_shard_anchored(&store_dir, &manifest, shard, false, false)?;
         report.verified_shards += 1;
         report.verified_chunks += u64::from(shard.n_chunks);
         report.verified_tensors += shard.expected_tensors.len();
@@ -167,7 +167,7 @@ pub fn verify_stage_range(manifest_path: &Path, range: LayerRange) -> Result<Ver
 
     let mut verified_stage_layer_bytes: u64 = 0;
     for shard in &selected {
-        verify_shard_anchored(&store_dir, &manifest, shard, false)?;
+        verify_shard_anchored(&store_dir, &manifest, shard, false, false)?;
         report.verified_shards += 1;
         report.verified_chunks += u64::from(shard.n_chunks);
         report.verified_tensors += shard.expected_tensors.len();
@@ -207,15 +207,34 @@ pub fn verify_stage_range(manifest_path: &Path, range: LayerRange) -> Result<Ver
     Ok(report)
 }
 
-/// Fail-closed verification of one shard entry against `chunks.idx`, BLAKE3 Merkle root,
-/// exact file size, and exact `safetensors` tensor descriptors.
+/// Fail-closed verification of one shard entry bound strictly to `manifest`, verifying
+/// `manifest.validate()`, exact entry equality by `shard_id` BEFORE opening any files,
+/// `chunks.idx`, BLAKE3 Merkle root, exact file size, and exact `safetensors` tensor descriptors (`INV-2`, `S2`).
 pub fn verify_shard_entry(
     store_root: &Path,
     manifest: &ModelManifest,
     shard: &ShardEntry,
 ) -> Result<SafetensorsHeader> {
+    manifest.validate()?;
+    let pinned_entry = manifest
+        .shards
+        .iter()
+        .find(|s| s.shard_id == shard.shard_id)
+        .ok_or_else(|| {
+            ShardError::ManifestValidation(format!(
+                "shard '{}' is not declared in manifest '{}'",
+                shard.shard_id, manifest.model_id
+            ))
+        })?;
+    if pinned_entry != shard {
+        return Err(ShardError::ManifestValidation(format!(
+            "supplied shard entry '{}' does not match manifest '{}' entry",
+            shard.shard_id, manifest.model_id
+        )));
+    }
+
     let store_dir = CheckedDir::open_existing(store_root)?;
-    let verified = verify_shard_anchored(&store_dir, manifest, shard, false)?;
+    let verified = verify_shard_anchored(&store_dir, manifest, pinned_entry, false, true)?;
     Ok(verified.header)
 }
 
@@ -375,8 +394,9 @@ pub(crate) fn verify_shard_anchored(
     manifest: &ModelManifest,
     shard: &ShardEntry,
     collect_tensor_digests: bool,
+    retain_metadata: bool,
 ) -> Result<VerifiedShardHandle> {
-    // Validate chunk_size and shard entry metadata even when called directly via public API.
+    // Validate chunk_size and shard entry metadata even when called directly.
     validate_chunk_size(manifest.chunk_size)?;
     shard.validate_entry(manifest.num_layers, manifest.chunk_size)?;
 
@@ -408,7 +428,7 @@ pub(crate) fn verify_shard_anchored(
         });
     }
 
-    let (header, tensor_digests) = verify_open_shard_files(
+    let (header, tensor_digests) = verify_open_shard_files_with_hooks(
         &mut shard_file,
         &shard_path,
         &mut idx_file,
@@ -416,6 +436,9 @@ pub(crate) fn verify_shard_anchored(
         shard,
         manifest.chunk_size,
         collect_tensor_digests,
+        retain_metadata,
+        || Ok(()),
+        || Ok(()),
     )?;
 
     Ok(VerifiedShardHandle {
@@ -430,8 +453,10 @@ pub(crate) fn verify_shard_anchored(
 /// Fail-closed bounded-memory verification directly on already-open `(shard_file, idx_file)` descriptors.
 ///
 /// Streams `chunks.idx` in 8 KiB blocks and `shard_file` in 64 KiB blocks using O(log N) Merkle
-/// stack memory (~1 KiB), then binds the parsed `safetensors` header (and optional per-tensor
-/// BLAKE3 digests) to the exact same verified descriptor stream (`INV-2`, `INV-7`, `S2`, `R07`).
+/// stack memory (~1 KiB), captures the bounded header bytes directly from the root-verified stream
+/// (so header parsing is cryptographically authenticated against `expected_root` without rereading
+/// unauthenticated bytes), and when `collect_tensor_digests` is true authenticates every tensor's
+/// BLAKE3 digest against `expected_root` in Pass B (`INV-2`, `INV-7`, `S2`, `R07`).
 pub(crate) fn verify_open_shard_files(
     shard_file: &mut File,
     shard_path: &Path,
@@ -441,6 +466,37 @@ pub(crate) fn verify_open_shard_files(
     chunk_size: u32,
     collect_tensor_digests: bool,
 ) -> Result<(SafetensorsHeader, BTreeMap<String, [u8; 32]>)> {
+    verify_open_shard_files_with_hooks(
+        shard_file,
+        shard_path,
+        idx_file,
+        idx_path,
+        shard,
+        chunk_size,
+        collect_tensor_digests,
+        false,
+        || Ok(()),
+        || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_open_shard_files_with_hooks<F1, F2>(
+    shard_file: &mut File,
+    shard_path: &Path,
+    idx_file: &mut File,
+    idx_path: &Path,
+    shard: &ShardEntry,
+    chunk_size: u32,
+    collect_tensor_digests: bool,
+    retain_metadata: bool,
+    after_idx_pass_hook: F1,
+    after_pass_a_hook: F2,
+) -> Result<(SafetensorsHeader, BTreeMap<String, [u8; 32]>)>
+where
+    F1: FnOnce() -> Result<()>,
+    F2: FnOnce() -> Result<()>,
+{
     let expected_root = shard.chunk_root_bytes()?;
     let expected_idx_bytes = u64::from(shard.n_chunks)
         .checked_mul(32)
@@ -515,9 +571,18 @@ pub(crate) fn verify_open_shard_files(
         }
     }
 
+    after_idx_pass_hook()?;
+
     // 2. Pass A: Stream every chunk with fixed 64 KiB buffer, checking every chunk digest
-    //    against `chunks.idx` BEFORE allocating or parsing the header (`R07`, `S2`).
+    //    against `chunks.idx` and finalizing against `expected_root` BEFORE parsing the header.
+    //    Simultaneously capture the exact bounded header bytes from this root-authenticated stream
+    //    so header parsing NEVER reads unauthenticated bytes from disk (`INV-2`, `R07`, `S2`).
     let mut read_buf = vec![0u8; VERIFY_READ_BUF_BYTES];
+    let mut len_buf = [0u8; 8];
+    let mut header_len_known = false;
+    let mut captured_header_len: u64 = 0;
+    let mut header_target_end: Option<u64> = None;
+    let mut header_bytes: Vec<u8> = Vec::new();
     {
         shard_file
             .seek(SeekFrom::Start(0))
@@ -534,6 +599,7 @@ pub(crate) fn verify_open_shard_files(
             expected_idx_bytes,
         );
 
+        let mut file_pos: u64 = 0;
         let mut remaining = shard.total_bytes;
         while remaining > 0 {
             let want = (read_buf.len() as u64).min(remaining) as usize;
@@ -545,7 +611,58 @@ pub(crate) fn verify_open_shard_files(
                     actual: shard.total_bytes - remaining + (n as u64),
                 });
             }
+            // Verify chunk stream FIRST so corrupt bytes fail with ChunkHashMismatch before
+            // growing `header_bytes`.
             verifier.update(&read_buf[..n])?;
+
+            let slice_start = file_pos;
+            let slice_end = file_pos + (n as u64);
+
+            // Capture header length prefix `[0..8)`.
+            if slice_start < 8 {
+                let copy_end = slice_end.min(8);
+                let dst_start = slice_start as usize;
+                let dst_end = copy_end as usize;
+                let src_len = dst_end - dst_start;
+                len_buf[dst_start..dst_end].copy_from_slice(&read_buf[..src_len]);
+            }
+
+            if !header_len_known && slice_end >= 8 {
+                header_len_known = true;
+                captured_header_len = u64::from_le_bytes(len_buf);
+                if captured_header_len > 0 && captured_header_len <= MAX_SAFETENSORS_HEADER_BYTES {
+                    if let Some(end) = 8u64.checked_add(captured_header_len) {
+                        if end <= shard.total_bytes {
+                            header_target_end = Some(end);
+                        }
+                    }
+                }
+            }
+
+            // Capture bounded header bytes `[8..8+header_len)` from the exact stream verified above,
+            // capping Vec growth at `captured_header_len` so we never overshoot by 2x.
+            if let Some(target_end) = header_target_end {
+                if slice_end > 8 && slice_start < target_end {
+                    let cap_start = slice_start.max(8);
+                    let cap_end = slice_end.min(target_end);
+                    let buf_off = (cap_start - slice_start) as usize;
+                    let buf_len = (cap_end - cap_start) as usize;
+                    let needed = header_bytes.len() + buf_len;
+                    if header_bytes.capacity() < needed {
+                        let max_cap = usize::try_from(captured_header_len)
+                            .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
+                        let next_cap = header_bytes
+                            .capacity()
+                            .saturating_mul(2)
+                            .max(needed)
+                            .min(max_cap);
+                        header_bytes.reserve_exact(next_cap - header_bytes.len());
+                    }
+                    header_bytes.extend_from_slice(&read_buf[buf_off..buf_off + buf_len]);
+                }
+            }
+
+            file_pos = slice_end;
             remaining -= n as u64;
         }
 
@@ -562,16 +679,9 @@ pub(crate) fn verify_open_shard_files(
         verifier.finalize(&expected_root)?;
     }
 
-    // 3. Pass B: Parse safetensors header and bind header (and optionally every tensor's
-    //    payload BLAKE3 digest for reassembly) directly to the verified chunk stream on the
-    //    SAME opened file descriptor so in-place concurrent mutation cannot slip past.
-    shard_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| ShardError::io(shard_path, e))?;
-    idx_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| ShardError::io(idx_path, e))?;
+    after_pass_a_hook()?;
 
+    // Validate header framing from the root-authenticated bytes captured during Pass A.
     if shard.total_bytes < 8 {
         return Err(ShardError::InvalidSafetensorsHeader(format!(
             "file '{}' is too short ({} bytes, minimum 8)",
@@ -579,59 +689,102 @@ pub(crate) fn verify_open_shard_files(
             shard.total_bytes
         )));
     }
-
-    let mut verifier = StreamingChunkVerifier::new(
-        &shard.shard_id,
-        idx_path,
-        idx_file,
-        chunk_size,
-        shard.n_chunks,
-        expected_idx_bytes,
-    );
-
-    let mut len_buf = [0u8; 8];
-    shard_file
-        .read_exact(&mut len_buf)
-        .map_err(|e| ShardError::io(shard_path, e))?;
-    verifier.update(&len_buf)?;
-
-    let header_len = u64::from_le_bytes(len_buf);
-    if header_len == 0 {
+    if captured_header_len == 0 {
         return Err(ShardError::InvalidSafetensorsHeader(
             "header length must be > 0".to_string(),
         ));
     }
-    if header_len > MAX_SAFETENSORS_HEADER_BYTES {
+    if captured_header_len > MAX_SAFETENSORS_HEADER_BYTES {
         return Err(ShardError::HeaderTooLarge {
-            size: header_len,
+            size: captured_header_len,
             max: MAX_SAFETENSORS_HEADER_BYTES,
         });
     }
     let data_start = 8u64
-        .checked_add(header_len)
+        .checked_add(captured_header_len)
         .ok_or(ShardError::ArithmeticOverflow("safetensors data_start"))?;
     if data_start > shard.total_bytes {
         return Err(ShardError::InvalidSafetensorsHeader(format!(
-            "header extends past EOF: 8 + {header_len} > {}",
+            "header extends past EOF: 8 + {captured_header_len} > {}",
             shard.total_bytes
         )));
     }
+    if (header_bytes.len() as u64) != captured_header_len {
+        return Err(ShardError::InvalidSafetensorsHeader(format!(
+            "captured header length {} != declared {}",
+            header_bytes.len(),
+            captured_header_len
+        )));
+    }
 
-    let header_len_usize = usize::try_from(header_len)
-        .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
-    let mut header_bytes = vec![0u8; header_len_usize];
-    shard_file
-        .read_exact(&mut header_bytes)
-        .map_err(|e| ShardError::io(shard_path, e))?;
-    verifier.update(&header_bytes)?;
+    let header_section_digest = if collect_tensor_digests {
+        let mut h = blake3::Hasher::new();
+        h.update(&len_buf);
+        h.update(&header_bytes);
+        Some(*h.finalize().as_bytes())
+    } else {
+        None
+    };
 
-    let header = parse_safetensors_header_bytes(&header_bytes, shard.total_bytes, shard_path)?;
+    let header = parse_safetensors_header_bytes_opts(
+        &header_bytes,
+        shard.total_bytes,
+        shard_path,
+        retain_metadata,
+    )?;
+    // Drop raw header bytes immediately after parsing to minimize peak memory (`INV-7`).
+    drop(header_bytes);
     verify_expected_tensors_against_header(shard, &header)?;
 
     let mut tensor_digests = BTreeMap::new();
     if collect_tensor_digests {
-        // Stream every tensor in exact file offset order, computing its BLAKE3 digest from the
-        // exact bytes verified against `chunks.idx` and `expected_root` in one continuous pass.
+        // 3. Pass B (reassembly only): Stream the entire file from offset 0 through EOF on the
+        //    same open descriptors, authenticating the header section against `header_section_digest`,
+        //    computing every tensor's BLAKE3 digest in file order, and finalizing the full stream
+        //    against the manifest-pinned `expected_root` (`INV-2`, `S2`).
+        shard_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| ShardError::io(shard_path, e))?;
+        idx_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| ShardError::io(idx_path, e))?;
+
+        let mut verifier = StreamingChunkVerifier::new(
+            &shard.shard_id,
+            idx_path,
+            idx_file,
+            chunk_size,
+            shard.n_chunks,
+            expected_idx_bytes,
+        );
+
+        let mut header_recheck = blake3::Hasher::new();
+        let mut header_rem = header.data_start;
+        while header_rem > 0 {
+            let want = (read_buf.len() as u64).min(header_rem) as usize;
+            let n = read_up_to(shard_file, &mut read_buf[..want], shard_path)?;
+            if n < want {
+                return Err(ShardError::FileSizeMismatch {
+                    path: shard_path.to_path_buf(),
+                    expected: shard.total_bytes,
+                    actual: verifier.bytes_fed + (n as u64),
+                });
+            }
+            verifier.update(&read_buf[..n])?;
+            header_recheck.update(&read_buf[..n]);
+            header_rem -= n as u64;
+        }
+        let actual_hdr_digest = *header_recheck.finalize().as_bytes();
+        let expected_hdr_digest = header_section_digest.unwrap();
+        if actual_hdr_digest != expected_hdr_digest {
+            return Err(ShardError::PayloadIntegrityMismatch {
+                shard_id: shard.shard_id.clone(),
+                tensor: "<header>".to_string(),
+                expected: hex::encode(expected_hdr_digest),
+                actual: hex::encode(actual_hdr_digest),
+            });
+        }
+
         let mut ordered: Vec<(&str, u64)> = header
             .tensors
             .values()
@@ -658,7 +811,7 @@ pub(crate) fn verify_open_shard_files(
             tensor_digests.insert(name.to_string(), *tensor_hasher.finalize().as_bytes());
         }
 
-        // Confirm EOF (no concurrent growth).
+        // Confirm EOF (no concurrent growth) and finalize Pass B against `expected_root`.
         let mut extra = [0u8; 1];
         if read_up_to(shard_file, &mut extra, shard_path)? != 0 {
             return Err(ShardError::FileSizeMismatch {
@@ -668,27 +821,6 @@ pub(crate) fn verify_open_shard_files(
             });
         }
         verifier.finalize(&expected_root)?;
-    } else if verifier.cur_len > 0 {
-        // Finish verifying the boundary chunk overlapping the end of the header so the exact
-        // parsed header bytes are cryptographically bound to `chunks.idx`.
-        let mut rem_in_chunk =
-            u64::from(chunk_size - verifier.cur_len).min(shard.total_bytes - verifier.bytes_fed);
-        while rem_in_chunk > 0 {
-            let want = (read_buf.len() as u64).min(rem_in_chunk) as usize;
-            let n = read_up_to(shard_file, &mut read_buf[..want], shard_path)?;
-            if n < want {
-                return Err(ShardError::FileSizeMismatch {
-                    path: shard_path.to_path_buf(),
-                    expected: shard.total_bytes,
-                    actual: verifier.bytes_fed + (n as u64),
-                });
-            }
-            verifier.update(&read_buf[..n])?;
-            rem_in_chunk -= n as u64;
-        }
-        if verifier.bytes_fed == shard.total_bytes && verifier.cur_len > 0 {
-            verifier.finish_current_chunk()?;
-        }
     }
 
     Ok((header, tensor_digests))
@@ -757,4 +889,188 @@ pub(crate) fn verify_expected_tensors_against_header(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::{Seek, SeekFrom, Write};
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::classify::LayerRange;
+    use crate::merkle::{encode_chunks_index, StreamingChunkHasher};
+    use crate::safetensors_io::{write_safetensors_from_slices, TensorDtype};
+    use crate::splitter::{split_model, SplitOptions};
+
+    fn mutate_header_and_index_in_place(shard_path: &Path, idx_path: &Path, chunk_size: u32) {
+        let mut raw = fs::read(shard_path).unwrap();
+        let header_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+        // Replace a valid JSON shape digit or add harmless whitespace? Better: swap two equal-length
+        // shape dimensions (`[8,8]` -> `[4,16]` won't keep byte length, `[16,4]` -> `[8,8]` won't keep
+        // string length; `[16,16]` -> `[32,08]` invalid JSON; `[16,16]` -> `[64, 4]` exact same length!).
+        let hdr_str = std::str::from_utf8(&raw[8..8 + header_len]).unwrap();
+        assert!(
+            hdr_str.contains("[16,16]"),
+            "expected [16,16] in header: {hdr_str}"
+        );
+        let mutated_hdr = hdr_str.replacen("[16,16]", "[64, 4]", 1);
+        assert_eq!(mutated_hdr.len(), header_len);
+        raw[8..8 + header_len].copy_from_slice(mutated_hdr.as_bytes());
+
+        // Overwrite shard IN PLACE (same inode, exact same byte size).
+        let mut sf = OpenOptions::new().write(true).open(shard_path).unwrap();
+        sf.seek(SeekFrom::Start(0)).unwrap();
+        sf.write_all(&raw).unwrap();
+        sf.sync_all().unwrap();
+
+        // Recompute chunks.idx for the mutated shard and overwrite IN PLACE (same inode, exact same size).
+        let mut hasher = StreamingChunkHasher::new(chunk_size).unwrap();
+        hasher.update(&raw).unwrap();
+        let (_, leaves, _) = hasher.finalize().unwrap();
+        let new_idx = encode_chunks_index(&leaves);
+        let mut idxf = OpenOptions::new().write(true).open(idx_path).unwrap();
+        idxf.seek(SeekFrom::Start(0)).unwrap();
+        idxf.write_all(&new_idx).unwrap();
+        idxf.sync_all().unwrap();
+    }
+
+    #[test]
+    fn simultaneous_inplace_header_and_index_mutation_between_passes_rejected() {
+        let tmp = tempdir().unwrap();
+        let hf_dir = tmp.path().join("hf");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&hf_dir).unwrap();
+
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 1,
+            "hidden_size": 16,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![16, 16], vec![0x42u8; 1024]),
+        );
+        write_safetensors_from_slices(
+            &hf_dir.join("model.safetensors"),
+            &tensors,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let mut opts = SplitOptions::new(&hf_dir, &store_dir, vec![LayerRange::new(0, 1).unwrap()]);
+        opts.chunk_size = 128;
+        let manifest = split_model(&opts).unwrap();
+        let shard = &manifest.shards[0];
+        let shard_path = store_dir.join(&shard.relative_path);
+        let idx_path = store_dir.join(&shard.chunks_index_path);
+        let orig_shard = fs::read(&shard_path).unwrap();
+        let orig_idx = fs::read(&idx_path).unwrap();
+
+        // Case 1 (`collect_tensor_digests = false`): mutate BOTH shard header AND chunks.idx in-place
+        // between Pass 1 (index check) and Pass A (stream check), keeping manifest.json unchanged.
+        {
+            let mut sf = File::open(&shard_path).unwrap();
+            let mut idxf = File::open(&idx_path).unwrap();
+            let err = verify_open_shard_files_with_hooks(
+                &mut sf,
+                &shard_path,
+                &mut idxf,
+                &idx_path,
+                shard,
+                manifest.chunk_size,
+                false,
+                false,
+                || {
+                    mutate_header_and_index_in_place(&shard_path, &idx_path, manifest.chunk_size);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ShardError::MerkleRootMismatch { .. }),
+                "case 1: expected MerkleRootMismatch, got: {err}"
+            );
+        }
+
+        // Restore original bytes.
+        fs::write(&shard_path, &orig_shard).unwrap();
+        fs::write(&idx_path, &orig_idx).unwrap();
+
+        // Case 2 (`collect_tensor_digests = false`): mutate BOTH shard header AND chunks.idx in-place
+        // right after Pass A finishes. Parsed header MUST come from the Pass A root-verified bytes
+        // (shape [16, 16]), NEVER from the unauthenticated mutated bytes ([64, 4]) on disk!
+        {
+            let mut sf = File::open(&shard_path).unwrap();
+            let mut idxf = File::open(&idx_path).unwrap();
+            let (hdr, _) = verify_open_shard_files_with_hooks(
+                &mut sf,
+                &shard_path,
+                &mut idxf,
+                &idx_path,
+                shard,
+                manifest.chunk_size,
+                false,
+                false,
+                || Ok(()),
+                || {
+                    mutate_header_and_index_in_place(&shard_path, &idx_path, manifest.chunk_size);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                hdr.tensors["model.layers.0.self_attn.q_proj.weight"].shape,
+                vec![16, 16]
+            );
+        }
+
+        // Restore original bytes.
+        fs::write(&shard_path, &orig_shard).unwrap();
+        fs::write(&idx_path, &orig_idx).unwrap();
+
+        // Case 3 (`collect_tensor_digests = true`): mutate BOTH shard header AND chunks.idx in-place
+        // between Pass A and Pass B, keeping manifest.json unchanged -> rejected immediately!
+        {
+            let mut sf = File::open(&shard_path).unwrap();
+            let mut idxf = File::open(&idx_path).unwrap();
+            let err = verify_open_shard_files_with_hooks(
+                &mut sf,
+                &shard_path,
+                &mut idxf,
+                &idx_path,
+                shard,
+                manifest.chunk_size,
+                true,
+                false,
+                || Ok(()),
+                || {
+                    mutate_header_and_index_in_place(&shard_path, &idx_path, manifest.chunk_size);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ShardError::PayloadIntegrityMismatch { .. }
+                        | ShardError::MerkleRootMismatch { .. }
+                ),
+                "case 3: expected PayloadIntegrityMismatch or MerkleRootMismatch, got: {err}"
+            );
+        }
+    }
 }

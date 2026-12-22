@@ -10,7 +10,7 @@ use pu_shards::{
     verify_manifest_file, verify_shard_entry, verify_stage_range, write_safetensors_from_slices,
     ExpectedTensor, LayerRange, ModelManifest, ShardEntry, ShardError, ShardKind, SplitOptions,
     TensorDtype, MAX_CHUNK_SIZE, MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES,
-    MAX_MANIFEST_JSON_BYTES, MAX_MODEL_LAYERS, MAX_SAFETENSORS_HEADER_BYTES,
+    MAX_MANIFEST_JSON_BYTES, MAX_MODEL_LAYERS, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK,
 };
 use tempfile::tempdir;
 
@@ -197,6 +197,7 @@ fn s2_missing_required_tensor_fails_even_with_recomputed_hash() {
             (desc.dtype, desc.shape.clone(), raw[s..e].to_vec()),
         );
     }
+    fs::remove_file(&shard_path).unwrap();
     write_safetensors_from_slices(&shard_path, &reduced, &BTreeMap::new()).unwrap();
 
     // Case A: pinned manifest (stale hash/size) fails immediately.
@@ -242,6 +243,7 @@ fn s2_unexpected_extra_tensor_and_wrong_shape_or_dtype_fail_verification() {
             "model.layers.0.smuggled.weight".to_string(),
             (TensorDtype::F32, vec![4], vec![0u8; 16]),
         );
+        fs::remove_file(&shard_path).unwrap();
         write_safetensors_from_slices(&shard_path, &with_extra, &BTreeMap::new()).unwrap();
         rehash_tampered_shard_in_manifest(&store_dir, &mut manifest, shard_idx);
 
@@ -277,6 +279,7 @@ fn s2_unexpected_extra_tensor_and_wrong_shape_or_dtype_fail_verification() {
             };
             reshaped.insert(name.clone(), (desc.dtype, shape, raw[s..e].to_vec()));
         }
+        fs::remove_file(&shard_path).unwrap();
         write_safetensors_from_slices(&shard_path, &reshaped, &BTreeMap::new()).unwrap();
         rehash_tampered_shard_in_manifest(&store_dir, &mut manifest, shard_idx);
 
@@ -312,6 +315,7 @@ fn s2_unexpected_extra_tensor_and_wrong_shape_or_dtype_fail_verification() {
             };
             retyped.insert(name.clone(), (dtype, shape, raw[s..e].to_vec()));
         }
+        fs::remove_file(&shard_path).unwrap();
         write_safetensors_from_slices(&shard_path, &retyped, &BTreeMap::new()).unwrap();
         rehash_tampered_shard_in_manifest(&store_dir, &mut manifest, shard_idx);
 
@@ -681,6 +685,7 @@ fn s2_invalid_layer_ranges_and_unclassified_tensors_rejected() {
         "mystery.unknown.weight".to_string(),
         (TensorDtype::F32, vec![4], vec![0u8; 16]),
     );
+    fs::remove_file(hf_unclassified.join("model.safetensors")).unwrap();
     write_safetensors_from_slices(
         &hf_unclassified.join("model.safetensors"),
         &tensors,
@@ -1382,39 +1387,40 @@ fn s2_stage_verification_covers_exact_and_overlapping_supplemental_shards() {
     // - `layers_0001_0002` (LayerRange [1, 2)) holds layer 1 MLP only,
     // - `attn_0000_0002` (supplemental Attn [0, 2)) holds BOTH layer 0 & layer 1 attention tensors
     //   (testing overlapping supplemental ranges across stages 0-1 and 1-2!).
-    let write_hashed_shard = |rel_path: &str,
-                              idx_path: &str,
-                              shard_tensors: &BTreeMap<
-        String,
-        (TensorDtype, Vec<u64>, Vec<u8>),
-    >,
-                              chunk_size: usize| {
-        write_safetensors_from_slices(&store_dir.join(rel_path), shard_tensors, &BTreeMap::new())
-            .unwrap();
-        let raw = fs::read(store_dir.join(rel_path)).unwrap();
-        let leaves: Vec<[u8; 32]> = raw
-            .chunks(chunk_size)
-            .enumerate()
-            .map(|(i, c)| hash_chunk_leaf(i as u32, c))
-            .collect();
-        let root = compute_merkle_root(&leaves).unwrap();
-        fs::write(store_dir.join(idx_path), encode_chunks_index(&leaves)).unwrap();
-        let expected: Vec<ExpectedTensor> = shard_tensors
-            .iter()
-            .map(|(name, (dtype, shape, data))| ExpectedTensor {
-                name: name.clone(),
-                dtype: *dtype,
-                shape: shape.clone(),
-                byte_len: data.len() as u64,
-            })
-            .collect();
-        (
-            raw.len() as u64,
-            leaves.len() as u32,
-            hex::encode(root),
-            expected,
-        )
-    };
+    let write_hashed_shard =
+        |rel_path: &str,
+         idx_path: &str,
+         shard_tensors: &BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)>,
+         chunk_size: usize| {
+            let dst = store_dir.join(rel_path);
+            if dst.exists() {
+                fs::remove_file(&dst).unwrap();
+            }
+            write_safetensors_from_slices(&dst, shard_tensors, &BTreeMap::new()).unwrap();
+            let raw = fs::read(store_dir.join(rel_path)).unwrap();
+            let leaves: Vec<[u8; 32]> = raw
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(i, c)| hash_chunk_leaf(i as u32, c))
+                .collect();
+            let root = compute_merkle_root(&leaves).unwrap();
+            fs::write(store_dir.join(idx_path), encode_chunks_index(&leaves)).unwrap();
+            let expected: Vec<ExpectedTensor> = shard_tensors
+                .iter()
+                .map(|(name, (dtype, shape, data))| ExpectedTensor {
+                    name: name.clone(),
+                    dtype: *dtype,
+                    shape: shape.clone(),
+                    byte_len: data.len() as u64,
+                })
+                .collect();
+            (
+                raw.len() as u64,
+                leaves.len() as u32,
+                hex::encode(root),
+                expected,
+            )
+        };
 
     let mut l0_mlp = BTreeMap::new();
     l0_mlp.insert(
@@ -1870,4 +1876,700 @@ fn s2_split_streams_chunk_index_under_tight_rlimit_as_without_abort_or_leftover_
     let report = verify_manifest_file(&store_dir.join("manifest.json")).unwrap();
     assert_eq!(report.verified_shards, 1);
     assert!(report.verified_chunks > 1_048_576);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_reassemble_drops_per_shard_metadata_under_64mb_rlimit_as() {
+    use std::os::unix::process::CommandExt;
+
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf");
+    let store_dir = tmp.path().join("store");
+    let out_path = tmp.path().join("withmetadata.safetensors");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let num_layers = 16u32;
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": num_layers,
+        "hidden_size": 2,
+        "vocab_size": 16,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "head_dim": 2,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut original_tensors = BTreeMap::new();
+    for layer in 0..num_layers {
+        let name = format!("model.layers.{layer}.self_attn.q_proj.weight");
+        let bytes = vec![(layer as u8).wrapping_add(1); 16];
+        original_tensors.insert(name, (TensorDtype::F32, vec![2, 2], bytes));
+    }
+    write_safetensors_from_slices(
+        &hf_dir.join("model.safetensors"),
+        &original_tensors,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let ranges: Vec<LayerRange> = (0..num_layers)
+        .map(|l| LayerRange::new(l, l + 1).unwrap())
+        .collect();
+    let mut opts = SplitOptions::new(&hf_dir, &store_dir, ranges);
+    // 8 MiB chunk size -> 1 chunk per shard even with 4 MiB __metadata__.
+    opts.chunk_size = 8 * 1024 * 1024;
+    let mut manifest = split_model(&opts).unwrap();
+
+    // Rewrite every one of the 16 shards with a valid 4 MiB `__metadata__` string
+    // (64 MiB aggregate metadata across 16 shards, while manifest.json remains ~11 KiB).
+    let mut meta = BTreeMap::new();
+    meta.insert("pad".to_string(), "A".repeat(4 * 1024 * 1024));
+    for shard_idx in 0..manifest.shards.len() {
+        let shard_path = store_dir.join(&manifest.shards[shard_idx].relative_path);
+        let tname = manifest.shards[shard_idx].expected_tensors[0].name.clone();
+        let mut single = BTreeMap::new();
+        single.insert(tname.clone(), original_tensors[&tname].clone());
+        fs::remove_file(&shard_path).unwrap();
+        write_safetensors_from_slices(&shard_path, &single, &meta).unwrap();
+        rehash_tampered_shard_in_manifest(&store_dir, &mut manifest, shard_idx);
+    }
+
+    let manifest_path = store_dir.join("manifest.json");
+    let bin = env!("CARGO_BIN_EXE_pu-shards");
+
+    let run_under_64mb = |args: &[&str]| {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        // SAFETY: `setrlimit` is async-signal-safe and runs right before `exec`.
+        unsafe {
+            cmd.pre_exec(|| {
+                let as_lim = libc::rlimit {
+                    rlim_cur: 64 * 1024 * 1024,
+                    rlim_max: 64 * 1024 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &as_lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let core_lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_CORE, &core_lim);
+                Ok(())
+            });
+        }
+        cmd.output().unwrap()
+    };
+
+    let verify_out = run_under_64mb(&["verify", "--manifest", manifest_path.to_str().unwrap()]);
+    assert!(
+        verify_out.status.success(),
+        "verify under 64 MiB RLIMIT_AS failed ({:?}): {}",
+        verify_out.status,
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    let reassemble_out = run_under_64mb(&[
+        "reassemble",
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--output",
+        out_path.to_str().unwrap(),
+    ]);
+    assert!(
+        reassemble_out.status.code().is_some(),
+        "reassemble killed by signal {:?}; stderr: {}",
+        reassemble_out.status,
+        String::from_utf8_lossy(&reassemble_out.stderr)
+    );
+    assert!(
+        reassemble_out.status.success(),
+        "reassemble under 64 MiB RLIMIT_AS failed ({:?}): {}",
+        reassemble_out.status,
+        String::from_utf8_lossy(&reassemble_out.stderr)
+    );
+
+    // Reassembled tensors must match original byte-for-byte with zero leftover staging artifacts.
+    let raw = fs::read(&out_path).unwrap();
+    let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+    assert_eq!(st.len(), original_tensors.len());
+    for (name, (_, _, expected_bytes)) in &original_tensors {
+        assert_eq!(st.tensor(name).unwrap().data(), expected_bytes.as_slice());
+    }
+    for entry in fs::read_dir(tmp.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".pu-stage") && !name.ends_with(".part"),
+            "leftover staging artifact: {name}"
+        );
+    }
+}
+
+#[test]
+fn s2_tensor_rank_boundary_enforced_in_safetensors_and_manifest() {
+    let tmp = tempdir().unwrap();
+
+    // Rank == MAX_TENSOR_RANK (16) is accepted.
+    let max_rank_path = tmp.path().join("rank_ok.safetensors");
+    let mut ok_tensors = BTreeMap::new();
+    ok_tensors.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![1u64; MAX_TENSOR_RANK], vec![0u8; 4]),
+    );
+    write_safetensors_from_slices(&max_rank_path, &ok_tensors, &BTreeMap::new()).unwrap();
+    let mut f = File::open(&max_rank_path).unwrap();
+    let hdr = parse_safetensors_header(&mut f, &max_rank_path).unwrap();
+    assert_eq!(
+        hdr.tensors["model.layers.0.self_attn.q_proj.weight"]
+            .shape
+            .len(),
+        MAX_TENSOR_RANK
+    );
+
+    // Rank == MAX_TENSOR_RANK + 1 (17) is rejected directly during safetensors deserialization.
+    let over_rank_path = tmp.path().join("rank_too_high.safetensors");
+    let dims = vec!["1"; MAX_TENSOR_RANK + 1].join(",");
+    let hdr_json = format!(
+        r#"{{"model.layers.0.self_attn.q_proj.weight":{{"dtype":"F32","shape":[{dims}],"data_offsets":[0,4]}}}}"#
+    );
+    let mut bad_f = File::create(&over_rank_path).unwrap();
+    bad_f
+        .write_all(&(hdr_json.len() as u64).to_le_bytes())
+        .unwrap();
+    bad_f.write_all(hdr_json.as_bytes()).unwrap();
+    bad_f.write_all(&[0u8; 4]).unwrap();
+    let mut bad_rf = File::open(&over_rank_path).unwrap();
+    let err = parse_safetensors_header(&mut bad_rf, &over_rank_path).unwrap_err();
+    assert!(
+        err.to_string().contains("tensor rank exceeds maximum"),
+        "expected rank limit error, got: {err}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_excessive_tensor_rank_rejected_in_safetensors_and_manifest_under_64mb_rlimit_as() {
+    use std::os::unix::process::CommandExt;
+
+    let tmp = tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_pu-shards");
+
+    let run_under_64mb = |args: &[&str]| {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        // SAFETY: `setrlimit` is async-signal-safe and runs right before `exec`.
+        unsafe {
+            cmd.pre_exec(|| {
+                let as_lim = libc::rlimit {
+                    rlim_cur: 64 * 1024 * 1024,
+                    rlim_max: 64 * 1024 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_AS, &as_lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let core_lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_CORE, &core_lim);
+                Ok(())
+            });
+        }
+        cmd.output().unwrap()
+    };
+
+    // Build 1,200,000 dimensions of `1` (~2.4 MB JSON array).
+    let mut huge_shape = String::with_capacity(2_400_000);
+    for i in 0..1_200_000usize {
+        if i > 0 {
+            huge_shape.push(',');
+        }
+        huge_shape.push('1');
+    }
+
+    // 1. Excessive-rank safetensors input under 64 MiB RLIMIT_AS -> clean non-zero exit (no SIGABRT).
+    {
+        let hf_dir = tmp.path().join("hf_huge_rank");
+        let store_dir = tmp.path().join("store_huge_rank");
+        fs::create_dir_all(&hf_dir).unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 1,
+            "hidden_size": 2,
+            "vocab_size": 16,
+            "num_attention_heads": 1,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let hdr_json = format!(
+            r#"{{"model.layers.0.self_attn.q_proj.weight":{{"dtype":"F32","shape":[{huge_shape}],"data_offsets":[0,4]}}}}"#
+        );
+        let mut st_file = File::create(hf_dir.join("model.safetensors")).unwrap();
+        st_file
+            .write_all(&(hdr_json.len() as u64).to_le_bytes())
+            .unwrap();
+        st_file.write_all(hdr_json.as_bytes()).unwrap();
+        st_file.write_all(&[0u8; 4]).unwrap();
+
+        let out = run_under_64mb(&[
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            store_dir.to_str().unwrap(),
+            "--ranges",
+            "0-1",
+        ]);
+        assert!(
+            out.status.code().is_some(),
+            "split terminated by signal {:?}; stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "expected excessive rank split to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("tensor rank exceeds maximum"),
+            "expected rank error in stderr, got: {stderr}"
+        );
+        assert!(
+            !store_dir.exists(),
+            "store_dir must not be created on reject"
+        );
+    }
+
+    // 2. Excessive-rank manifest.json under 64 MiB RLIMIT_AS -> clean non-zero exit (no SIGABRT).
+    {
+        let (_tmp_base, store_dir, manifest) = split_fixture(512);
+        let manifest_path = store_dir.join("manifest.json");
+        let base_json = serde_json::to_string(&manifest).unwrap();
+        // Replace the first tensor's shape array with 1,200,000 ones.
+        let marker = r#""shape":[32,16]"#;
+        assert!(
+            base_json.contains(marker),
+            "expected shape marker in base manifest"
+        );
+        let bad_manifest = base_json.replacen(marker, &format!(r#""shape":[{huge_shape}]"#), 1);
+        fs::write(&manifest_path, bad_manifest).unwrap();
+
+        let out = run_under_64mb(&["verify", "--manifest", manifest_path.to_str().unwrap()]);
+        assert!(
+            out.status.code().is_some(),
+            "verify terminated by signal {:?}; stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "expected excessive rank manifest verify to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("tensor rank exceeds maximum"),
+            "expected rank error in stderr, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn s2_verify_shard_entry_binds_entry_strictly_to_manifest_two_store_ab() {
+    let tmp = tempdir().unwrap();
+    let hf_a = tmp.path().join("hf_a");
+    let hf_b = tmp.path().join("hf_b");
+    let store_a = tmp.path().join("store_a");
+    let store_b = tmp.path().join("store_b");
+    fs::create_dir_all(&hf_a).unwrap();
+    fs::create_dir_all(&hf_b).unwrap();
+
+    // Two models A and B with identical layout/names/shapes/dtypes and distinct payloads.
+    make_small_model_with_seed(&hf_a, 0x01);
+    make_small_model_with_seed(&hf_b, 0x99);
+
+    let ranges = vec![
+        LayerRange::new(0, 2).unwrap(),
+        LayerRange::new(2, 4).unwrap(),
+    ];
+    let mut opts_a = SplitOptions::new(&hf_a, &store_a, ranges.clone());
+    opts_a.chunk_size = 512;
+    let manifest_a = split_model(&opts_a).unwrap();
+
+    let mut opts_b = SplitOptions::new(&hf_b, &store_b, ranges);
+    opts_b.chunk_size = 512;
+    let manifest_b = split_model(&opts_b).unwrap();
+
+    assert_eq!(manifest_a.shards[0].shard_id, manifest_b.shards[0].shard_id);
+    assert_ne!(
+        manifest_a.shards[0].chunk_root,
+        manifest_b.shards[0].chunk_root
+    );
+
+    // Valid call: store_a + manifest_a + manifest_a.shards[0] passes.
+    verify_shard_entry(&store_a, &manifest_a, &manifest_a.shards[0]).unwrap();
+
+    // Store B checked against manifest_A + A's entry fails with hash/root mismatch.
+    let err_a_on_b = verify_shard_entry(&store_b, &manifest_a, &manifest_a.shards[0]).unwrap_err();
+    assert!(
+        matches!(
+            err_a_on_b,
+            ShardError::MerkleRootMismatch { .. } | ShardError::ChunkHashMismatch { .. }
+        ),
+        "expected MerkleRootMismatch or ChunkHashMismatch, got: {err_a_on_b}"
+    );
+
+    // Store B checked against manifest_A + B's entry MUST fail with ManifestValidation because
+    // B.shards[0] does not match manifest_A's pinned entry for that shard_id!
+    let err_mismatched =
+        verify_shard_entry(&store_b, &manifest_a, &manifest_b.shards[0]).unwrap_err();
+    assert!(
+        matches!(err_mismatched, ShardError::ManifestValidation(_)),
+        "expected ManifestValidation for cross-model shard entry, got: {err_mismatched}"
+    );
+
+    // Rejection MUST occur BEFORE opening store_root (even when store_root does not exist).
+    let err_missing_dir = verify_shard_entry(
+        &tmp.path().join("nonexistent_store"),
+        &manifest_a,
+        &manifest_b.shards[0],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_missing_dir, ShardError::ManifestValidation(_)),
+        "expected ManifestValidation before opening store_root, got: {err_missing_dir}"
+    );
+}
+
+#[test]
+fn s2_contradictory_kv_capacity_metadata_rejected_in_full_and_stage_verify() {
+    // 1. Non-MLA model: contradictory kv_bytes_per_token_per_layer, zero num_kv_heads,
+    //    zero head_dim, and overflowing dimensions must fail full, stage, AND shard verification.
+    {
+        let (_tmp, store_dir, base) = split_fixture(512);
+        let manifest_path = store_dir.join("manifest.json");
+        assert!(!base.has_mla);
+        // Base fixture is F32 (4 B), num_kv_heads=2, head_dim=4 -> 2*2*4*4 = 64 B/tok/layer.
+        assert_eq!(base.kv_bytes_per_token_per_layer, 64);
+
+        // Tamper kv_bytes_per_token_per_layer to 1.
+        let mut bad_kv = base.clone();
+        bad_kv.kv_bytes_per_token_per_layer = 1;
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&bad_kv).unwrap()).unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+        assert!(matches!(
+            verify_stage_range(&manifest_path, LayerRange::new(0, 2).unwrap()),
+            Err(ShardError::ManifestValidation(_))
+        ));
+        assert!(matches!(
+            verify_shard_entry(&store_dir, &bad_kv, &bad_kv.shards[0]),
+            Err(ShardError::ManifestValidation(_))
+        ));
+
+        // Tamper num_kv_heads = 0.
+        let mut zero_heads = base.clone();
+        zero_heads.num_kv_heads = 0;
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&zero_heads).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+        assert!(matches!(
+            verify_stage_range(&manifest_path, LayerRange::new(0, 2).unwrap()),
+            Err(ShardError::ManifestValidation(_))
+        ));
+        assert!(matches!(
+            verify_shard_entry(&store_dir, &zero_heads, &zero_heads.shards[0]),
+            Err(ShardError::ManifestValidation(_))
+        ));
+
+        // Tamper head_dim = 0.
+        let mut zero_dim = base.clone();
+        zero_dim.head_dim = 0;
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&zero_dim).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ManifestValidation(_))
+        ));
+        assert!(matches!(
+            verify_stage_range(&manifest_path, LayerRange::new(0, 2).unwrap()),
+            Err(ShardError::ManifestValidation(_))
+        ));
+
+        // Overflowing non-MLA KV product (u32::MAX * u32::MAX * 2 * 4 overflows u64).
+        let mut overflow_kv = base.clone();
+        overflow_kv.num_kv_heads = u32::MAX;
+        overflow_kv.head_dim = u32::MAX;
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&overflow_kv).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_manifest_file(&manifest_path),
+            Err(ShardError::ArithmeticOverflow(_))
+        ));
+        assert!(matches!(
+            verify_stage_range(&manifest_path, LayerRange::new(0, 2).unwrap()),
+            Err(ShardError::ArithmeticOverflow(_))
+        ));
+    }
+
+    // 2. MLA model (`has_mla = true`) continues to verify cleanly on its MLA formula even though
+    //    `kv_bytes_per_token_per_layer != 2 * num_kv_heads * head_dim * dtype_bytes`.
+    {
+        let tmp = tempdir().unwrap();
+        let hf_dir = tmp.path().join("mla_hf");
+        let store_dir = tmp.path().join("mla_store");
+        fs::create_dir_all(&hf_dir).unwrap();
+
+        let config = serde_json::json!({
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "model_type": "deepseek_v3",
+            "num_hidden_layers": 2,
+            "hidden_size": 16,
+            "vocab_size": 32,
+            "num_attention_heads": 4,
+            "kv_lora_rank": 64,
+            "qk_rope_head_dim": 16,
+            "torch_dtype": "bfloat16"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut tensors = BTreeMap::new();
+        for l in 0..2 {
+            tensors.insert(
+                format!("model.layers.{l}.self_attn.q_proj.weight"),
+                (TensorDtype::BF16, vec![16, 16], vec![0x22u8; 512]),
+            );
+        }
+        write_safetensors_from_slices(
+            &hf_dir.join("model.safetensors"),
+            &tensors,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let opts = SplitOptions::new(
+            &hf_dir,
+            &store_dir,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let manifest = split_model(&opts).unwrap();
+        assert!(manifest.has_mla);
+        assert_eq!(manifest.kv_bytes_per_token_per_layer, 160);
+        verify_manifest_file(&store_dir.join("manifest.json")).unwrap();
+        verify_stage_range(
+            &store_dir.join("manifest.json"),
+            LayerRange::new(0, 1).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn s2_published_files_respect_umask_077_and_fixture_writer_preserves_symlinks() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Hardened `write_safetensors_from_slices` enforces no-clobber on regular files.
+    {
+        let existing = tmp.path().join("existing.safetensors");
+        let sentinel = b"immutable-existing-file-sentinel";
+        fs::write(&existing, sentinel).unwrap();
+
+        let mut t = BTreeMap::new();
+        t.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![2, 2], vec![0xAAu8; 16]),
+        );
+        let err = write_safetensors_from_slices(&existing, &t, &BTreeMap::new()).unwrap_err();
+        assert!(
+            matches!(err, ShardError::AlreadyExists(_)),
+            "expected AlreadyExists, got: {err}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), sentinel);
+    }
+
+    // 2. Unix: `write_safetensors_from_slices` rejects target symlinks and ancestor symlinks
+    //    without modifying symlink targets.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let target = tmp.path().join("victim.txt");
+        let sentinel = b"victim-must-remain-untouched";
+        fs::write(&target, sentinel).unwrap();
+
+        let link_file = tmp.path().join("symlink.safetensors");
+        symlink(&target, &link_file).unwrap();
+
+        let mut t = BTreeMap::new();
+        t.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![2, 2], vec![0xBBu8; 16]),
+        );
+        let err = write_safetensors_from_slices(&link_file, &t, &BTreeMap::new()).unwrap_err();
+        assert!(
+            matches!(err, ShardError::SymlinkNotAllowed(_)),
+            "expected SymlinkNotAllowed for symlink file, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            sentinel,
+            "symlink target must never be modified"
+        );
+
+        let real_dir = tmp.path().join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+        let err_dir =
+            write_safetensors_from_slices(&link_dir.join("out.safetensors"), &t, &BTreeMap::new())
+                .unwrap_err();
+        assert!(
+            matches!(err_dir, ShardError::SymlinkNotAllowed(_)),
+            "expected SymlinkNotAllowed for symlink parent dir, got: {err_dir}"
+        );
+        assert!(!real_dir.join("out.safetensors").exists());
+    }
+
+    // 3. Unix: Under `umask 077`, split (into new dir AND pre-existing dir) and reassemble
+    //    must NEVER widen permissions to 0o644 — zero group/other bits on every published file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let hf_dir = tmp.path().join("hf_umask");
+        fs::create_dir_all(&hf_dir).unwrap();
+        make_small_model(&hf_dir);
+
+        let bin = env!("CARGO_BIN_EXE_pu-shards");
+        let run_umask_077 = |args: &[&str]| {
+            let mut cmd = Command::new(bin);
+            cmd.args(args);
+            // SAFETY: `umask` is async-signal-safe and only affects the child process before `exec`.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o077);
+                    Ok(())
+                });
+            }
+            cmd.output().unwrap()
+        };
+
+        // Case A: new output store directory + reassembled file.
+        let new_store = tmp.path().join("store_new_umask");
+        let split_a = run_umask_077(&[
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            new_store.to_str().unwrap(),
+            "--ranges",
+            "0-2,2-4",
+            "--chunk-size",
+            "512",
+        ]);
+        assert!(
+            split_a.status.success(),
+            "umask 077 split (new dir) failed: {}",
+            String::from_utf8_lossy(&split_a.stderr)
+        );
+
+        let reassembled = tmp.path().join("reassembled_umask.safetensors");
+        let re_a = run_umask_077(&[
+            "reassemble",
+            "--manifest",
+            new_store.join("manifest.json").to_str().unwrap(),
+            "--output",
+            reassembled.to_str().unwrap(),
+        ]);
+        assert!(
+            re_a.status.success(),
+            "umask 077 reassemble failed: {}",
+            String::from_utf8_lossy(&re_a.stderr)
+        );
+
+        // Case B: pre-existing output store directory.
+        let existing_store = tmp.path().join("store_existing_umask");
+        fs::create_dir_all(&existing_store).unwrap();
+        fs::set_permissions(&existing_store, fs::Permissions::from_mode(0o700)).unwrap();
+        let split_b = run_umask_077(&[
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            existing_store.to_str().unwrap(),
+            "--ranges",
+            "0-2,2-4",
+            "--chunk-size",
+            "512",
+        ]);
+        assert!(
+            split_b.status.success(),
+            "umask 077 split (existing dir) failed: {}",
+            String::from_utf8_lossy(&split_b.stderr)
+        );
+
+        let check_no_group_other = |p: &Path| {
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "file '{}' widened permissions under umask 077: mode 0o{:03o}",
+                p.display(),
+                mode
+            );
+            assert_eq!(
+                mode,
+                0o600,
+                "expected 0o600 under umask 077 for '{}', got 0o{:03o}",
+                p.display(),
+                mode
+            );
+        };
+
+        for store in [&new_store, &existing_store] {
+            let manifest = load_manifest_file(&store.join("manifest.json")).unwrap();
+            check_no_group_other(&store.join("manifest.json"));
+            for shard in &manifest.shards {
+                check_no_group_other(&store.join(&shard.relative_path));
+                check_no_group_other(&store.join(&shard.chunks_index_path));
+            }
+        }
+        check_no_group_other(&reassembled);
+    }
 }

@@ -205,9 +205,9 @@ pub(crate) struct StagedFile {
     pub(crate) path: PathBuf,
     pub(crate) file: File,
     #[cfg(unix)]
+    pub(crate) published_mode: libc::mode_t,
+    #[cfg(unix)]
     pub(crate) pinned: Option<VerifiedInode>,
-    #[cfg(not(unix))]
-    pub(crate) pinned_size: Option<u64>,
 }
 
 /// Owner-isolated (`0o700` on Unix) per-run staging directory anchored inside a `CheckedDir`.
@@ -804,7 +804,9 @@ mod imp {
             Ok(())
         }
 
-        /// Create an exclusive `O_RDWR` staged file (`0o600`) anchored inside this staging directory.
+        /// Create an exclusive `O_RDWR` staged file anchored inside this private `0o700` staging
+        /// directory, capturing the process umask-masked target mode (`0o644 & !umask`) atomically
+        /// from the kernel and locking the staged file to `0o600` while writing (`INV-7`, `R14`).
         pub(crate) fn create_exclusive_staged(&self, base_name: &str) -> Result<StagedFile> {
             let ctx = self.path.join(base_name);
             validate_single_component_name(base_name, &ctx)?;
@@ -815,13 +817,15 @@ mod imp {
             let c = os_str_to_cstring(OsStr::new(&part_name), &full)?;
             let flags =
                 libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-            // SAFETY: `self.fd` is valid, `c` is NUL-terminated, mode `0o600` passed for O_CREAT.
+            // Create inside the `0o700` private staging directory with mode `0o644` so the kernel
+            // atomically computes `0o644 & !umask` without racing on global `umask()`.
+            // SAFETY: `self.fd` is valid, `c` is NUL-terminated, mode `0o644` passed for O_CREAT.
             let raw = unsafe {
                 libc::openat(
                     self.fd.as_raw_fd(),
                     c.as_ptr(),
                     flags,
-                    0o600 as libc::c_uint,
+                    0o644 as libc::c_uint,
                 )
             };
             if raw < 0 {
@@ -833,10 +837,28 @@ mod imp {
             }
             // SAFETY: `raw` is a newly opened valid descriptor owned exclusively by us.
             let file = unsafe { File::from_raw_fd(raw) };
+            let st = match fstat_fd(&file, &full) {
+                Ok(st) => st,
+                Err(e) => {
+                    let _ = self.unlink_name(&part_name);
+                    return Err(e);
+                }
+            };
+            #[allow(clippy::unnecessary_cast)]
+            let published_mode = (st.st_mode & 0o644) as libc::mode_t;
+            // Restrict the staged file to owner-only `0o600` while writing.
+            // SAFETY: `file` is a valid open descriptor owned exclusively by us.
+            let chmod_rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+            if chmod_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = self.unlink_name(&part_name);
+                return Err(ShardError::io(&full, err));
+            }
             Ok(StagedFile {
                 part_name,
                 path: full,
                 file,
+                published_mode,
                 pinned: None,
             })
         }
@@ -1039,9 +1061,10 @@ mod imp {
                 }
             }
 
-            // 4. Restore standard regular permissions on the published inode and unlink staging name.
+            // 4. Restore the process umask-respecting mode (`0o644 & !umask`) on the published
+            //    inode and unlink the staging name. Never widen permissions past the process umask.
             // SAFETY: `staged.file` is a valid open descriptor to the exact published inode.
-            let chmod_rc = unsafe { libc::fchmod(staged.file.as_raw_fd(), 0o644) };
+            let chmod_rc = unsafe { libc::fchmod(staged.file.as_raw_fd(), staged.published_mode) };
             if chmod_rc < 0 {
                 let err = std::io::Error::last_os_error();
                 let _ = self.unlink_name(final_name);
@@ -1083,24 +1106,10 @@ mod imp {
 
     impl StagedFile {
         pub(crate) fn pin_verified(&mut self, _stage_dir: &CheckedDir) -> Result<()> {
-            let meta = reject_symlink(&self.path)?;
-            if !meta.is_file() {
-                return Err(ShardError::NotARegularFile(self.path.clone()));
-            }
-            let fd_meta = self
-                .file
-                .metadata()
-                .map_err(|e| ShardError::io(&self.path, e))?;
-            if !fd_meta.is_file() || fd_meta.len() != meta.len() {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: self.part_name.clone(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: fd_meta.len().to_string(),
-                    actual: meta.len().to_string(),
-                });
-            }
-            self.pinned_size = Some(fd_meta.len());
-            Ok(())
+            Err(ShardError::UnsupportedPlatform(
+                "handle-bound atomic staged publication requires Unix fd-anchored inode verification"
+                    .to_string(),
+            ))
         }
     }
 
@@ -1320,7 +1329,6 @@ mod imp {
                 part_name,
                 path: full,
                 file,
-                pinned_size: None,
             })
         }
 
@@ -1332,41 +1340,14 @@ mod imp {
 
         pub(crate) fn publish_staged_noclobber(
             &self,
-            stage_dir: &CheckedDir,
-            staged: &StagedFile,
-            final_name: &str,
+            _stage_dir: &CheckedDir,
+            _staged: &StagedFile,
+            _final_name: &str,
         ) -> Result<()> {
-            let target = self.path.join(final_name);
-            if self.exists_no_follow(final_name)?.is_some() {
-                return Err(ShardError::AlreadyExists(target));
-            }
-            let pinned_size =
-                staged
-                    .pinned_size
-                    .ok_or_else(|| ShardError::PayloadIntegrityMismatch {
-                        shard_id: final_name.to_string(),
-                        tensor: "<staged-file>".to_string(),
-                        expected: "pinned staged file".to_string(),
-                        actual: "unpinned staged file".to_string(),
-                    })?;
-            let meta = reject_symlink(&staged.path)?;
-            if !meta.is_file() || meta.len() != pinned_size {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: final_name.to_string(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: pinned_size.to_string(),
-                    actual: meta.len().to_string(),
-                });
-            }
-            fs::hard_link(&staged.path, &target).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    ShardError::AlreadyExists(target.clone())
-                } else {
-                    ShardError::io(&target, e)
-                }
-            })?;
-            let _ = stage_dir.unlink_name(&staged.part_name);
-            Ok(())
+            Err(ShardError::UnsupportedPlatform(
+                "handle-bound atomic staged publication requires Unix fd-anchored inode verification"
+                    .to_string(),
+            ))
         }
 
         pub fn sync_dir(&self) {}

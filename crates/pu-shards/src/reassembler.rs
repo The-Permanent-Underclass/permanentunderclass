@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -7,14 +8,23 @@ use crate::path_safety::{
     atomic_write_staged_noclobber, extract_normal_file_name, normalized_parent_dir, CheckedDir,
 };
 use crate::safetensors_io::{
-    build_canonical_safetensors_header, copy_exact_range_hashed, parse_safetensors_header,
-    TensorDescriptor, WriteTensorSpec,
+    build_canonical_safetensors_header_refs, copy_exact_range_hashed, parse_safetensors_header,
+    TensorDescriptor, WriteTensorSpecRef, MAX_SAFETENSORS_HEADER_BYTES,
 };
 use crate::splitter::read_up_to;
-use crate::verifier::{load_manifest_anchored, verify_shard_anchored};
+use crate::verifier::{load_manifest_anchored, verify_shard_anchored, VerifiedShardHandle};
 
 /// Fixed streaming read buffer for staged output verification (`64 KiB`).
 const STAGED_REASSEMBLE_BUF_BYTES: usize = 64 * 1024;
+
+/// Minimal pinned shard source retained during reassembly (drops shard headers and `__metadata__`
+/// immediately after verification so aggregate shard metadata cannot exhaust memory; `INV-7`, `S2`).
+struct PinnedShardSource {
+    shard_id: String,
+    path: PathBuf,
+    file: File,
+    data_start: u64,
+}
 
 /// Summary returned after verifying and reassembling all shards into one `safetensors` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,48 +74,72 @@ where
     }
 
     // 2. Pin ONE validated manifest and ONE anchored store directory handle.
-    let (store_dir, manifest) = load_manifest_anchored(manifest_path)?;
+    let (store_dir, mut manifest) = load_manifest_anchored(manifest_path)?;
 
-    // 3. Verify every shard ONCE anchored to `store_dir`, retaining the opened File handles
-    //    and Merkle-bound per-tensor BLAKE3 digests.
-    let mut sources = Vec::with_capacity(manifest.shards.len());
+    // 3. Verify every shard ONCE anchored to `store_dir`, retaining ONLY the pinned File handles,
+    //    `data_start` offsets, and Merkle-bound per-tensor descriptors/digests. Drop unused shard
+    //    `__metadata__` maps every iteration so aggregate shard metadata cannot accumulate (`INV-7`, `S2`).
+    let mut sources: Vec<PinnedShardSource> = Vec::with_capacity(manifest.shards.len());
     let mut tensor_index: BTreeMap<String, (usize, TensorDescriptor, [u8; 32])> = BTreeMap::new();
 
     for shard in &manifest.shards {
-        let verified = verify_shard_anchored(&store_dir, &manifest, shard, true)?;
+        let VerifiedShardHandle {
+            shard_id,
+            path,
+            file,
+            header,
+            mut tensor_digests,
+        } = verify_shard_anchored(&store_dir, &manifest, shard, true, false)?;
+        let data_start = header.data_start;
+        // Explicitly drop any shard-local metadata before moving on to the next shard.
+        drop(header.metadata);
+
         let src_idx = sources.len();
-        for (name, desc) in &verified.header.tensors {
-            let expected_digest = *verified.tensor_digests.get(name).ok_or_else(|| {
-                ShardError::TensorListMismatch {
-                    shard_id: verified.shard_id.clone(),
-                    details: format!("missing verified digest for tensor '{name}'"),
-                }
-            })?;
+        for (name, desc) in header.tensors {
+            let expected_digest =
+                tensor_digests
+                    .remove(&name)
+                    .ok_or_else(|| ShardError::TensorListMismatch {
+                        shard_id: shard_id.clone(),
+                        details: format!("missing verified digest for tensor '{name}'"),
+                    })?;
             if tensor_index
-                .insert(name.clone(), (src_idx, desc.clone(), expected_digest))
+                .insert(name.clone(), (src_idx, desc, expected_digest))
                 .is_some()
             {
-                return Err(ShardError::DuplicateTensor(name.clone()));
+                return Err(ShardError::DuplicateTensor(name));
             }
         }
-        sources.push(verified);
+        sources.push(PinnedShardSource {
+            shard_id,
+            path,
+            file,
+            data_start,
+        });
     }
 
     // Hook used by regression tests to inject a deterministic same-size in-place mutation
     // between verification and copying.
     after_verify_hook()?;
 
-    let mut specs = Vec::with_capacity(tensor_index.len());
-    for (_, desc, _) in tensor_index.values() {
-        specs.push(WriteTensorSpec {
-            name: desc.name.clone(),
-            dtype: desc.dtype,
-            shape: desc.shape.clone(),
-            byte_len: desc.byte_len(),
-        });
-    }
-
-    let (header_bytes, _) = build_canonical_safetensors_header(&specs, &manifest.source_metadata)?;
+    let (header_bytes, _) = {
+        let spec_refs: Vec<WriteTensorSpecRef<'_>> = tensor_index
+            .values()
+            .map(|(_, desc, _)| WriteTensorSpecRef {
+                name: desc.name.as_str(),
+                dtype: desc.dtype,
+                shape: desc.shape.as_slice(),
+                byte_len: desc.byte_len(),
+            })
+            .collect();
+        build_canonical_safetensors_header_refs(
+            &spec_refs,
+            &manifest.source_metadata,
+            MAX_SAFETENSORS_HEADER_BYTES,
+        )?
+    };
+    let model_id = std::mem::take(&mut manifest.model_id);
+    drop(manifest);
 
     // Ensure output parent directory tree exists without following any symlink.
     let out_dir = CheckedDir::ensure_dir_tree(out_parent)?;
@@ -134,7 +168,6 @@ where
             for (name, (src_idx, desc, expected_digest)) in &tensor_index {
                 let src = &mut sources[*src_idx];
                 let abs_offset = src
-                    .header
                     .data_start
                     .checked_add(desc.data_offsets.0)
                     .ok_or(ShardError::ArithmeticOverflow("reassemble source offset"))?;
@@ -248,7 +281,7 @@ where
     )?;
 
     Ok(ReassembleReport {
-        model_id: manifest.model_id,
+        model_id,
         output_path: output_path.to_path_buf(),
         tensor_count: tensor_index.len(),
         total_bytes,

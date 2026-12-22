@@ -5,14 +5,24 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
 
-use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Result, ShardError};
+use crate::path_safety::{
+    atomic_write_staged_noclobber, extract_normal_file_name, normalized_parent_dir, CheckedDir,
+};
 
 /// Official Hugging Face `safetensors` (0.6.2) maximum JSON header size (`100,000,000` bytes).
 pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100_000_000;
+
+/// Maximum permitted tensor rank (number of shape dimensions) enforced directly during JSON
+/// deserialization before allocating or cloning shape vectors (`INV-7`, `S2`).
+pub const MAX_TENSOR_RANK: usize = 16;
+
+/// Maximum permitted tensor descriptors in a single safetensors file or model (`INV-7`, `S2`).
+pub const MAX_TOTAL_TENSORS: usize = 500_000;
 
 /// Copy buffer size for streaming tensor payloads (`256 KiB`).
 const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
@@ -244,6 +254,162 @@ where
     deserializer.deserialize_map(UniqueStringMapVisitor)
 }
 
+/// Deserialize a tensor `shape` JSON array while enforcing `MAX_TENSOR_RANK` directly inside
+/// the streaming `SeqAccess` visitor BEFORE allocating or cloning unbounded shape vectors (`INV-7`, `S2`).
+pub(crate) fn deserialize_bounded_shape<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedShapeVisitor;
+
+    impl<'de> Visitor<'de> for BoundedShapeVisitor {
+        type Value = Vec<u64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                f,
+                "a tensor shape array of at most {MAX_TENSOR_RANK} u64 dimensions"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_TENSOR_RANK);
+            let mut shape = Vec::with_capacity(cap);
+            while let Some(dim) = seq.next_element::<u64>()? {
+                if shape.len() >= MAX_TENSOR_RANK {
+                    return Err(de::Error::custom(format!(
+                        "tensor rank exceeds maximum allowed {MAX_TENSOR_RANK}"
+                    )));
+                }
+                shape.push(dim);
+            }
+            Ok(shape)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedShapeVisitor)
+}
+
+/// Deserialize a JSON array with a hard element-count cap enforced directly during streaming
+/// deserialization BEFORE allocating unbounded vectors (`INV-7`, `S2`).
+pub(crate) fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct BoundedVecVisitor<T, const MAX: usize>(std::marker::PhantomData<T>);
+
+    impl<'de, T, const MAX: usize> Visitor<'de> for BoundedVecVisitor<T, MAX>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a JSON array of at most {MAX} elements")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX).min(1024);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(item) = seq.next_element::<T>()? {
+                if out.len() >= MAX {
+                    return Err(de::Error::custom(format!(
+                        "array length exceeds maximum allowed {MAX}"
+                    )));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedVecVisitor::<T, MAX>(std::marker::PhantomData))
+}
+
+/// Zero-retention string validator for `__metadata__` values when metadata is not retained:
+/// validates that the value is a JSON string without copying borrowed strings onto the heap.
+struct ValidatedStringDiscard;
+
+impl<'de> Deserialize<'de> for ValidatedStringDiscard {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DiscardStrVisitor;
+
+        impl Visitor<'_> for DiscardStrVisitor {
+            type Value = ValidatedStringDiscard;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON string")
+            }
+
+            fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(ValidatedStringDiscard)
+            }
+
+            fn visit_string<E>(self, _v: String) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(ValidatedStringDiscard)
+            }
+        }
+
+        deserializer.deserialize_str(DiscardStrVisitor)
+    }
+}
+
+/// Validates a `__metadata__` JSON object (unique string keys, string values) without retaining
+/// arbitrarily large metadata value strings in memory (`INV-7`, `S2`).
+struct ValidatedUniqueStringMapDiscard;
+
+impl<'de> Deserialize<'de> for ValidatedUniqueStringMapDiscard {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DiscardMapVisitor;
+
+        impl<'de> Visitor<'de> for DiscardMapVisitor {
+            type Value = ValidatedUniqueStringMapDiscard;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with unique string keys and string values")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen_keys = std::collections::HashSet::new();
+                while let Some((k, _)) = map.next_entry::<String, ValidatedStringDiscard>()? {
+                    if !seen_keys.insert(k.clone()) {
+                        return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
+                    }
+                }
+                Ok(ValidatedUniqueStringMapDiscard)
+            }
+        }
+
+        deserializer.deserialize_map(DiscardMapVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 struct UniqueStringMap(
     #[serde(deserialize_with = "deserialize_unique_string_map")] BTreeMap<String, String>,
@@ -252,6 +418,7 @@ struct UniqueStringMap(
 #[derive(Deserialize)]
 struct RawTensorInfo {
     dtype: String,
+    #[serde(deserialize_with = "deserialize_bounded_shape")]
     shape: Vec<u64>,
     data_offsets: [u64; 2],
 }
@@ -262,6 +429,7 @@ struct ParsedRawHeader {
 }
 
 struct SafetensorsHeaderSeed<'a> {
+    retain_metadata: bool,
     duplicate_tensor: &'a mut Option<String>,
     header_error: &'a mut Option<String>,
 }
@@ -288,24 +456,37 @@ impl<'de> Visitor<'de> for SafetensorsHeaderSeed<'_> {
     where
         A: MapAccess<'de>,
     {
-        let mut metadata: Option<BTreeMap<String, String>> = None;
+        let mut saw_metadata = false;
+        let mut metadata: BTreeMap<String, String> = BTreeMap::new();
         let mut tensors: BTreeMap<String, RawTensorInfo> = BTreeMap::new();
 
         while let Some(key) = map.next_key::<String>()? {
             if key == "__metadata__" {
-                if metadata.is_some() {
+                if saw_metadata {
                     *self.header_error =
                         Some("duplicate '__metadata__' key in safetensors header".to_string());
                     return Err(de::Error::custom("duplicate '__metadata__' key"));
                 }
-                let parsed = map.next_value::<UniqueStringMap>()?;
-                metadata = Some(parsed.0);
+                saw_metadata = true;
+                if self.retain_metadata {
+                    let parsed = map.next_value::<UniqueStringMap>()?;
+                    metadata = parsed.0;
+                } else {
+                    let _ = map.next_value::<ValidatedUniqueStringMapDiscard>()?;
+                }
                 continue;
             }
 
             if key.is_empty() {
                 *self.header_error = Some("tensor name must not be empty".to_string());
                 return Err(de::Error::custom("empty tensor name"));
+            }
+
+            if tensors.len() >= MAX_TOTAL_TENSORS {
+                *self.header_error = Some(format!(
+                    "tensor count exceeds maximum allowed {MAX_TOTAL_TENSORS}"
+                ));
+                return Err(de::Error::custom("tensor count exceeds limit"));
             }
 
             if tensors.contains_key(&key) {
@@ -317,22 +498,30 @@ impl<'de> Visitor<'de> for SafetensorsHeaderSeed<'_> {
             tensors.insert(key, info);
         }
 
-        Ok(ParsedRawHeader {
-            metadata: metadata.unwrap_or_default(),
-            tensors,
-        })
+        Ok(ParsedRawHeader { metadata, tensors })
     }
 }
 
 /// Parse and strictly validate a `safetensors` binary header from already-read header bytes (`S2`).
 ///
-/// Rejects duplicate JSON keys during streaming deserialization before any map collapsing,
-/// validates all tensor `dtype`, `shape`, overflow-safe byte sizes, in-bounds `data_offsets`,
-/// and exact non-overlapping tight coverage of `[0, data_len)`.
+/// Rejects duplicate JSON keys and excessive tensor ranks during streaming deserialization
+/// before allocating unbounded vectors, validates all tensor `dtype`, `shape`, overflow-safe
+/// byte sizes, in-bounds `data_offsets`, and exact non-overlapping tight coverage of `[0, data_len)`.
 pub fn parse_safetensors_header_bytes(
     header_bytes: &[u8],
     file_len: u64,
     path: &Path,
+) -> Result<SafetensorsHeader> {
+    parse_safetensors_header_bytes_opts(header_bytes, file_len, path, true)
+}
+
+/// Internal variant allowing callers that do not use per-shard `__metadata__` (verification and
+/// reassembly) to strictly validate `__metadata__` without retaining large value strings in RAM.
+pub(crate) fn parse_safetensors_header_bytes_opts(
+    header_bytes: &[u8],
+    file_len: u64,
+    path: &Path,
+    retain_metadata: bool,
 ) -> Result<SafetensorsHeader> {
     let header_len = header_bytes.len() as u64;
     if header_len == 0 {
@@ -365,6 +554,7 @@ pub fn parse_safetensors_header_bytes(
     let mut header_error: Option<String> = None;
     let mut de = serde_json::Deserializer::from_str(header_str);
     let parsed = match (SafetensorsHeaderSeed {
+        retain_metadata,
         duplicate_tensor: &mut duplicate_tensor,
         header_error: &mut header_error,
     })
@@ -523,11 +713,162 @@ pub struct WriteTensorSpec {
     pub byte_len: u64,
 }
 
+/// Borrowed tensor specification used to stream-build canonical `safetensors` headers
+/// without cloning tensor names or shape vectors.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriteTensorSpecRef<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) dtype: TensorDtype,
+    pub(crate) shape: &'a [u64],
+    pub(crate) byte_len: u64,
+}
+
 #[derive(Serialize)]
 struct HeaderTensorJson<'a> {
     dtype: &'static str,
     shape: &'a [u64],
     data_offsets: [u64; 2],
+}
+
+/// Bounded streaming JSON byte sink that aborts immediately if output exceeds `max_bytes`
+/// without allocating a `serde_json::Value` DOM or overshooting `max_bytes` (`INV-7`, `S2`).
+struct BoundedHeaderWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    attempted_bytes: u64,
+    exceeded: bool,
+}
+
+impl BoundedHeaderWriter {
+    fn new(max_bytes: u64) -> Result<Self> {
+        let max_usize = usize::try_from(max_bytes)
+            .map_err(|_| ShardError::ArithmeticOverflow("header max_bytes usize"))?;
+        Ok(Self {
+            buf: Vec::new(),
+            max_bytes: max_usize,
+            attempted_bytes: 0,
+            exceeded: false,
+        })
+    }
+}
+
+impl Write for BoundedHeaderWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let new_len = (self.buf.len() as u64).saturating_add(data.len() as u64);
+        if new_len > self.max_bytes as u64 {
+            self.exceeded = true;
+            self.attempted_bytes = new_len;
+            return Err(std::io::Error::other(
+                "safetensors header exceeds maximum size",
+            ));
+        }
+        let needed = self.buf.len() + data.len();
+        if self.buf.capacity() < needed {
+            let target_cap = self
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .max(4096)
+                .min(self.max_bytes);
+            self.buf.reserve_exact(target_cap - self.buf.len());
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream-build the canonical deterministic `safetensors` JSON header bytes from borrowed tensor
+/// descriptors, enforcing `MAX_TENSOR_RANK` and `MAX_SAFETENSORS_HEADER_BYTES` incrementally
+/// without allocating intermediate `serde_json::Value` trees (`INV-7`, `S2`).
+pub(crate) fn build_canonical_safetensors_header_refs(
+    sorted_tensors: &[WriteTensorSpecRef<'_>],
+    metadata: &BTreeMap<String, String>,
+    max_header_bytes: u64,
+) -> Result<(Vec<u8>, u64)> {
+    let mut offset: u64 = 0;
+    let mut entries = Vec::with_capacity(sorted_tensors.len());
+    for (idx, spec) in sorted_tensors.iter().enumerate() {
+        if spec.name.is_empty() || spec.name == "__metadata__" {
+            return Err(ShardError::InvalidSafetensorsHeader(format!(
+                "invalid tensor name '{}'",
+                spec.name
+            )));
+        }
+        if spec.shape.len() > MAX_TENSOR_RANK {
+            return Err(ShardError::TensorRankTooLarge {
+                tensor: spec.name.to_string(),
+                rank: spec.shape.len(),
+                max: MAX_TENSOR_RANK,
+            });
+        }
+        let expected_len = spec.dtype.checked_byte_len(spec.shape)?;
+        if expected_len != spec.byte_len {
+            return Err(ShardError::TensorByteLengthMismatch {
+                tensor: spec.name.to_string(),
+                expected: expected_len,
+                actual: spec.byte_len,
+            });
+        }
+        let end = offset
+            .checked_add(spec.byte_len)
+            .ok_or(ShardError::ArithmeticOverflow("safetensors write offset"))?;
+        entries.push((idx, offset, end));
+        offset = end;
+    }
+
+    // Sort indices by canonical tensor name so JSON keys emit in deterministic BTreeMap order.
+    entries.sort_by(|a, b| sorted_tensors[a.0].name.cmp(sorted_tensors[b.0].name));
+    for win in entries.windows(2) {
+        if sorted_tensors[win[0].0].name == sorted_tensors[win[1].0].name {
+            return Err(ShardError::DuplicateTensor(
+                sorted_tensors[win[0].0].name.to_string(),
+            ));
+        }
+    }
+
+    let mut writer = BoundedHeaderWriter::new(max_header_bytes)?;
+    {
+        let mut ser = serde_json::Serializer::new(&mut writer);
+        let map_len = entries.len() + usize::from(!metadata.is_empty());
+        let serialize_res: std::result::Result<(), serde_json::Error> = (|| {
+            let mut map = ser.serialize_map(Some(map_len))?;
+            let mut wrote_metadata = metadata.is_empty();
+            for &(idx, start, end) in &entries {
+                let spec = &sorted_tensors[idx];
+                if !wrote_metadata && spec.name > "__metadata__" {
+                    map.serialize_entry("__metadata__", metadata)?;
+                    wrote_metadata = true;
+                }
+                let entry = HeaderTensorJson {
+                    dtype: spec.dtype.as_str(),
+                    shape: spec.shape,
+                    data_offsets: [start, end],
+                };
+                map.serialize_entry(spec.name, &entry)?;
+            }
+            if !wrote_metadata {
+                map.serialize_entry("__metadata__", metadata)?;
+            }
+            map.end()
+        })();
+
+        if let Err(e) = serialize_res {
+            if writer.exceeded {
+                return Err(ShardError::HeaderTooLarge {
+                    size: writer.attempted_bytes,
+                    max: max_header_bytes,
+                });
+            }
+            return Err(ShardError::json("serialize safetensors header", e));
+        }
+    }
+
+    Ok((writer.buf, offset))
 }
 
 /// Build the canonical deterministic `safetensors` JSON header bytes for a sorted slice of tensors.
@@ -536,50 +877,16 @@ pub fn build_canonical_safetensors_header(
     sorted_tensors: &[WriteTensorSpec],
     metadata: &BTreeMap<String, String>,
 ) -> Result<(Vec<u8>, u64)> {
-    let mut map = serde_json::Map::new();
-
-    if !metadata.is_empty() {
-        let mut meta_map = serde_json::Map::new();
-        for (k, v) in metadata {
-            meta_map.insert(k.clone(), Value::String(v.clone()));
-        }
-        map.insert("__metadata__".to_string(), Value::Object(meta_map));
-    }
-
-    let mut offset: u64 = 0;
-    for spec in sorted_tensors {
-        let expected_len = spec.dtype.checked_byte_len(&spec.shape)?;
-        if expected_len != spec.byte_len {
-            return Err(ShardError::TensorByteLengthMismatch {
-                tensor: spec.name.clone(),
-                expected: expected_len,
-                actual: spec.byte_len,
-            });
-        }
-        let end = offset
-            .checked_add(spec.byte_len)
-            .ok_or(ShardError::ArithmeticOverflow("safetensors write offset"))?;
-        let entry = HeaderTensorJson {
-            dtype: spec.dtype.as_str(),
-            shape: &spec.shape,
-            data_offsets: [offset, end],
-        };
-        let val = serde_json::to_value(entry)
-            .map_err(|e| ShardError::json("serialize tensor header entry", e))?;
-        map.insert(spec.name.clone(), val);
-        offset = end;
-    }
-
-    let header_bytes = serde_json::to_vec(&Value::Object(map))
-        .map_err(|e| ShardError::json("serialize safetensors header", e))?;
-    if (header_bytes.len() as u64) > MAX_SAFETENSORS_HEADER_BYTES {
-        return Err(ShardError::HeaderTooLarge {
-            size: header_bytes.len() as u64,
-            max: MAX_SAFETENSORS_HEADER_BYTES,
-        });
-    }
-
-    Ok((header_bytes, offset))
+    let refs: Vec<WriteTensorSpecRef<'_>> = sorted_tensors
+        .iter()
+        .map(|s| WriteTensorSpecRef {
+            name: &s.name,
+            dtype: s.dtype,
+            shape: &s.shape,
+            byte_len: s.byte_len,
+        })
+        .collect();
+    build_canonical_safetensors_header_refs(&refs, metadata, MAX_SAFETENSORS_HEADER_BYTES)
 }
 
 /// Stream exactly `len` bytes from `src` starting at absolute byte `offset` into `dst`.
@@ -621,30 +928,141 @@ pub(crate) fn copy_exact_range_hashed<W: Write>(
     Ok(*hasher.finalize().as_bytes())
 }
 
-/// Write a complete `safetensors` file in memory-safe tests or small fixtures from raw tensor bytes.
+/// Write a complete `safetensors` file from raw tensor bytes using fail-closed no-follow,
+/// no-clobber, umask-respecting atomic staged publication (`INV-7`, `S2`).
 pub fn write_safetensors_from_slices(
     path: &Path,
     tensors: &BTreeMap<String, (TensorDtype, Vec<u64>, Vec<u8>)>,
     metadata: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let mut specs = Vec::with_capacity(tensors.len());
-    for (name, (dtype, shape, bytes)) in tensors {
-        specs.push(WriteTensorSpec {
-            name: name.clone(),
+    let parent = normalized_parent_dir(path)?;
+    let file_name = extract_normal_file_name(path)?;
+    CheckedDir::check_existing_ancestors_no_symlink(parent)?;
+
+    let refs: Vec<WriteTensorSpecRef<'_>> = tensors
+        .iter()
+        .map(|(name, (dtype, shape, bytes))| WriteTensorSpecRef {
+            name: name.as_str(),
             dtype: *dtype,
-            shape: shape.clone(),
+            shape: shape.as_slice(),
             byte_len: bytes.len() as u64,
-        });
+        })
+        .collect();
+    let (header_bytes, _) =
+        build_canonical_safetensors_header_refs(&refs, metadata, MAX_SAFETENSORS_HEADER_BYTES)?;
+
+    let out_dir = CheckedDir::ensure_dir_tree(parent)?;
+    if out_dir.exists_no_follow(file_name)?.is_some() {
+        return Err(ShardError::AlreadyExists(out_dir.path().join(file_name)));
     }
-    let (header_bytes, _) = build_canonical_safetensors_header(&specs, metadata)?;
-    let mut f = File::create(path).map_err(|e| ShardError::io(path, e))?;
-    f.write_all(&(header_bytes.len() as u64).to_le_bytes())
-        .map_err(|e| ShardError::io(path, e))?;
-    f.write_all(&header_bytes)
-        .map_err(|e| ShardError::io(path, e))?;
-    for (_, _, bytes) in tensors.values() {
-        f.write_all(bytes).map_err(|e| ShardError::io(path, e))?;
-    }
-    f.sync_all().map_err(|e| ShardError::io(path, e))?;
+
+    atomic_write_staged_noclobber(
+        &out_dir,
+        file_name,
+        |f, part_path| {
+            f.write_all(&(header_bytes.len() as u64).to_le_bytes())
+                .map_err(|e| ShardError::io(part_path, e))?;
+            f.write_all(&header_bytes)
+                .map_err(|e| ShardError::io(part_path, e))?;
+            for (_, _, bytes) in tensors.values() {
+                f.write_all(bytes)
+                    .map_err(|e| ShardError::io(part_path, e))?;
+            }
+            Ok(())
+        },
+        |_f, _part_path, _| Ok(()),
+        |_| Ok(()),
+    )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_header_serializer_enforces_size_limit_and_tensor_rank_bound() {
+        // 1. Streaming header serialization rejects oversize headers without allocating past cap.
+        let shape = [4u64, 4u64];
+        let refs = vec![
+            WriteTensorSpecRef {
+                name: "model.layers.0.self_attn.q_proj.weight",
+                dtype: TensorDtype::F32,
+                shape: &shape,
+                byte_len: 64,
+            },
+            WriteTensorSpecRef {
+                name: "model.layers.0.self_attn.k_proj.weight",
+                dtype: TensorDtype::F32,
+                shape: &shape,
+                byte_len: 64,
+            },
+        ];
+        let err = build_canonical_safetensors_header_refs(&refs, &BTreeMap::new(), 64).unwrap_err();
+        assert!(
+            matches!(err, ShardError::HeaderTooLarge { max: 64, .. }),
+            "expected HeaderTooLarge, got: {err}"
+        );
+
+        // 2. Canonical ordering places `__metadata__` in exact ASCII BTreeMap position.
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_string(), "pt".to_string());
+        let a_shape = [1u64];
+        let z_shape = [1u64];
+        let ordered_refs = vec![
+            WriteTensorSpecRef {
+                name: "A.weight",
+                dtype: TensorDtype::F32,
+                shape: &a_shape,
+                byte_len: 4,
+            },
+            WriteTensorSpecRef {
+                name: "model.weight",
+                dtype: TensorDtype::F32,
+                shape: &z_shape,
+                byte_len: 4,
+            },
+        ];
+        let (hdr_bytes, total_data) = build_canonical_safetensors_header_refs(
+            &ordered_refs,
+            &meta,
+            MAX_SAFETENSORS_HEADER_BYTES,
+        )
+        .unwrap();
+        assert_eq!(total_data, 8);
+        let hdr_str = std::str::from_utf8(&hdr_bytes).unwrap();
+        let pos_a = hdr_str.find("\"A.weight\"").unwrap();
+        let pos_meta = hdr_str.find("\"__metadata__\"").unwrap();
+        let pos_m = hdr_str.find("\"model.weight\"").unwrap();
+        assert!(
+            pos_a < pos_meta && pos_meta < pos_m,
+            "unexpected canonical key order: {hdr_str}"
+        );
+
+        // 3. Tensor rank above MAX_TENSOR_RANK is rejected immediately.
+        let too_many_dims = vec![1u64; MAX_TENSOR_RANK + 1];
+        let bad_refs = vec![WriteTensorSpecRef {
+            name: "model.layers.0.bad.weight",
+            dtype: TensorDtype::F32,
+            shape: &too_many_dims,
+            byte_len: 4,
+        }];
+        let err = build_canonical_safetensors_header_refs(
+            &bad_refs,
+            &BTreeMap::new(),
+            MAX_SAFETENSORS_HEADER_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShardError::TensorRankTooLarge {
+                    rank,
+                    max: MAX_TENSOR_RANK,
+                    ..
+                } if rank == MAX_TENSOR_RANK + 1
+            ),
+            "expected TensorRankTooLarge, got: {err}"
+        );
+    }
 }

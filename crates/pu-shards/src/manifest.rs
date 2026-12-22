@@ -14,7 +14,10 @@ use crate::classify::{
 use crate::error::{Result, ShardError};
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
-use crate::safetensors_io::TensorDtype;
+use crate::safetensors_io::{
+    deserialize_bounded_shape, deserialize_bounded_vec, TensorDtype, MAX_TENSOR_RANK,
+    MAX_TOTAL_TENSORS,
+};
 
 /// Current JSON manifest schema version.
 pub const MANIFEST_JSON_VERSION: u32 = 1;
@@ -25,22 +28,78 @@ pub const MAX_MANIFEST_JSON_BYTES: u64 = 100_000_000;
 /// Maximum permitted shard entries in a single manifest.
 pub const MAX_SHARDS: usize = 65_536;
 
+const MAX_MODEL_LAYERS_USIZE: usize = MAX_MODEL_LAYERS as usize;
+const MAX_LEGAL_CUT_INDICES: usize = MAX_MODEL_LAYERS_USIZE + 1;
+
+fn deserialize_bounded_expected_tensors<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ExpectedTensor>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, ExpectedTensor, MAX_TOTAL_TENSORS>(deserializer)
+}
+
+fn deserialize_bounded_layer_bytes<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, u64, MAX_MODEL_LAYERS_USIZE>(deserializer)
+}
+
+fn deserialize_bounded_layer_stats<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<LayerByteBreakdown>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, LayerByteBreakdown, MAX_MODEL_LAYERS_USIZE>(deserializer)
+}
+
+fn deserialize_bounded_cut_indices<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, u32, MAX_LEGAL_CUT_INDICES>(deserializer)
+}
+
+fn deserialize_bounded_shards<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ShardEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, ShardEntry, MAX_SHARDS>(deserializer)
+}
+
 /// Expected tensor entry recorded in `manifest.json` for exact stage verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedTensor {
     pub name: String,
     pub dtype: TensorDtype,
+    #[serde(deserialize_with = "deserialize_bounded_shape")]
     pub shape: Vec<u64>,
     pub byte_len: u64,
 }
 
 impl ExpectedTensor {
-    /// Validate that `byte_len` matches `dtype * prod(shape)` with overflow protection.
+    /// Validate that `shape` rank is bounded and `byte_len` matches `dtype * prod(shape)` with overflow protection.
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
             return Err(ShardError::ManifestValidation(
                 "expected tensor name must not be empty".to_string(),
             ));
+        }
+        if self.shape.len() > MAX_TENSOR_RANK {
+            return Err(ShardError::TensorRankTooLarge {
+                tensor: self.name.clone(),
+                rank: self.shape.len(),
+                max: MAX_TENSOR_RANK,
+            });
         }
         let expected = self.dtype.checked_byte_len(&self.shape)?;
         if expected != self.byte_len {
@@ -71,8 +130,11 @@ pub struct LayerByteBreakdown {
 /// Shared boundary tensors (`embed`, `norm`, `lm_head`) separated for client boundary hosting (`INV-4`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedTensorsSummary {
+    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub embed: Vec<ExpectedTensor>,
+    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub norm: Vec<ExpectedTensor>,
+    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub lm_head: Vec<ExpectedTensor>,
 }
 
@@ -87,6 +149,7 @@ pub struct ShardEntry {
     pub total_bytes: u64,
     pub n_chunks: u32,
     pub chunk_root: String,
+    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub expected_tensors: Vec<ExpectedTensor>,
 }
 
@@ -315,11 +378,15 @@ pub struct ModelManifest {
     pub tied_embeddings: bool,
     pub chunk_size: u32,
     pub config_digest: String,
+    #[serde(deserialize_with = "deserialize_bounded_layer_bytes")]
     pub per_layer_bytes: Vec<u64>,
+    #[serde(deserialize_with = "deserialize_bounded_layer_stats")]
     pub per_layer_stats: Vec<LayerByteBreakdown>,
+    #[serde(deserialize_with = "deserialize_bounded_cut_indices")]
     pub legal_cut_indices: Vec<u32>,
     pub kv_bytes_per_token_per_layer: u64,
     pub shared_tensors: SharedTensorsSummary,
+    #[serde(deserialize_with = "deserialize_bounded_shards")]
     pub shards: Vec<ShardEntry>,
     #[serde(
         default,
@@ -330,7 +397,7 @@ pub struct ModelManifest {
 
 impl ModelManifest {
     /// Strictly validate every schema invariant, path rule, range coverage, tensor placement,
-    /// and metadata reconciliation (`INV-2`, `S2`).
+    /// KV capacity consistency, and metadata reconciliation (`INV-2`, `S2`).
     pub fn validate(&self) -> Result<()> {
         if self.manifest_version != MANIFEST_JSON_VERSION {
             return Err(ShardError::ManifestValidation(format!(
@@ -349,7 +416,7 @@ impl ModelManifest {
             ));
         }
         // Require a valid canonical safetensors dtype.
-        TensorDtype::from_str(&self.dtype).map_err(|_| {
+        let parsed_dtype = TensorDtype::from_str(&self.dtype).map_err(|_| {
             ShardError::ManifestValidation(format!("invalid model dtype '{}'", self.dtype))
         })?;
 
@@ -379,6 +446,34 @@ impl ModelManifest {
             return Err(ShardError::ManifestValidation(
                 "kv_bytes_per_token_per_layer must be > 0".to_string(),
             ));
+        }
+        if !self.has_mla {
+            if self.num_kv_heads == 0 {
+                return Err(ShardError::ManifestValidation(
+                    "num_kv_heads must be > 0 for non-MLA models".to_string(),
+                ));
+            }
+            if self.head_dim == 0 {
+                return Err(ShardError::ManifestValidation(
+                    "head_dim must be > 0 for non-MLA models".to_string(),
+                ));
+            }
+            let expected_kv_bytes = 2u64
+                .checked_mul(u64::from(self.num_kv_heads))
+                .and_then(|v| v.checked_mul(u64::from(self.head_dim)))
+                .and_then(|v| v.checked_mul(parsed_dtype.byte_size()))
+                .ok_or(ShardError::ArithmeticOverflow(
+                    "non-MLA kv_bytes_per_token_per_layer",
+                ))?;
+            if self.kv_bytes_per_token_per_layer != expected_kv_bytes {
+                return Err(ShardError::ManifestValidation(format!(
+                    "kv_bytes_per_token_per_layer ({}) does not match 2 * num_kv_heads ({}) * head_dim ({}) * dtype_bytes ({}) = {expected_kv_bytes}",
+                    self.kv_bytes_per_token_per_layer,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    parsed_dtype.byte_size()
+                )));
+            }
         }
         validate_chunk_size(self.chunk_size)?;
         decode_hex_32(&self.config_digest, "config_digest")?;

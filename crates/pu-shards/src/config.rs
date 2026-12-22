@@ -82,6 +82,23 @@ impl HfModelConfig {
                 )));
             }
         }
+        if !self.has_mla() {
+            if self.num_attention_heads == Some(0) {
+                return Err(ShardError::InvalidConfig(
+                    "num_attention_heads must be > 0 for non-MLA models".to_string(),
+                ));
+            }
+            if self.num_key_value_heads == Some(0) {
+                return Err(ShardError::InvalidConfig(
+                    "num_key_value_heads must be > 0 for non-MLA models".to_string(),
+                ));
+            }
+            if self.head_dim == Some(0) {
+                return Err(ShardError::InvalidConfig(
+                    "head_dim must be > 0 for non-MLA models".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 

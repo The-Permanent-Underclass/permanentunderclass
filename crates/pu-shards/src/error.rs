@@ -56,6 +56,13 @@ pub enum ShardError {
         actual: u64,
     },
 
+    #[error("tensor '{tensor}' rank {rank} exceeds maximum allowed {max}")]
+    TensorRankTooLarge {
+        tensor: String,
+        rank: usize,
+        max: usize,
+    },
+
     #[error("unknown safetensors dtype '{0}'")]
     UnknownDtype(String),
 
@@ -139,6 +146,9 @@ pub enum ShardError {
 
     #[error("invalid model config: {0}")]
     InvalidConfig(String),
+
+    #[error("unsupported platform for fail-closed operation: {0}")]
+    UnsupportedPlatform(String),
 }
 
 impl ShardError {

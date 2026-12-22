@@ -40,9 +40,12 @@ pub use path_safety::{check_no_symlinks, validate_safe_rel_path};
 pub use reassembler::{reassemble_model, ReassembleReport};
 pub use safetensors_io::{
     parse_safetensors_header, write_safetensors_from_slices, SafetensorsHeader, TensorDescriptor,
-    TensorDtype, MAX_SAFETENSORS_HEADER_BYTES,
+    TensorDtype, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
 };
-pub use splitter::{split_model, SplitOptions, MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES};
+pub use splitter::{
+    split_model, SplitOptions, MAX_CONFIG_JSON_BYTES, MAX_CUMULATIVE_DESCRIPTOR_BYTES,
+    MAX_INDEX_JSON_BYTES,
+};
 pub use verifier::{
     load_manifest_file, verify_manifest_dir, verify_manifest_file, verify_shard_entry,
     verify_stage_range, VerificationReport,
