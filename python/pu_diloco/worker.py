@@ -68,12 +68,23 @@ def run_local_inner_steps(
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
     validate_execution_limits(
         round_spec,
+        d_model=model_config.d_model,
+        d_ff=model_config.d_ff,
         n_heads=model_config.n_heads,
         vocab_size=model_config.vocab_size,
         max_model_seq_len=model_config.max_seq_len,
         n_layers=model_config.n_layers,
         limits=limits,
         shard_len_bytes=len(shard_bytes),
+    )
+    # Validate parent_weights schema strictly BEFORE constructing TinyCausalLM (INV-7 / S2)
+    model_config.validate_parameter_state(
+        parent_weights,
+        label="parent_weights",
+        allow_empty=False,
+        require_finite=True,
+        error_cls=ValidationError,
+        limits=limits,
     )
 
     inner_cfg = round_spec.inner_optimizer_config
@@ -196,8 +207,11 @@ class DiLoCoWorker:
             worker_seed=worker_seed,
         )
 
-        # Strict BLAKE3-verified parent checkpoint load
-        parent_ckpt = self.checkpoint_store.load_checkpoint(round_spec.parent_checkpoint_digest)
+        # Strict BLAKE3-verified parent checkpoint load with local limits & tensor schema check
+        parent_ckpt = self.checkpoint_store.load_checkpoint(
+            round_spec.parent_checkpoint_digest,
+            execution_limits=self.execution_limits,
+        )
         if round_spec.round_id <= parent_ckpt.manifest.round_id:
             raise ValidationError(
                 f"RoundSpec.round_id ({round_spec.round_id}) must be strictly greater than "
@@ -213,6 +227,8 @@ class DiLoCoWorker:
                 )
         validate_execution_limits(
             round_spec,
+            d_model=model_config.d_model,
+            d_ff=model_config.d_ff,
             n_heads=model_config.n_heads,
             vocab_size=model_config.vocab_size,
             max_model_seq_len=model_config.max_seq_len,

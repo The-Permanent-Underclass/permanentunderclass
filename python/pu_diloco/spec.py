@@ -149,6 +149,11 @@ class ExecutionLimits:
     max_activation_bytes: int = 256 * 1024 * 1024
     max_shard_bytes: int = 64 * 1024 * 1024
     max_wall_time_s: float = 300.0
+    max_model_layers: int = 256
+    max_model_dim: int = 65_536
+    max_vocab_size: int = 524_288
+    max_model_heads: int = 256
+    max_parameter_bytes: int = 256 * 1024 * 1024
 
     def __post_init__(self) -> None:
         _require_strict_int(self.max_batch_size, "max_batch_size", min_value=1)
@@ -164,9 +169,174 @@ class ExecutionLimits:
         _require_finite_float(
             self.max_wall_time_s, "max_wall_time_s", min_value=0.0, min_exclusive=True
         )
+        _require_strict_int(self.max_model_layers, "max_model_layers", min_value=1)
+        _require_strict_int(self.max_model_dim, "max_model_dim", min_value=8)
+        _require_strict_int(self.max_vocab_size, "max_vocab_size", min_value=2)
+        _require_strict_int(self.max_model_heads, "max_model_heads", min_value=1)
+        _require_strict_int(self.max_parameter_bytes, "max_parameter_bytes", min_value=1)
 
 
 DEFAULT_EXECUTION_LIMITS = ExecutionLimits()
+
+
+def estimate_model_parameter_bytes(
+    *,
+    vocab_size: int,
+    d_model: int,
+    n_layers: int,
+    d_ff: int,
+    dtype_bytes: int = 4,
+) -> int:
+    """Compute exact total parameter byte size in O(1) without expanding shape tables or tensors."""
+    _require_strict_int(vocab_size, "vocab_size", min_value=2)
+    _require_strict_int(d_model, "d_model", min_value=8)
+    _require_strict_int(n_layers, "n_layers", min_value=1)
+    _require_strict_int(d_ff, "d_ff", min_value=8)
+    _require_strict_int(dtype_bytes, "dtype_bytes", min_value=1)
+
+    param_count = (
+        2 * vocab_size * d_model
+        + d_model
+        + n_layers * (2 * d_model + 4 * d_model * d_model + 3 * d_model * d_ff)
+    )
+    return param_count * dtype_bytes
+
+
+def validate_model_limits(
+    *,
+    vocab_size: int,
+    d_model: int,
+    n_heads: int,
+    n_layers: int,
+    d_ff: int,
+    dtype_bytes: int = 4,
+    limits: ExecutionLimits | None = None,
+    max_parameter_bytes: int | None = None,
+) -> int:
+    """Enforce local architecture and total parameter-byte caps in O(1) before allocation (INV-7)."""
+    lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
+    if not isinstance(lim, ExecutionLimits):
+        raise ValidationError("execution_limits must be an ExecutionLimits instance")
+    _require_strict_int(vocab_size, "vocab_size", min_value=2)
+    _require_strict_int(d_model, "d_model", min_value=8)
+    _require_strict_int(n_heads, "n_heads", min_value=1)
+    _require_strict_int(n_layers, "n_layers", min_value=1)
+    _require_strict_int(d_ff, "d_ff", min_value=8)
+    _require_strict_int(dtype_bytes, "dtype_bytes", min_value=1)
+    if max_parameter_bytes is not None:
+        _require_strict_int(max_parameter_bytes, "max_parameter_bytes", min_value=1)
+
+    if n_layers > lim.max_model_layers:
+        raise ResourceLimitError(
+            f"n_layers ({n_layers}) exceeds local max_model_layers ({lim.max_model_layers})"
+        )
+    if d_model > lim.max_model_dim:
+        raise ResourceLimitError(
+            f"d_model ({d_model}) exceeds local max_model_dim ({lim.max_model_dim})"
+        )
+    if d_ff > lim.max_model_dim:
+        raise ResourceLimitError(
+            f"d_ff ({d_ff}) exceeds local max_model_dim ({lim.max_model_dim})"
+        )
+    if vocab_size > lim.max_vocab_size:
+        raise ResourceLimitError(
+            f"vocab_size ({vocab_size}) exceeds local max_vocab_size ({lim.max_vocab_size})"
+        )
+    if n_heads > lim.max_model_heads:
+        raise ResourceLimitError(
+            f"n_heads ({n_heads}) exceeds local max_model_heads ({lim.max_model_heads})"
+        )
+
+    param_bytes = estimate_model_parameter_bytes(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        n_layers=n_layers,
+        d_ff=d_ff,
+        dtype_bytes=dtype_bytes,
+    )
+    effective_param_cap = (
+        min(lim.max_parameter_bytes, max_parameter_bytes)
+        if max_parameter_bytes is not None
+        else lim.max_parameter_bytes
+    )
+    if param_bytes > effective_param_cap:
+        raise ResourceLimitError(
+            f"declared model parameter memory ({param_bytes} bytes) exceeds local "
+            f"max_parameter_bytes ({effective_param_cap} bytes)"
+        )
+    return param_bytes
+
+
+def estimate_peak_activation_bytes(
+    *,
+    batch_size: int,
+    seq_len: int,
+    d_model: int,
+    d_ff: int,
+    n_heads: int,
+    n_layers: int,
+    vocab_size: int,
+    dtype_bytes: int = 4,
+    training: bool = True,
+) -> tuple[int, int]:
+    """Return ``(attn_bytes, peak_activation_bytes)`` including hidden, QKV, SwiGLU FFN, logits & backward.
+
+    In training/replay mode (``training=True``), accounts for all autograd-saved
+    activations retained simultaneously across ``n_layers`` (hidden states, RMSNorm,
+    QKV + RoPE, attention scores/softmax, 4x SwiGLU ``[B, T, d_ff]`` projections,
+    logits/log-softmax) plus concurrent backward gradient working buffers.
+
+    In evaluation mode (``training=False``, ``torch.no_grad``), accounts for peak
+    single-layer live buffers (attention, SwiGLU FFN, or output head) plus indices.
+    """
+    _require_strict_int(batch_size, "batch_size", min_value=1)
+    _require_strict_int(seq_len, "seq_len", min_value=2)
+    _require_strict_int(d_model, "d_model", min_value=8)
+    _require_strict_int(d_ff, "d_ff", min_value=8)
+    _require_strict_int(n_heads, "n_heads", min_value=1)
+    _require_strict_int(n_layers, "n_layers", min_value=1)
+    _require_strict_int(vocab_size, "vocab_size", min_value=2)
+    _require_strict_int(dtype_bytes, "dtype_bytes", min_value=1)
+
+    tokens = batch_size * seq_len
+    index_bytes = 4 * tokens * 8
+    single_layer_attn = 2 * batch_size * n_heads * seq_len * seq_len * dtype_bytes
+
+    if training:
+        # Saved across all layers for autograd backward
+        attn_bytes = n_layers * single_layer_attn
+        ffn_saved_bytes = 4 * n_layers * tokens * d_ff * dtype_bytes
+        hidden_qkv_saved_bytes = (4 + 13 * n_layers) * tokens * d_model * dtype_bytes
+        logits_saved_bytes = 2 * tokens * vocab_size * dtype_bytes
+        head_dim = d_model // n_heads
+        misc_saved_bytes = (
+            n_layers * (4 * tokens * dtype_bytes + 4 * seq_len * head_dim * dtype_bytes + seq_len * seq_len)
+            + 2 * tokens * dtype_bytes
+        )
+        # Concurrent backward gradient buffers live alongside the saved forward graph
+        backward_peak_bytes = max(
+            tokens * vocab_size * dtype_bytes + tokens * d_model * dtype_bytes,
+            3 * tokens * d_ff * dtype_bytes + tokens * d_model * dtype_bytes,
+            batch_size * n_heads * seq_len * seq_len * dtype_bytes + 4 * tokens * d_model * dtype_bytes,
+        )
+        total_peak = (
+            index_bytes
+            + attn_bytes
+            + ffn_saved_bytes
+            + hidden_qkv_saved_bytes
+            + logits_saved_bytes
+            + misc_saved_bytes
+            + backward_peak_bytes
+        )
+        return attn_bytes, total_peak
+
+    # Evaluation (torch.no_grad): only one layer or head is live at peak
+    attn_bytes = single_layer_attn
+    attn_layer_peak = single_layer_attn + 8 * tokens * d_model * dtype_bytes
+    ffn_layer_peak = 3 * tokens * d_ff * dtype_bytes + 3 * tokens * d_model * dtype_bytes
+    head_peak = 2 * tokens * vocab_size * dtype_bytes + 2 * tokens * d_model * dtype_bytes
+    total_peak = index_bytes + max(attn_layer_peak, ffn_layer_peak, head_peak)
+    return attn_bytes, total_peak
 
 
 def validate_batch_limits(
@@ -209,17 +379,31 @@ def validate_eval_limits(
     *,
     seq_len: int,
     batch_size: int,
+    d_model: int,
+    d_ff: int,
     n_heads: int,
     vocab_size: int,
     max_model_seq_len: int,
     n_layers: int = 1,
+    dtype_bytes: int = 4,
+    training: bool = False,
     eval_len_bytes: int | None = None,
     limits: ExecutionLimits | None = None,
+    max_parameter_bytes: int | None = None,
 ) -> None:
-    """Validate local memory and token caps for evaluation/training before constructing models or batches."""
+    """Validate local model, memory, and token caps before constructing models or batches."""
     lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=lim)
-    _require_strict_int(n_layers, "n_layers", min_value=1)
+    validate_model_limits(
+        vocab_size=vocab_size,
+        d_model=d_model,
+        n_heads=n_heads,
+        n_layers=n_layers,
+        d_ff=d_ff,
+        dtype_bytes=dtype_bytes,
+        limits=lim,
+        max_parameter_bytes=max_parameter_bytes,
+    )
     if seq_len > max_model_seq_len:
         raise ValidationError(
             f"seq_len ({seq_len}) exceeds model_config.max_seq_len ({max_model_seq_len})"
@@ -231,20 +415,25 @@ def validate_eval_limits(
                 f"eval_bytes length ({eval_len_bytes}) exceeds local max_shard_bytes "
                 f"({lim.max_shard_bytes})"
             )
-    # Two [B, H, T, T] FP32 tensors (scores + softmax weights) retained across active layers
-    attn_bytes = 2 * n_layers * batch_size * n_heads * seq_len * seq_len * 4
+    attn_bytes, total_act_bytes = estimate_peak_activation_bytes(
+        batch_size=batch_size,
+        seq_len=seq_len,
+        d_model=d_model,
+        d_ff=d_ff,
+        n_heads=n_heads,
+        n_layers=n_layers,
+        vocab_size=vocab_size,
+        dtype_bytes=dtype_bytes,
+        training=training,
+    )
     if attn_bytes > lim.max_attention_bytes:
         raise ResourceLimitError(
             f"attention memory ({attn_bytes} bytes) exceeds local max_attention_bytes "
             f"({lim.max_attention_bytes} bytes)"
         )
-    tokens_per_step = batch_size * seq_len
-    index_bytes = 4 * tokens_per_step * 8
-    logits_bytes = tokens_per_step * vocab_size * 4
-    total_act_bytes = index_bytes + attn_bytes + logits_bytes
     if total_act_bytes > lim.max_activation_bytes:
         raise ResourceLimitError(
-            f"estimated activation memory ({total_act_bytes} bytes) exceeds local "
+            f"estimated peak activation memory ({total_act_bytes} bytes) exceeds local "
             f"max_activation_bytes ({lim.max_activation_bytes} bytes)"
         )
 
@@ -254,8 +443,9 @@ def validate_round_spec_limits(
     *,
     limits: ExecutionLimits | None = None,
     shard_len_bytes: int | None = None,
+    max_parameter_bytes: int | None = None,
 ) -> None:
-    """Validate model-independent local host caps on RoundSpec before checkpoint load or allocation."""
+    """Validate local host caps on RoundSpec before checkpoint load or allocation."""
     lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
     inner_cfg = round_spec.inner_optimizer_config
     batch_size = int(inner_cfg["batch_size"])
@@ -278,30 +468,60 @@ def validate_round_spec_limits(
             f"shard_bytes length ({shard_len_bytes}) exceeds local max_shard_bytes "
             f"({lim.max_shard_bytes})"
         )
+    if round_spec.model_config is not None:
+        mc = round_spec.model_config
+        validate_eval_limits(
+            seq_len=seq_len,
+            batch_size=batch_size,
+            d_model=int(mc["d_model"]),
+            d_ff=int(mc["d_ff"]),
+            n_heads=int(mc["n_heads"]),
+            vocab_size=int(mc["vocab_size"]),
+            max_model_seq_len=int(mc["max_seq_len"]),
+            n_layers=int(mc["n_layers"]),
+            dtype_bytes=4,
+            training=True,
+            limits=lim,
+            max_parameter_bytes=max_parameter_bytes,
+        )
 
 
 def validate_execution_limits(
     round_spec: RoundSpec,
     *,
+    d_model: int,
+    d_ff: int,
     n_heads: int,
     vocab_size: int,
     max_model_seq_len: int,
     n_layers: int = 1,
+    dtype_bytes: int = 4,
     limits: ExecutionLimits | None = None,
     shard_len_bytes: int | None = None,
+    max_parameter_bytes: int | None = None,
 ) -> None:
-    """Validate full local host batch, token, attention-memory, and step caps before allocation."""
+    """Validate full local host model, batch, token, activation, and step caps before allocation."""
     lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
-    validate_round_spec_limits(round_spec, limits=lim, shard_len_bytes=shard_len_bytes)
+    validate_round_spec_limits(
+        round_spec,
+        limits=lim,
+        shard_len_bytes=shard_len_bytes,
+        max_parameter_bytes=max_parameter_bytes,
+    )
     inner_cfg = round_spec.inner_optimizer_config
     validate_eval_limits(
         seq_len=int(inner_cfg["seq_len"]),
         batch_size=int(inner_cfg["batch_size"]),
+        d_model=d_model,
+        d_ff=d_ff,
         n_heads=n_heads,
         vocab_size=vocab_size,
         max_model_seq_len=max_model_seq_len,
         n_layers=n_layers,
+        dtype_bytes=dtype_bytes,
+        training=True,
         limits=lim,
+        max_parameter_bytes=max_parameter_bytes,
     )
 
 

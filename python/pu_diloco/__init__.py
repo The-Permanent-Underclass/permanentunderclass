@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pu_diloco.corpus import PublicCorpus, WorkerAssignment
+from pu_diloco.corpus import DatasetManifest, PublicCorpus, WorkerAssignment
 from pu_diloco.hash_utils import (
     blake3_digest,
     blake3_hex,
@@ -37,6 +37,9 @@ from pu_diloco.spec import (
     ValidationGateError,
     default_inner_optimizer_config,
     default_outer_optimizer_config,
+    estimate_model_parameter_bytes,
+    estimate_peak_activation_bytes,
+    validate_model_limits,
 )
 
 __all__ = [
@@ -51,6 +54,7 @@ __all__ = [
     "CommitmentMismatchError",
     "CompressedDelta",
     "DEFAULT_EXECUTION_LIMITS",
+    "DatasetManifest",
     "DiLoCoError",
     "DiLoCoWorker",
     "DuplicateRoundError",
@@ -88,11 +92,14 @@ __all__ = [
     "decompress_delta",
     "default_inner_optimizer_config",
     "default_outer_optimizer_config",
+    "estimate_model_parameter_bytes",
+    "estimate_peak_activation_bytes",
     "evaluate_loss",
     "preflight_delta",
     "run_diloco_training",
     "run_local_inner_steps",
     "select_audit_order",
+    "validate_model_limits",
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {

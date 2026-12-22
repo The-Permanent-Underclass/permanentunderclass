@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import struct
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from typing import Any
 
 from pu_diloco.hash_utils import (
+    DATASET_MANIFEST_DOMAIN,
     SHARD_ASSIGN_DOMAIN,
     WORKER_SEED_DOMAIN,
     blake3_digest,
     blake3_hex,
+    canonical_json_bytes,
     validate_hex_digest,
 )
 from pu_diloco.spec import RoundSpec, ValidationError
@@ -210,7 +213,12 @@ _PUBLIC_DOMAIN_EVAL_TEXT: str = (
 
 
 def compute_merkle_root(digests: list[bytes]) -> bytes:
-    """Compute a deterministic BLAKE3 binary Merkle root over 32-byte chunk digests."""
+    """Compute a deterministic BLAKE3 binary Merkle root over 32-byte chunk digests.
+
+    Uses distinct domain tags for leaves (0x00), two-child parents (0x01), and
+    unpaired odd-width promoted nodes (0x02) so duplicating a trailing chunk
+    can never produce a Merkle-root collision across different chunk counts.
+    """
     if not digests:
         return blake3_digest(b"pu-merkle-empty-v1")
     level = [blake3_digest(b"\x00" + d) for d in digests]
@@ -218,10 +226,33 @@ def compute_merkle_root(digests: list[bytes]) -> bytes:
         next_level: list[bytes] = []
         for i in range(0, len(level), 2):
             left = level[i]
-            right = level[i + 1] if i + 1 < len(level) else left
-            next_level.append(blake3_digest(b"\x01" + left + right))
+            if i + 1 < len(level):
+                next_level.append(blake3_digest(b"\x01" + left + level[i + 1]))
+            else:
+                next_level.append(blake3_digest(b"\x02" + left))
         level = next_level
     return level[0]
+
+
+@dataclass(frozen=True)
+class DatasetManifest:
+    """Versioned canonical dataset manifest binding exact chunk count, geometry, and Merkle root."""
+
+    format_version: int
+    chunk_count: int
+    chunk_size: int
+    total_chunk_bytes: int
+    chunk_lengths_digest: str
+    chunks_merkle_root: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_canonical_bytes(self) -> bytes:
+        return canonical_json_bytes(self.to_dict())
+
+    def digest(self) -> str:
+        return blake3_hex(DATASET_MANIFEST_DOMAIN + self.to_canonical_bytes())
 
 
 @dataclass(frozen=True)
@@ -398,11 +429,31 @@ class PublicCorpus:
         self._eval_shard_digest: str = eval_digest
 
         manifest_leaf_digests = [bytes.fromhex(c.digest) for c in self._chunks]
-        self._dataset_manifest_digest: str = compute_merkle_root(manifest_leaf_digests).hex()
+        chunks_merkle_root = compute_merkle_root(manifest_leaf_digests).hex()
+        chunk_lengths_payload = b"".join(
+            struct.pack("<QQ", c.chunk_id, len(c.data)) for c in self._chunks
+        )
+        self._dataset_manifest = DatasetManifest(
+            format_version=1,
+            chunk_count=len(self._chunks),
+            chunk_size=self.chunk_size,
+            total_chunk_bytes=sum(len(c.data) for c in self._chunks),
+            chunk_lengths_digest=blake3_hex(chunk_lengths_payload),
+            chunks_merkle_root=chunks_merkle_root,
+        )
+        self._dataset_manifest_digest: str = self._dataset_manifest.digest()
 
     @property
     def num_chunks(self) -> int:
         return len(self._chunks)
+
+    @property
+    def dataset_manifest(self) -> DatasetManifest:
+        return self._dataset_manifest
+
+    @property
+    def chunks_merkle_root(self) -> str:
+        return self._dataset_manifest.chunks_merkle_root
 
     @property
     def dataset_manifest_digest(self) -> str:

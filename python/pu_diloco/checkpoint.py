@@ -26,8 +26,10 @@ from pu_diloco.hash_utils import (
 )
 from pu_diloco.model import ModelConfig, ModelStateDict
 from pu_diloco.spec import (
+    DEFAULT_EXECUTION_LIMITS,
     GENESIS_DIGEST,
     CheckpointIntegrityError,
+    ExecutionLimits,
     RoundSpec,
     ValidationError,
 )
@@ -43,9 +45,52 @@ except ImportError:  # pragma: no cover - fallback tested directly
 CHECKPOINT_DOMAIN = b"pu-checkpoint-v1"
 FALLBACK_MAGIC = b"PUTS"
 FALLBACK_VERSION = 1
+APPLIED_ROUNDS_FILENAME = "applied_rounds.json"
 
 DEFAULT_MAX_METADATA_BYTES = 1 * 1024 * 1024  # 1 MiB cap for manifest/edge/ledger JSON
 DEFAULT_MAX_TENSOR_BYTES = 256 * 1024 * 1024  # 256 MiB cap for checkpoint tensor payloads
+
+
+def parse_applied_rounds_ledger(raw: bytes) -> dict[tuple[str, int], str]:
+    """Parse and strictly validate ``applied_rounds.json`` committed ledger bytes."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CheckpointIntegrityError(f"Corrupted applied_rounds.json ledger: {exc}") from exc
+    if (
+        not isinstance(data, dict)
+        or isinstance(data.get("version"), bool)
+        or data.get("version") != 1
+        or not isinstance(data.get("applied"), list)
+    ):
+        raise CheckpointIntegrityError("Corrupted applied_rounds.json ledger schema")
+    ledger: dict[tuple[str, int], str] = {}
+    for entry in data["applied"]:
+        if not isinstance(entry, dict):
+            raise CheckpointIntegrityError("Malformed entry in applied_rounds.json")
+        parent = entry.get("parent_checkpoint_digest")
+        rid = entry.get("round_id")
+        child = entry.get("child_checkpoint_digest")
+        if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1:
+            raise CheckpointIntegrityError(f"Invalid round_id in applied_rounds.json: {rid!r}")
+        if not isinstance(parent, str) or not isinstance(child, str):
+            raise CheckpointIntegrityError("Non-string digest in applied_rounds.json")
+        try:
+            validate_hex_digest(parent, "parent_checkpoint_digest")
+            validate_hex_digest(child, "child_checkpoint_digest")
+        except ValueError as exc:
+            raise CheckpointIntegrityError(f"Invalid digest in applied_rounds.json: {exc}") from exc
+        if child == parent:
+            raise CheckpointIntegrityError(
+                f"Self-referential entry in applied_rounds.json for round {rid}"
+            )
+        key = (parent, rid)
+        if key in ledger:
+            raise CheckpointIntegrityError(
+                f"Duplicate entry in applied_rounds.json for ({parent[:12]}..., round_id={rid})"
+            )
+        ledger[key] = child
+    return ledger
 
 _VALID_WEIGHT_FORMATS = ("safetensors", "pu-tensors-v1")
 _VALID_OUTER_FORMATS = ("empty", "safetensors", "pu-tensors-v1")
@@ -308,12 +353,85 @@ def _serialize_tensors_fallback(state: dict[str, torch.Tensor]) -> bytes:
     return bytes(buf)
 
 
-def _deserialize_tensors_fallback(raw: bytes) -> dict[str, torch.Tensor]:
+def _preflight_safetensors_header(
+    raw: bytes,
+    expected_shapes: dict[str, tuple[int, ...]],
+    *,
+    max_header_bytes: int = DEFAULT_MAX_METADATA_BYTES,
+) -> None:
+    """Validate safetensors header schema, FP32 dtype, shapes, and offsets BEFORE decoding tensors."""
+    if len(raw) < 8:
+        raise CheckpointIntegrityError("Truncated safetensors header length")
+    (header_len,) = struct.unpack_from("<Q", raw, 0)
+    if header_len < 2 or header_len > max_header_bytes:
+        raise CheckpointIntegrityError(
+            f"Invalid safetensors header length {header_len} (max {max_header_bytes})"
+        )
+    if 8 + header_len > len(raw):
+        raise CheckpointIntegrityError("Truncated safetensors header bytes")
+    try:
+        header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CheckpointIntegrityError(f"Corrupted safetensors header JSON: {exc}") from exc
+    if not isinstance(header, dict):
+        raise CheckpointIntegrityError("Safetensors header must be a JSON object")
+
+    tensor_entries = {k: v for k, v in header.items() if k != "__metadata__"}
+    if set(tensor_entries.keys()) != set(expected_shapes.keys()):
+        missing = sorted(set(expected_shapes.keys()) - set(tensor_entries.keys()))
+        extra = sorted(set(tensor_entries.keys()) - set(expected_shapes.keys()))
+        raise CheckpointIntegrityError(
+            f"Safetensors header tensor keys mismatch: missing={missing}, extra={extra}"
+        )
+
+    data_len = len(raw) - (8 + header_len)
+    for name, exp_shape in expected_shapes.items():
+        meta = tensor_entries[name]
+        if not isinstance(meta, dict):
+            raise CheckpointIntegrityError(f"Malformed safetensors entry for {name!r}")
+        if meta.get("dtype") != "F32":
+            raise CheckpointIntegrityError(
+                f"Safetensors tensor {name!r} dtype must be 'F32', got {meta.get('dtype')!r}"
+            )
+        raw_shape = meta.get("shape")
+        if (
+            not isinstance(raw_shape, list)
+            or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in raw_shape)
+            or tuple(raw_shape) != exp_shape
+        ):
+            raise CheckpointIntegrityError(
+                f"Safetensors tensor {name!r} shape mismatch: expected {exp_shape}, got {raw_shape!r}"
+            )
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in offsets)
+        ):
+            raise CheckpointIntegrityError(f"Invalid data_offsets for safetensors tensor {name!r}")
+        start, end = offsets
+        exp_bytes = math.prod(exp_shape) * 4
+        if start < 0 or end < start or end > data_len or (end - start) != exp_bytes:
+            raise CheckpointIntegrityError(
+                f"Safetensors tensor {name!r} byte span [{start}, {end}) does not match "
+                f"expected {exp_bytes} bytes within {data_len}-byte payload"
+            )
+
+
+def _deserialize_tensors_fallback(
+    raw: bytes,
+    *,
+    expected_shapes: dict[str, tuple[int, ...]] | None = None,
+) -> dict[str, torch.Tensor]:
     if len(raw) < 10:
         raise CheckpointIntegrityError("Truncated fallback tensor buffer")
     magic, version, num_tensors = struct.unpack_from("<4sHI", raw, 0)
     if magic != FALLBACK_MAGIC or version != FALLBACK_VERSION:
         raise CheckpointIntegrityError("Invalid fallback tensor magic or version")
+    if expected_shapes is not None and num_tensors != len(expected_shapes):
+        raise CheckpointIntegrityError(
+            f"Fallback tensor count mismatch: expected {len(expected_shapes)}, got {num_tensors}"
+        )
     offset = 10
     out: dict[str, torch.Tensor] = {}
     for _ in range(num_tensors):
@@ -323,14 +441,27 @@ def _deserialize_tensors_fallback(raw: bytes) -> dict[str, torch.Tensor]:
         offset += 2
         if offset + name_len + 1 > len(raw):
             raise CheckpointIntegrityError("Truncated tensor name or ndim")
-        name = raw[offset : offset + name_len].decode("utf-8")
+        try:
+            name = raw[offset : offset + name_len].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CheckpointIntegrityError(f"Invalid UTF-8 tensor name: {exc}") from exc
         offset += name_len
+        if name in out:
+            raise CheckpointIntegrityError(f"Duplicate tensor name {name!r} in fallback buffer")
         (ndim,) = struct.unpack_from("<B", raw, offset)
         offset += 1
         if offset + ndim * 4 > len(raw):
             raise CheckpointIntegrityError("Truncated tensor shape")
         shape = struct.unpack_from(f"<{ndim}I", raw, offset)
         offset += ndim * 4
+        if expected_shapes is not None:
+            if name not in expected_shapes:
+                raise CheckpointIntegrityError(f"Unexpected tensor {name!r} in fallback buffer")
+            if tuple(shape) != expected_shapes[name]:
+                raise CheckpointIntegrityError(
+                    f"Fallback tensor {name!r} shape mismatch: "
+                    f"expected {expected_shapes[name]}, got {tuple(shape)}"
+                )
         numel = 1
         for d in shape:
             numel *= d
@@ -342,6 +473,9 @@ def _deserialize_tensors_fallback(raw: bytes) -> dict[str, torch.Tensor]:
         out[name] = arr.reshape(shape).clone()
     if offset != len(raw):
         raise CheckpointIntegrityError("Trailing bytes in fallback tensor buffer")
+    if expected_shapes is not None and set(out.keys()) != set(expected_shapes.keys()):
+        missing = sorted(set(expected_shapes.keys()) - set(out.keys()))
+        raise CheckpointIntegrityError(f"Missing tensors in fallback buffer: {missing}")
     return out
 
 
@@ -365,8 +499,14 @@ def serialize_tensors(
     return _serialize_tensors_fallback(canonical), "pu-tensors-v1"
 
 
-def deserialize_tensors(raw: bytes, fmt: str) -> dict[str, torch.Tensor]:
-    """Deserialize tensors from verified bytes (zero pickle)."""
+def deserialize_tensors(
+    raw: bytes,
+    fmt: str,
+    *,
+    expected_shapes: dict[str, tuple[int, ...]] | None = None,
+    max_header_bytes: int = DEFAULT_MAX_METADATA_BYTES,
+) -> dict[str, torch.Tensor]:
+    """Deserialize tensors from verified bytes (zero pickle), preflighting expected schema first."""
     if fmt == "empty":
         if raw != b"":
             raise CheckpointIntegrityError("Expected empty bytes for 'empty' tensor format")
@@ -374,13 +514,17 @@ def deserialize_tensors(raw: bytes, fmt: str) -> dict[str, torch.Tensor]:
     if fmt == "safetensors":
         if not _HAS_SAFETENSORS:
             raise CheckpointIntegrityError("Cannot load safetensors checkpoint without safetensors")
+        if expected_shapes is not None:
+            _preflight_safetensors_header(
+                raw, expected_shapes, max_header_bytes=max_header_bytes
+            )
         try:
             loaded = _st_load(raw)
         except Exception as exc:
             raise CheckpointIntegrityError(f"Failed to decode safetensors: {exc}") from exc
         return {k: v.detach().cpu().to(torch.float32).contiguous().clone() for k, v in loaded.items()}
     if fmt == "pu-tensors-v1":
-        return _deserialize_tensors_fallback(raw)
+        return _deserialize_tensors_fallback(raw, expected_shapes=expected_shapes)
     raise CheckpointIntegrityError(f"Unsupported tensor format {fmt!r}")
 
 
@@ -687,6 +831,7 @@ class CheckpointStore:
         *,
         max_metadata_bytes: int = DEFAULT_MAX_METADATA_BYTES,
         max_tensor_bytes: int = DEFAULT_MAX_TENSOR_BYTES,
+        execution_limits: ExecutionLimits | None = None,
     ) -> None:
         if isinstance(max_metadata_bytes, bool) or not isinstance(max_metadata_bytes, int) or max_metadata_bytes < 1:
             raise ValidationError(
@@ -696,9 +841,14 @@ class CheckpointStore:
             raise ValidationError(
                 f"max_tensor_bytes must be a positive integer, got {max_tensor_bytes!r}"
             )
+        if execution_limits is not None and not isinstance(execution_limits, ExecutionLimits):
+            raise ValidationError("execution_limits must be an ExecutionLimits instance")
         self.root_dir = Path(root_dir).resolve()
         self.max_metadata_bytes = max_metadata_bytes
         self.max_tensor_bytes = max_tensor_bytes
+        self.execution_limits = (
+            execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+        )
         self.checkpoints_dir = self.root_dir / "checkpoints"
         self.edges_dir = self.root_dir / "edges"
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
@@ -706,6 +856,19 @@ class CheckpointStore:
         # Verify store directories themselves are real directories (not symlinks)
         os.close(_open_store_dir_fd(self.root_dir, ("checkpoints",)))
         os.close(_open_store_dir_fd(self.root_dir, ("edges",)))
+
+    def read_committed_ledger(self) -> dict[tuple[str, int], str]:
+        """Read the durably committed ``(parent_checkpoint_digest, round_id) -> child`` ledger."""
+        raw = read_store_file_bounded(
+            self.root_dir,
+            (),
+            APPLIED_ROUNDS_FILENAME,
+            max_bytes=self.max_metadata_bytes,
+            missing_ok=True,
+        )
+        if raw is None:
+            return {}
+        return parse_applied_rounds_ledger(raw)
 
     def checkpoint_path(self, digest: str) -> Path:
         try:
@@ -825,6 +988,34 @@ class CheckpointStore:
             validate_hex_digest(lineage_hash, "lineage_hash")
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+
+        # Enforce local architecture/parameter bounds and exact tensor schema BEFORE serializing (INV-7/S2)
+        if not isinstance(model_config, ModelConfig):
+            raise ValidationError("model_config must be a ModelConfig instance")
+        model_config.validate_limits(limits=self.execution_limits)
+        declared_param_bytes = model_config.expected_parameter_bytes(4)
+        if declared_param_bytes > self.max_tensor_bytes:
+            raise CheckpointIntegrityError(
+                f"Declared model parameter bytes ({declared_param_bytes}) exceed "
+                f"max_tensor_bytes ({self.max_tensor_bytes})"
+            )
+        model_config.validate_parameter_state(
+            weights,
+            label="weights",
+            allow_empty=False,
+            require_finite=True,
+            error_cls=ValidationError,
+            limits=self.execution_limits,
+        )
+        if outer_state is not None:
+            model_config.validate_parameter_state(
+                outer_state,
+                label="outer_state",
+                allow_empty=True,
+                require_finite=True,
+                error_cls=ValidationError,
+                limits=self.execution_limits,
+            )
 
         weights_bytes, weights_fmt = serialize_tensors(weights)
         if len(weights_bytes) > self.max_tensor_bytes:
@@ -1079,7 +1270,7 @@ class CheckpointStore:
             )
         return edge
 
-    def verify_persisted_edge(
+    def verify_precommit_edge(
         self,
         parent_checkpoint_digest: str,
         round_id: int,
@@ -1088,8 +1279,15 @@ class CheckpointStore:
         *,
         expected_parent_val_loss: float | None = None,
         expected_child_val_loss: float | None = None,
+        execution_limits: ExecutionLimits | None = None,
     ) -> LineageEdge:
-        """Reload and strictly verify persisted parent, child, and lineage edge from disk."""
+        """Internal pre-commit integrity check for persisted parent, child, and lineage edge artifacts.
+
+        Called by the writer under the store lock immediately before the atomic ledger
+        commit. Public readers MUST use ``verify_persisted_edge`` or
+        ``verify_lineage_chain`` which additionally require a consistent committed
+        ledger mapping in ``applied_rounds.json``.
+        """
         if round_spec.parent_checkpoint_digest != parent_checkpoint_digest:
             raise CheckpointIntegrityError("RoundSpec parent_checkpoint_digest mismatch")
         if round_spec.round_id != round_id:
@@ -1097,8 +1295,8 @@ class CheckpointStore:
         if child_checkpoint_digest == parent_checkpoint_digest:
             raise CheckpointIntegrityError("Child checkpoint digest cannot equal parent checkpoint digest")
 
-        parent = self.load_checkpoint(parent_checkpoint_digest)
-        child = self.load_checkpoint(child_checkpoint_digest)
+        parent = self.load_checkpoint(parent_checkpoint_digest, execution_limits=execution_limits)
+        child = self.load_checkpoint(child_checkpoint_digest, execution_limits=execution_limits)
         edge = self.load_lineage_edge(parent_checkpoint_digest, round_id)
 
         if round_id <= parent.manifest.round_id:
@@ -1230,6 +1428,41 @@ class CheckpointStore:
 
         return edge
 
+    def verify_persisted_edge(
+        self,
+        parent_checkpoint_digest: str,
+        round_id: int,
+        child_checkpoint_digest: str,
+        round_spec: RoundSpec,
+        *,
+        expected_parent_val_loss: float | None = None,
+        expected_child_val_loss: float | None = None,
+        execution_limits: ExecutionLimits | None = None,
+    ) -> LineageEdge:
+        """Public committed-edge verifier requiring a consistent committed ledger entry in ``applied_rounds.json``."""
+        committed_ledger = self.read_committed_ledger()
+        key = (parent_checkpoint_digest, round_id)
+        committed_child = committed_ledger.get(key)
+        if committed_child is None:
+            raise CheckpointIntegrityError(
+                f"Round ({parent_checkpoint_digest[:12]}..., round_id={round_id}) is not "
+                f"durably committed in {APPLIED_ROUNDS_FILENAME}"
+            )
+        if committed_child != child_checkpoint_digest:
+            raise CheckpointIntegrityError(
+                f"Committed ledger child {committed_child} != expected {child_checkpoint_digest} "
+                f"for ({parent_checkpoint_digest[:12]}..., round_id={round_id})"
+            )
+        return self.verify_precommit_edge(
+            parent_checkpoint_digest,
+            round_id,
+            child_checkpoint_digest,
+            round_spec,
+            expected_parent_val_loss=expected_parent_val_loss,
+            expected_child_val_loss=expected_child_val_loss,
+            execution_limits=execution_limits,
+        )
+
     def save_genesis(
         self,
         *,
@@ -1254,12 +1487,20 @@ class CheckpointStore:
             eval_batch_size=eval_batch_size,
         )
 
-    def load_checkpoint(self, digest: str) -> CheckpointRecord:
-        """Load and strictly verify BLAKE3 integrity of a stored checkpoint without following symlinks."""
+    def load_checkpoint(
+        self,
+        digest: str,
+        *,
+        execution_limits: ExecutionLimits | None = None,
+    ) -> CheckpointRecord:
+        """Load and strictly verify BLAKE3 integrity, bounds, and tensor schema without following symlinks."""
         try:
             validate_hex_digest(digest, "checkpoint_digest")
         except ValueError as exc:
             raise CheckpointIntegrityError(str(exc)) from exc
+        if execution_limits is not None and not isinstance(execution_limits, ExecutionLimits):
+            raise ValidationError("execution_limits must be an ExecutionLimits instance")
+        eff_limits = execution_limits if execution_limits is not None else self.execution_limits
 
         manifest_raw = read_store_file_bounded(
             self.root_dir,
@@ -1280,12 +1521,33 @@ class CheckpointStore:
                 f"Manifest child_checkpoint_digest {manifest.child_checkpoint_digest} != {digest}"
             )
 
+        # Parse and bound-check declared architecture in O(1) BEFORE reading/decoding tensors
+        # or expanding parameter shape tables (INV-7 / S2).
+        try:
+            cfg = ModelConfig.from_dict(manifest.model_config)
+        except (TypeError, ValidationError) as exc:
+            raise CheckpointIntegrityError(
+                f"Invalid model_config in checkpoint {digest}: {exc}"
+            ) from exc
+        cfg.validate_limits(limits=eff_limits)
+        declared_param_bytes = cfg.expected_parameter_bytes(4)
+        if declared_param_bytes > self.max_tensor_bytes:
+            raise CheckpointIntegrityError(
+                f"Declared model parameter bytes ({declared_param_bytes}) in checkpoint {digest} "
+                f"exceed max_tensor_bytes ({self.max_tensor_bytes})"
+            )
+        expected_shapes = cfg.expected_parameter_shapes(limits=eff_limits)
+        tensor_header_overhead = max(65_536, len(expected_shapes) * 512)
+        max_ckpt_file_bytes = min(
+            self.max_tensor_bytes, declared_param_bytes + tensor_header_overhead
+        )
+
         w_filename = "weights.safetensors" if manifest.weights_format == "safetensors" else "weights.bin"
         weights_bytes = read_store_file_bounded(
             self.root_dir,
             ("checkpoints", digest),
             w_filename,
-            max_bytes=self.max_tensor_bytes,
+            max_bytes=max_ckpt_file_bytes,
             missing_ok=False,
         )
         assert weights_bytes is not None
@@ -1306,7 +1568,7 @@ class CheckpointStore:
                 self.root_dir,
                 ("checkpoints", digest),
                 o_filename,
-                max_bytes=self.max_tensor_bytes,
+                max_bytes=max_ckpt_file_bytes,
                 missing_ok=False,
             )
             assert loaded_outer is not None
@@ -1316,7 +1578,6 @@ class CheckpointStore:
                 f"BLAKE3 mismatch for outer_state in checkpoint {digest}"
             )
 
-        cfg = ModelConfig.from_dict(manifest.model_config)
         recomputed = compute_checkpoint_digest(
             weights_bytes,
             outer_bytes,
@@ -1335,11 +1596,40 @@ class CheckpointStore:
                 f"Recomputed checkpoint digest {recomputed} != expected {digest}"
             )
 
-        weights = ModelStateDict(
-            deserialize_tensors(weights_bytes, manifest.weights_format),
-            model_config=cfg,
+        raw_weights = deserialize_tensors(
+            weights_bytes,
+            manifest.weights_format,
+            expected_shapes=expected_shapes,
+            max_header_bytes=tensor_header_overhead,
         )
-        outer_state = deserialize_tensors(outer_bytes, manifest.outer_state_format)
+        outer_state = deserialize_tensors(
+            outer_bytes,
+            manifest.outer_state_format,
+            expected_shapes=(
+                None if manifest.outer_state_format == "empty" else expected_shapes
+            ),
+            max_header_bytes=tensor_header_overhead,
+        )
+
+        # Strictly validate checkpoint weights and optimizer state against bounded ModelConfig (INV-7/S2)
+        cfg.validate_parameter_state(
+            raw_weights,
+            label="weights",
+            allow_empty=False,
+            require_finite=True,
+            error_cls=CheckpointIntegrityError,
+            limits=eff_limits,
+        )
+        cfg.validate_parameter_state(
+            outer_state,
+            label="outer_state",
+            allow_empty=(manifest.outer_state_format == "empty"),
+            require_finite=True,
+            error_cls=CheckpointIntegrityError,
+            limits=eff_limits,
+        )
+
+        weights = ModelStateDict(raw_weights, model_config=cfg)
         register_verified_checkpoint_config(
             digest, manifest.weights_digest, manifest.weights_format, cfg
         )
@@ -1349,14 +1639,19 @@ class CheckpointStore:
         self,
         checkpoint_digests: list[str] | tuple[str, ...],
         round_specs: list[RoundSpec] | tuple[RoundSpec, ...],
+        *,
+        execution_limits: ExecutionLimits | None = None,
     ) -> bool:
-        """Verify an entire genesis -> ... -> tip BLAKE3 checkpoint lineage chain (fail-closed)."""
+        """Verify an entire genesis -> ... -> tip committed BLAKE3 checkpoint lineage chain (fail-closed)."""
         if len(checkpoint_digests) != len(round_specs) + 1:
             raise CheckpointIntegrityError(
                 f"Expected {len(round_specs) + 1} checkpoints for {len(round_specs)} rounds, "
                 f"got {len(checkpoint_digests)}"
             )
-        genesis = self.load_checkpoint(checkpoint_digests[0])
+        # Snapshot the single atomic commit ledger up front; every non-genesis edge MUST be committed.
+        committed_ledger = self.read_committed_ledger() if round_specs else {}
+
+        genesis = self.load_checkpoint(checkpoint_digests[0], execution_limits=execution_limits)
         if genesis.manifest.round_id != 0 or genesis.manifest.parent_checkpoint_digest != GENESIS_DIGEST:
             raise CheckpointIntegrityError("Genesis checkpoint must have round_id=0 and zero parent")
 
@@ -1377,7 +1672,18 @@ class CheckpointStore:
                 raise CheckpointIntegrityError(
                     f"Non-increasing round_id {spec.round_id} <= {prev_round_id}"
                 )
-            child = self.load_checkpoint(child_digest)
+            committed_child = committed_ledger.get((parent_digest, spec.round_id))
+            if committed_child is None:
+                raise CheckpointIntegrityError(
+                    f"Round ({parent_digest[:12]}..., round_id={spec.round_id}) is not "
+                    f"durably committed in {APPLIED_ROUNDS_FILENAME}"
+                )
+            if committed_child != child_digest:
+                raise CheckpointIntegrityError(
+                    f"Committed ledger child {committed_child} != chain child {child_digest} "
+                    f"for ({parent_digest[:12]}..., round_id={spec.round_id})"
+                )
+            child = self.load_checkpoint(child_digest, execution_limits=execution_limits)
             if child.manifest.parent_checkpoint_digest != parent_digest:
                 raise CheckpointIntegrityError(
                     f"Checkpoint {child_digest} parent mismatch: "
@@ -1393,7 +1699,13 @@ class CheckpointStore:
                     f"Checkpoint {child_digest} lineage_hash mismatch: "
                     f"{child.manifest.lineage_hash} != {expected_lineage}"
                 )
-            # Committed lineage edge is mandatory for every non-genesis step (fail closed)
-            self.verify_persisted_edge(parent_digest, spec.round_id, child_digest, spec)
+            # Committed lineage edge and artifacts are mandatory for every non-genesis step (fail closed)
+            self.verify_precommit_edge(
+                parent_digest,
+                spec.round_id,
+                child_digest,
+                spec,
+                execution_limits=execution_limits,
+            )
             prev_round_id = child.manifest.round_id
         return True

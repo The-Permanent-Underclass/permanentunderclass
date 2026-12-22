@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -16,8 +17,10 @@ from pu_diloco.spec import (
     ExecutionLimits,
     ResourceLimitError,
     ValidationError,
+    estimate_model_parameter_bytes,
     validate_batch_limits,
     validate_eval_limits,
+    validate_model_limits,
 )
 
 
@@ -60,8 +63,55 @@ class ModelConfig:
     def from_dict(cls, data: dict[str, Any]) -> ModelConfig:
         return cls(**data)
 
-    def expected_parameter_shapes(self) -> dict[str, tuple[int, ...]]:
-        """Return the exact canonical parameter name -> shape mapping without allocating tensors."""
+    def expected_parameter_count(self) -> int:
+        """Return exact total scalar parameter count in O(1) without expanding shape tables."""
+        return (
+            2 * self.vocab_size * self.d_model
+            + self.d_model
+            + self.n_layers * (2 * self.d_model + 4 * self.d_model * self.d_model + 3 * self.d_model * self.d_ff)
+        )
+
+    def expected_parameter_bytes(self, dtype_bytes: int = 4) -> int:
+        """Return exact total parameter byte size in O(1) without allocating tensors."""
+        return estimate_model_parameter_bytes(
+            vocab_size=self.vocab_size,
+            d_model=self.d_model,
+            n_layers=self.n_layers,
+            d_ff=self.d_ff,
+            dtype_bytes=dtype_bytes,
+        )
+
+    def expected_tensor_count(self) -> int:
+        """Return exact parameter tensor count in O(1)."""
+        return 3 + 7 * self.n_layers
+
+    def validate_limits(
+        self,
+        *,
+        limits: ExecutionLimits | None = None,
+        max_parameter_bytes: int | None = None,
+        dtype_bytes: int = 4,
+    ) -> int:
+        """Enforce local architecture and total parameter-byte limits in O(1) before allocation."""
+        return validate_model_limits(
+            vocab_size=self.vocab_size,
+            d_model=self.d_model,
+            n_heads=self.n_heads,
+            n_layers=self.n_layers,
+            d_ff=self.d_ff,
+            dtype_bytes=dtype_bytes,
+            limits=limits,
+            max_parameter_bytes=max_parameter_bytes,
+        )
+
+    def expected_parameter_shapes(
+        self,
+        *,
+        limits: ExecutionLimits | None = None,
+        max_parameter_bytes: int | None = None,
+    ) -> dict[str, tuple[int, ...]]:
+        """Return the exact canonical parameter name -> shape mapping after enforcing limits."""
+        self.validate_limits(limits=limits, max_parameter_bytes=max_parameter_bytes)
         shapes: dict[str, tuple[int, ...]] = {
             "token_emb.weight": (self.vocab_size, self.d_model),
             "final_norm.weight": (self.d_model,),
@@ -76,6 +126,52 @@ class ModelConfig:
             shapes[f"blocks.{i}.mlp.w_up.weight"] = (self.d_ff, self.d_model)
             shapes[f"blocks.{i}.mlp.w_down.weight"] = (self.d_model, self.d_ff)
         return dict(sorted(shapes.items()))
+
+    def validate_parameter_state(
+        self,
+        state: Mapping[str, torch.Tensor],
+        *,
+        label: str = "weights",
+        allow_empty: bool = False,
+        require_finite: bool = False,
+        error_cls: type[Exception] = ValidationError,
+        limits: ExecutionLimits | None = None,
+        max_parameter_bytes: int | None = None,
+    ) -> dict[str, tuple[int, ...]]:
+        """Validate a tensor mapping strictly against bounded expected parameter shapes."""
+        if not isinstance(state, Mapping):
+            raise error_cls(f"{label} must be a mapping of parameter tensors")
+        self.validate_limits(limits=limits, max_parameter_bytes=max_parameter_bytes)
+        if allow_empty and len(state) == 0:
+            return {}
+        expected = self.expected_parameter_shapes(
+            limits=limits, max_parameter_bytes=max_parameter_bytes
+        )
+        if set(state.keys()) != set(expected.keys()):
+            missing = sorted(set(expected.keys()) - set(state.keys()))
+            extra = sorted(set(state.keys()) - set(expected.keys()))
+            raise error_cls(
+                f"{label} tensor schema mismatch against ModelConfig: "
+                f"missing={missing}, extra={extra}"
+            )
+        for name, exp_shape in expected.items():
+            tensor = state[name]
+            if not isinstance(tensor, torch.Tensor):
+                raise error_cls(
+                    f"{label} entry {name!r} must be a torch.Tensor, got {type(tensor).__name__}"
+                )
+            if not tensor.dtype.is_floating_point:
+                raise error_cls(
+                    f"{label} tensor {name!r} must have floating-point dtype, got {tensor.dtype}"
+                )
+            actual_shape = tuple(int(d) for d in tensor.shape)
+            if actual_shape != exp_shape:
+                raise error_cls(
+                    f"{label} shape mismatch for {name!r}: expected {exp_shape}, got {actual_shape}"
+                )
+            if require_finite and not bool(torch.isfinite(tensor).all().item()):
+                raise error_cls(f"{label} tensor {name!r} contains non-finite values")
+        return expected
 
 
 class ModelStateDict(dict[str, torch.Tensor]):
@@ -294,9 +390,11 @@ def create_model(
     *,
     seed: int = 0,
     device: str | torch.device = "cpu",
+    execution_limits: ExecutionLimits | None = None,
 ) -> TinyCausalLM:
-    """Deterministically instantiate TinyCausalLM from ``seed``."""
+    """Deterministically instantiate TinyCausalLM from ``seed`` after enforcing local limits."""
     cfg = config or ModelConfig()
+    cfg.validate_limits(limits=execution_limits)
     # Preserve global RNG state by using fork_rng
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
@@ -370,12 +468,19 @@ def evaluate_loss(
 ) -> float:
     """Compute deterministic mean cross-entropy loss on held-out ``eval_bytes``."""
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    first_param = next(model.parameters(), None)
+    dtype_bytes = first_param.element_size() if first_param is not None else 4
     validate_eval_limits(
         seq_len=seq_len,
         batch_size=batch_size,
+        d_model=model.config.d_model,
+        d_ff=model.config.d_ff,
         n_heads=model.config.n_heads,
         vocab_size=model.config.vocab_size,
         max_model_seq_len=model.config.max_seq_len,
+        n_layers=model.config.n_layers,
+        dtype_bytes=dtype_bytes,
+        training=False,
         eval_len_bytes=len(eval_bytes),
         limits=limits,
     )

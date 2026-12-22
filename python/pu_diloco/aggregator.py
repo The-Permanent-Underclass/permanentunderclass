@@ -32,6 +32,7 @@ from typing import Any
 import torch
 
 from pu_diloco.checkpoint import (
+    APPLIED_ROUNDS_FILENAME,
     CheckpointRecord,
     CheckpointStore,
     LineageEdge,
@@ -40,6 +41,7 @@ from pu_diloco.checkpoint import (
     _fsync_dir,
     _open_store_dir_fd,
     lookup_verified_checkpoint_config,
+    parse_applied_rounds_ledger,
     read_store_file_bounded,
     safe_rmtree_direct_child,
     safe_unlink_direct_child,
@@ -156,6 +158,8 @@ def _resolve_verified_audit_model_config(
     round_spec: RoundSpec,
     parent_state: dict[str, torch.Tensor] | CheckpointRecord,
     explicit_config: ModelConfig | None,
+    *,
+    limits: ExecutionLimits | None = None,
 ) -> tuple[dict[str, torch.Tensor], ModelConfig]:
     """Resolve verified parent ModelConfig without guessing; raise AuditConfigurationError if absent."""
     candidates: list[tuple[str, ModelConfig]] = []
@@ -211,7 +215,9 @@ def _resolve_verified_audit_model_config(
                 f"and {source} ({cfg})"
             )
 
-    expected_shapes = resolved_cfg.expected_parameter_shapes()
+    # Enforce local architecture & total parameter-byte caps BEFORE expanding shape table (INV-7)
+    resolved_cfg.validate_limits(limits=limits)
+    expected_shapes = resolved_cfg.expected_parameter_shapes(limits=limits)
     if set(weights.keys()) != set(expected_shapes.keys()):
         missing = sorted(set(expected_shapes.keys()) - set(weights.keys()))
         extra = sorted(set(weights.keys()) - set(expected_shapes.keys()))
@@ -474,7 +480,7 @@ class ByzantineResilientAggregator:
             execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
         )
 
-        self._ledger_path = self.checkpoint_store.root_dir / "applied_rounds.json"
+        self._ledger_path = self.checkpoint_store.root_dir / APPLIED_ROUNDS_FILENAME
         self._evictions_path = self.checkpoint_store.root_dir / "evicted_workers.json"
         self._lock_path = self.checkpoint_store.root_dir / ".commit.lock"
         self._pending_path = self.checkpoint_store.root_dir / ".pending_commit.json"
@@ -537,28 +543,7 @@ class ByzantineResilientAggregator:
         )
         if raw is None:
             return {}
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CheckpointIntegrityError(f"Corrupted applied_rounds.json ledger: {exc}") from exc
-        if not isinstance(data, dict) or not isinstance(data.get("applied"), list):
-            raise CheckpointIntegrityError("Corrupted applied_rounds.json ledger schema")
-        ledger: dict[tuple[str, int], str] = {}
-        for entry in data["applied"]:
-            if not isinstance(entry, dict):
-                raise CheckpointIntegrityError("Malformed entry in applied_rounds.json")
-            parent = entry.get("parent_checkpoint_digest")
-            rid = entry.get("round_id")
-            child = entry.get("child_checkpoint_digest")
-            if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1:
-                raise CheckpointIntegrityError(f"Invalid round_id in applied_rounds.json: {rid!r}")
-            try:
-                validate_hex_digest(str(parent), "parent_checkpoint_digest")
-                validate_hex_digest(str(child), "child_checkpoint_digest")
-            except ValueError as exc:
-                raise CheckpointIntegrityError(f"Invalid digest in applied_rounds.json: {exc}") from exc
-            ledger[(str(parent), rid)] = str(child)
-        return ledger
+        return parse_applied_rounds_ledger(raw)
 
     def _write_ledger_locked(self, ledger: dict[tuple[str, int], str]) -> None:
         _atomic_write_json(
@@ -931,11 +916,14 @@ class ByzantineResilientAggregator:
             # Enforce local host admission caps BEFORE loading checkpoints or admitting the round (INV-7)
             validate_execution_limits(
                 pinned_spec,
+                d_model=self.model_config.d_model,
+                d_ff=self.model_config.d_ff,
                 n_heads=self.model_config.n_heads,
                 vocab_size=self.model_config.vocab_size,
                 max_model_seq_len=self.model_config.max_seq_len,
                 n_layers=self.model_config.n_layers,
                 limits=self.execution_limits,
+                max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
             )
 
             if pinned_spec.model_config is not None:
@@ -980,7 +968,10 @@ class ByzantineResilientAggregator:
                     f"worker(s): {evicted_in_roster}"
                 )
 
-            parent_ckpt = self.checkpoint_store.load_checkpoint(pinned_spec.parent_checkpoint_digest)
+            parent_ckpt = self.checkpoint_store.load_checkpoint(
+                pinned_spec.parent_checkpoint_digest,
+                execution_limits=self.execution_limits,
+            )
             parent_model_cfg = ModelConfig.from_dict(parent_ckpt.manifest.model_config)
             if parent_model_cfg != self.model_config:
                 raise ValidationError(
@@ -994,12 +985,27 @@ class ByzantineResilientAggregator:
                 )
 
             expected_codec = str(outer_cfg["compression"])
-            expected_shapes = {
-                name: tuple(int(d) for d in tensor.shape)
-                for name, tensor in sorted(parent_ckpt.weights.items())
-            }
+            # Derive wire schema strictly from the bounded, verified ModelConfig & validated checkpoint
+            expected_shapes = self.model_config.validate_parameter_state(
+                parent_ckpt.weights,
+                label="parent_weights",
+                allow_empty=False,
+                require_finite=True,
+                error_cls=CheckpointIntegrityError,
+                limits=self.execution_limits,
+                max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
+            )
+            self.model_config.validate_parameter_state(
+                parent_ckpt.outer_state,
+                label="parent_outer_state",
+                allow_empty=(parent_ckpt.manifest.outer_state_format == "empty"),
+                require_finite=True,
+                error_cls=CheckpointIntegrityError,
+                limits=self.execution_limits,
+                max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
+            )
             expected_wire_bytes = compute_expected_wire_bytes(expected_shapes, expected_codec)
-            expected_decoded_bytes = sum(tensor.numel() * 4 for tensor in parent_ckpt.weights.values())
+            expected_decoded_bytes = self.model_config.expected_parameter_bytes(4)
 
             default_round_budget = min(
                 MAX_WIRE_BYTES,
@@ -1226,10 +1232,32 @@ class ByzantineResilientAggregator:
         validate_eval_limits(
             seq_len=seq_len,
             batch_size=batch_size,
+            d_model=self.model_config.d_model,
+            d_ff=self.model_config.d_ff,
             n_heads=self.model_config.n_heads,
             vocab_size=self.model_config.vocab_size,
             max_model_seq_len=self.model_config.max_seq_len,
+            n_layers=self.model_config.n_layers,
+            dtype_bytes=4,
+            training=False,
             eval_len_bytes=len(eval_bytes),
+            limits=self.execution_limits,
+        )
+        # Validate parent & candidate tensor schemas strictly BEFORE constructing TinyCausalLM (INV-7)
+        self.model_config.validate_parameter_state(
+            parent_weights,
+            label="parent_weights",
+            allow_empty=False,
+            require_finite=False,
+            error_cls=ValidationError,
+            limits=self.execution_limits,
+        )
+        self.model_config.validate_parameter_state(
+            candidate_weights,
+            label="candidate_weights",
+            allow_empty=False,
+            require_finite=False,
+            error_cls=ValidationError,
             limits=self.execution_limits,
         )
         if (
@@ -1500,13 +1528,14 @@ class ByzantineResilientAggregator:
                 self.checkpoint_store.save_lineage_edge(edge)
 
                 # Reload and validate persisted parent, child, lineage edge, and gate loss BEFORE ledger commit
-                self.checkpoint_store.verify_persisted_edge(
+                self.checkpoint_store.verify_precommit_edge(
                     spec.parent_checkpoint_digest,
                     spec.round_id,
                     child_digest,
                     spec,
                     expected_parent_val_loss=parent_val_loss,
                     expected_child_val_loss=child_val_loss,
+                    execution_limits=self.execution_limits,
                 )
 
                 # Re-check deadline immediately before the irrevocable ledger commit
@@ -1905,9 +1934,13 @@ def audit_worker_update(
         limits=limits,
         shard_len_bytes=len(worker_slice),
     )
-    weights, cfg = _resolve_verified_audit_model_config(round_spec, parent_state, model_config)
+    weights, cfg = _resolve_verified_audit_model_config(
+        round_spec, parent_state, model_config, limits=limits
+    )
     validate_execution_limits(
         round_spec,
+        d_model=cfg.d_model,
+        d_ff=cfg.d_ff,
         n_heads=cfg.n_heads,
         vocab_size=cfg.vocab_size,
         max_model_seq_len=cfg.max_seq_len,

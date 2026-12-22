@@ -50,6 +50,7 @@ SHARD_ASSIGN_DOMAIN = b"pu-shard-assign-v1"
 WORKER_SEED_DOMAIN = b"pu-worker-seed-v1"
 AUDIT_SELECT_DOMAIN = b"pu-audit-select-v1"
 AUDIT_RANK_DOMAIN = b"pu-audit-rank-v1"
+DATASET_MANIFEST_DOMAIN = b"pu-dataset-manifest-v1"
 
 
 def _rotr32(x: int, n: int) -> int:
