@@ -23,6 +23,7 @@ if _PYTHON_ROOT not in sys.path:
 from unittest import mock
 
 import torch
+from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from pu_diloco import aggregator as aggregator_mod
 from pu_diloco import checkpoint as checkpoint_mod
@@ -63,9 +64,11 @@ from pu_diloco.hash_utils import (
 )
 from pu_diloco.model import (
     ModelConfig,
+    TinyCausalLM,
     create_model,
     evaluate_loss,
     iter_eval_batches,
+    load_parameter_state,
     make_eval_batches,
 )
 from pu_diloco.runner import main as run_cli, run_diloco_training
@@ -1113,6 +1116,122 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             ),
             worker_roster=tuple(workers),
         )
+
+    def test_s9_autocast_gate_rejects_overshoot_and_records_true_child_loss(self) -> None:
+        cfg, corpus = ModelConfig(), PublicCorpus()
+        inner = default_inner_optimizer_config(batch_size=4)
+        geometry = dict(seq_len=inner["seq_len"], batch_size=inner["batch_size"])
+        model = create_model(cfg, seed=21)
+        baseline = evaluate_loss(model, corpus.eval_bytes, **geometry)
+        for codec in ("fp16", "int8"):
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as td:
+                store = CheckpointStore(td)
+                parent = store.save_genesis(
+                    weights=model.parameter_state_dict(), model_config=cfg, val_loss=baseline,
+                    eval_shard_digest=corpus.eval_shard_digest, eval_seq_len=inner["seq_len"],
+                    eval_batch_size=inner["batch_size"],
+                )
+                root = parent.child_checkpoint_digest
+                outer = default_outer_optimizer_config(compression=codec, audit_sample_count=5)
+                run = dict(
+                    store_dir=td, model_seed=21, model_config=cfg, corpus=corpus,
+                    inner_optimizer_config=inner, num_rounds=1, inner_steps_H=4,
+                )
+                with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                    with self.assertRaises(ValidationGateError) as ctx:
+                        run_diloco_training(**run, outer_optimizer_config={**outer, "outer_lr": 50.0})
+                    self.assertTrue(torch.is_autocast_enabled("cpu"))
+                self.assertEqual(ctx.exception.parent_val_loss, baseline)
+                self.assertGreater(ctx.exception.child_val_loss, baseline + outer["max_val_regression"])
+                self.assertEqual(store.read_committed_ledger(), {})
+                self.assertEqual(list(store.edges_dir.iterdir()), [])
+                self.assertEqual(list(store.checkpoints_dir.iterdir()), [store.checkpoint_path(root)])
+                self.assertEqual(store.verify_committed_parent(root).manifest, parent)
+
+                # The same parent and round must still be usable at a safe outer LR.
+                with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                    report = run_diloco_training(**run, outer_optimizer_config=outer)
+                    self.assertTrue(torch.is_autocast_enabled("cpu"))
+                result = report.round_results[0]
+                self.assertEqual(result.parent_checkpoint_digest, root)
+                self.assertEqual(len(result.audited_workers), 5)
+                child = CheckpointStore(td).verify_committed_parent(result.child_checkpoint_digest)
+                reloaded = create_model(cfg)
+                load_parameter_state(reloaded, child.weights)
+                measured = evaluate_loss(reloaded, corpus.eval_bytes, **geometry)
+                self.assertLess(measured, baseline)
+                self.assertEqual(measured, result.child_val_loss)
+                self.assertEqual(measured, child.manifest.val_loss)
+
+    def test_inv7_float64_default_respects_live_fp32_parameter_budget(self) -> None:
+        cfg = ModelConfig(d_model=32, d_ff=96)
+        limits = ExecutionLimits(max_parameter_bytes=cfg.expected_parameter_bytes())
+        phases = set()
+        optimizer_dtypes = set()
+
+        def check_allocation(module, name, param):
+            # A post-construction .float() could hide an oversized allocation at forward time.
+            self.assertEqual(param.dtype, torch.float32)
+
+        def check_model(module, args):
+            if isinstance(module, TinyCausalLM):
+                self.assertEqual(torch.get_default_dtype(), torch.float64)
+                self.assertEqual({p.dtype for p in module.parameters()}, {torch.float32})
+                self.assertEqual(sum(p.nbytes for p in module.parameters()), limits.max_parameter_bytes)
+                phases.add(module.training)
+
+        def check_state(optimizer, args, kwargs):
+            for state in optimizer.state.values():
+                optimizer_dtypes.update(value.dtype for value in state.values())
+
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float64)
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                torch.nn.modules.module.register_module_parameter_registration_hook(check_allocation),
+                torch.nn.modules.module.register_module_forward_pre_hook(check_model),
+                register_optimizer_step_post_hook(check_state),
+            ):
+                report = run_diloco_training(
+                    store_dir=td, model_config=cfg, execution_limits=limits,
+                    num_rounds=2, inner_steps_H=2, inner_optimizer_config=_fast_inner_cfg(),
+                )
+            self.assertEqual(phases, {True, False})
+            self.assertEqual(optimizer_dtypes, {torch.float32})
+            tip = CheckpointStore(td).verify_committed_parent(report.checkpoint_chain[-1])
+            self.assertEqual({t.dtype for t in tip.outer_state.values()}, {torch.float32})
+            self.assertEqual(torch.get_default_dtype(), torch.float64)
+
+    def test_s9_mixed_default_dtype_and_autocast_workers_pass_exact_fp32_replay(self) -> None:
+        roster = tuple("abcde")
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            spec = self._make_spec(
+                root, corpus, roster,
+                outer_cfg=default_outer_optimizer_config(
+                    audit_sample_count=len(roster), audit_tol=0.0, audit_min_cosine=1.0,
+                ),
+            )
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec)
+            updates = {}
+            for wid in roster:
+                dtype = {"a": torch.bfloat16, "c": torch.float64}.get(wid, torch.float32)
+                torch.set_default_dtype(dtype)
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=wid == "b"):
+                    updates[wid] = DiLoCoWorker(wid, store, corpus).compute_round_update(spec)
+                self.assertEqual(torch.get_default_dtype(), dtype)
+                agg.submit_commitment(1, updates[wid].commitment)
+            agg.close_commit_window(1)
+            for wid, update in updates.items():
+                agg.submit_reveal(1, wid, update.compressed_delta)
+            result = agg.finalize_round(corpus.eval_bytes)
+            self.assertCountEqual(result.audited_workers, roster)
+            self.assertEqual(result.accepted_workers, roster)
+            self.assertEqual(result.rejected_workers, {})
+            reopened = ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus)
+            self.assertEqual(reopened.evicted_workers_for_run(spec.run_id), {})
 
     def test_s9_two_preexisting_aggregators_enforce_single_winner(self) -> None:
         """Fix 1: Two live writers opened on the same (parent, round_id) produce at most one winner."""
@@ -5418,8 +5537,10 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                 data[0] ^= 1
                 return evaluate_loss(model, shard, **kwargs)
 
-            with mock.patch("pu_diloco.aggregator.evaluate_loss", side_effect=evaluate):
+            with mock.patch("pu_diloco.aggregator.evaluate_loss", side_effect=evaluate) as evaluate_mock:
                 agg.evaluate_validation_gate(eval_bytes=data, **gate)
+            parent_call, child_call = evaluate_mock.call_args_list
+            self.assertIsNot(parent_call.args[0], child_call.args[0])
             self.assertEqual(calls, [corpus.eval_bytes, corpus.eval_bytes])
             self.assertIs(type(calls[0]), bytes)
             tiny = ExecutionLimits(max_shard_bytes=128)

@@ -74,6 +74,7 @@ from pu_diloco.model import (
     ModelStateDict,
     TinyCausalLM,
     evaluate_loss,
+    fp32_arithmetic,
     load_parameter_state,
 )
 from pu_diloco.spec import (
@@ -170,7 +171,7 @@ def _coordinate_tiles(vectors: list[torch.Tensor]) -> Iterator[tuple[slice, torc
 
 
 def _coordinate_median(vectors: list[torch.Tensor]) -> torch.Tensor:
-    result = torch.empty_like(vectors[0])
+    result = torch.empty_like(vectors[0], dtype=torch.float32)
     for span, tile in _coordinate_tiles(vectors):
         result[span] = torch.median(tile, dim=0).values
     return result
@@ -180,8 +181,8 @@ def _clipped_trimmed_mean(
     vectors: list[torch.Tensor], clip_scales: list[float], trim_k: int
 ) -> torch.Tensor:
     """Clip only the private tiles so refiltering always uses the original updates."""
-    result = torch.empty_like(vectors[0])
-    scales = vectors[0].new_tensor(clip_scales).unsqueeze(1)
+    result = torch.empty_like(vectors[0], dtype=torch.float32)
+    scales = vectors[0].new_tensor(clip_scales, dtype=torch.float32).unsqueeze(1)
     for span, tile in _coordinate_tiles(vectors):
         tile.mul_(scales)
         ordered = torch.sort(tile, dim=0).values
@@ -1458,27 +1459,22 @@ class ByzantineResilientAggregator:
                 f"max_val_regression must be finite and >= 0.0, got {max_val_regression!r}"
             )
 
-        parent_model = TinyCausalLM(self.model_config).to(self.device)
-        load_parameter_state(parent_model, parent_weights, device=self.device)
-        parent_val = evaluate_loss(
-            parent_model,
-            eval_bytes,
-            seq_len=seq_len,
-            batch_size=batch_size,
-            device=self.device,
-            execution_limits=self.execution_limits,
-        )
+        def loss_for(weights: dict[str, torch.Tensor]) -> float:
+            # Never reuse parameter identities across the gate: AMP can cache
+            # casts by identity across in-place loads. Keep only one model live.
+            model = TinyCausalLM(self.model_config).to(self.device)
+            load_parameter_state(model, weights, device=self.device)
+            return evaluate_loss(
+                model,
+                eval_bytes,
+                seq_len=seq_len,
+                batch_size=batch_size,
+                device=self.device,
+                execution_limits=self.execution_limits,
+            )
 
-        # Reuse the same model allocation for both sides of the gate.
-        load_parameter_state(parent_model, candidate_weights, device=self.device)
-        child_val = evaluate_loss(
-            parent_model,
-            eval_bytes,
-            seq_len=seq_len,
-            batch_size=batch_size,
-            device=self.device,
-            execution_limits=self.execution_limits,
-        )
+        parent_val = loss_for(parent_weights)
+        child_val = loss_for(candidate_weights)
 
         if (
             not math.isfinite(parent_val)
@@ -1788,6 +1784,7 @@ class ByzantineResilientAggregator:
                                 pass
                 raise
 
+    @fp32_arithmetic()
     def finalize_round(
         self,
         eval_bytes: bytes,
@@ -2017,10 +2014,11 @@ class ByzantineResilientAggregator:
                 for name in sorted_names:
                     g = agg_delta[name]
                     v_prev = parent_outer.get(name)
+                    v_new = torch.empty_like(g, dtype=torch.float32)
                     if v_prev is None:
-                        v_new = g.clone()
+                        v_new.copy_(g)
                     else:
-                        v_new = nesterov_mu * v_prev.to(torch.float32) + g
+                        torch.mul(v_prev, nesterov_mu, out=v_new).add_(g)
                     nesterov_step = g + nesterov_mu * v_new
                     candidate_weights[name] = (
                         parent_weights[name].to(torch.float32) - outer_lr * nesterov_step
@@ -2079,6 +2077,7 @@ class ByzantineResilientAggregator:
                     self._active = None
 
 
+@fp32_arithmetic()
 def audit_worker_update(
     round_spec: RoundSpec,
     parent_state: dict[str, torch.Tensor] | CheckpointRecord,

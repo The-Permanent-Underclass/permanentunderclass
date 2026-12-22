@@ -10,7 +10,7 @@ import torch
 from pu_diloco.checkpoint import CheckpointStore
 from pu_diloco.compression import CompressedDelta, compress_delta
 from pu_diloco.corpus import PublicCorpus
-from pu_diloco.model import ModelConfig, TinyCausalLM, load_parameter_state
+from pu_diloco.model import ModelConfig, TinyCausalLM, fp32_arithmetic, load_parameter_state
 from pu_diloco.spec import (
     DEFAULT_EXECUTION_LIMITS,
     Commitment,
@@ -45,7 +45,7 @@ def sample_deterministic_batch(
         raise ValidationError(
             f"Worker shard length ({shard_tensor.numel()}) must be >= seq_len + 1 ({seq_len + 1})"
         )
-    starts = torch.randint(0, max_start + 1, (batch_size,), generator=generator)
+    starts = torch.randint(0, max_start + 1, (batch_size,), generator=generator, dtype=torch.long)
     offsets = torch.arange(seq_len, dtype=torch.long)
     idx_x = starts.unsqueeze(1) + offsets.unsqueeze(0)
     idx_y = idx_x + 1
@@ -115,10 +115,16 @@ def run_local_inner_steps(
     model.train()
 
     optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=lr,
-        weight_decay=weight_decay,
+        model.parameters(), lr=lr, weight_decay=weight_decay, fused=False, capturable=False
     )
+    # AdamW's lazy step scalar otherwise inherits a float64 process default.
+    # Non-capturable, non-fused AdamW keeps it on CPU even for accelerator parameters.
+    for param in model.parameters():
+        optimizer.state[param] = {
+            "step": torch.zeros((), device="cpu", dtype=torch.float32),
+            "exp_avg": torch.zeros_like(param, dtype=torch.float32),
+            "exp_avg_sq": torch.zeros_like(param, dtype=torch.float32),
+        }
 
     shard_buf = bytearray(shard_snap)
     shard_tensor = torch.frombuffer(shard_buf, dtype=torch.uint8)
@@ -126,33 +132,34 @@ def run_local_inner_steps(
     generator.manual_seed(int(worker_seed))
 
     total_loss = 0.0
-    for step_idx in range(steps_h):
-        elapsed = time.monotonic() - t_start
-        if elapsed > limits.max_wall_time_s:
-            raise ResourceLimitError(
-                f"Local training exceeded max_wall_time_s ({elapsed:.3f}s > "
-                f"{limits.max_wall_time_s:.3f}s) at step {step_idx}/{steps_h}"
+    with fp32_arithmetic(device):
+        for step_idx in range(steps_h):
+            elapsed = time.monotonic() - t_start
+            if elapsed > limits.max_wall_time_s:
+                raise ResourceLimitError(
+                    f"Local training exceeded max_wall_time_s ({elapsed:.3f}s > "
+                    f"{limits.max_wall_time_s:.3f}s) at step {step_idx}/{steps_h}"
+                )
+            bx, by = sample_deterministic_batch(
+                shard_tensor,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                generator=generator,
+                execution_limits=limits,
             )
-        bx, by = sample_deterministic_batch(
-            shard_tensor,
-            batch_size=batch_size,
-            seq_len=seq_len,
-            generator=generator,
-            execution_limits=limits,
-        )
-        bx = bx.to(device)
-        by = by.to(device)
+            bx = bx.to(device)
+            by = by.to(device)
 
-        optimizer.zero_grad(set_to_none=True)
-        loss = model(bx, by)[1]
-        assert loss is not None
-        loss.backward()
-        if clip_norm > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_norm)
-        optimizer.step()
-        total_loss += float(loss.item())
-        if time.monotonic() - t_start > limits.max_wall_time_s:
-            raise ResourceLimitError("Local training exceeded max_wall_time_s")
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(bx, by)[1]
+            assert loss is not None
+            loss.backward()
+            if clip_norm > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=clip_norm)
+            optimizer.step()
+            total_loss += float(loss.item())
+            if time.monotonic() - t_start > limits.max_wall_time_s:
+                raise ResourceLimitError("Local training exceeded max_wall_time_s")
 
     local_weights = model.parameter_state_dict()
     delta: dict[str, torch.Tensor] = {}
@@ -200,6 +207,7 @@ class DiLoCoWorker:
             execution_limits,
         )
 
+    @fp32_arithmetic()
     def compute_round_update(
         self,
         round_spec: RoundSpec,

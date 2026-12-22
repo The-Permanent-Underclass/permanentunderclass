@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -23,6 +24,15 @@ from pu_diloco.spec import (
     validate_eval_limits,
     validate_model_limits,
 )
+
+
+@contextmanager
+def fp32_arithmetic(device: str | torch.device = "cpu") -> Iterator[None]:
+    """Keep replay, CPU aggregation and model arithmetic independent of caller AMP."""
+    with ExitStack() as stack:
+        for kind in {"cpu", "cuda", torch.device(device).type}:
+            stack.enter_context(torch.autocast(device_type=kind, enabled=False))
+        yield
 
 
 @dataclass(frozen=True)
@@ -203,7 +213,7 @@ class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -215,7 +225,6 @@ def _build_rope_cache(
     head_dim: int,
     theta: float,
     device: torch.device,
-    dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     half_dim = head_dim // 2
     inv_freq = 1.0 / (
@@ -223,8 +232,8 @@ def _build_rope_cache(
     )
     positions = torch.arange(seq_len, device=device, dtype=torch.float32)
     freqs = torch.outer(positions, inv_freq)  # [T, head_dim // 2]
-    cos = freqs.cos().to(dtype)[None, None, :, :]  # [1, 1, T, half_dim]
-    sin = freqs.sin().to(dtype)[None, None, :, :]
+    cos = freqs.cos()[None, None, :, :]  # [1, 1, T, half_dim]
+    sin = freqs.sin()[None, None, :, :]
     return cos, sin
 
 
@@ -250,8 +259,8 @@ class CausalSelfAttention(nn.Module):
         self.n_heads = config.n_heads
         self.head_dim = config.d_model // config.n_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
-        self.qkv = nn.Linear(config.d_model, 3 * config.d_model, bias=False)
-        self.out_proj = nn.Linear(config.d_model, config.d_model, bias=False)
+        self.qkv = nn.Linear(config.d_model, 3 * config.d_model, bias=False, dtype=torch.float32)
+        self.out_proj = nn.Linear(config.d_model, config.d_model, bias=False, dtype=torch.float32)
 
     def forward(
         self,
@@ -284,9 +293,9 @@ class SwiGLUMLP(nn.Module):
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
-        self.w_gate = nn.Linear(config.d_model, config.d_ff, bias=False)
-        self.w_up = nn.Linear(config.d_model, config.d_ff, bias=False)
-        self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False)
+        self.w_gate = nn.Linear(config.d_model, config.d_ff, bias=False, dtype=torch.float32)
+        self.w_up = nn.Linear(config.d_model, config.d_ff, bias=False, dtype=torch.float32)
+        self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False, dtype=torch.float32)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
@@ -320,12 +329,14 @@ class TinyCausalLM(nn.Module):
     def __init__(self, config: ModelConfig | None = None) -> None:
         super().__init__()
         self.config = config or ModelConfig()
-        self.token_emb = nn.Embedding(self.config.vocab_size, self.config.d_model)
+        self.token_emb = nn.Embedding(self.config.vocab_size, self.config.d_model, dtype=torch.float32)
         self.blocks = nn.ModuleList(
             [TransformerBlock(self.config) for _ in range(self.config.n_layers)]
         )
         self.final_norm = RMSNorm(self.config.d_model, eps=self.config.rms_norm_eps)
-        self.lm_head = nn.Linear(self.config.d_model, self.config.vocab_size, bias=False)
+        self.lm_head = nn.Linear(
+            self.config.d_model, self.config.vocab_size, bias=False, dtype=torch.float32
+        )
         self._init_weights()
 
     def _init_weights(self) -> None:
@@ -354,7 +365,6 @@ class TinyCausalLM(nn.Module):
             head_dim,
             self.config.rope_theta,
             x.device,
-            x.dtype,
         )
         causal_mask = torch.triu(
             torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool),
@@ -555,31 +565,31 @@ def evaluate_loss(
         total_batches = (num_windows + batch_size - 1) // batch_size
         total_loss = 0.0
         total_tokens = 0
-        for batch_idx, (bx, by) in enumerate(
-            iter_eval_batches(
-                eval_snap,
-                seq_len=seq_len,
-                batch_size=batch_size,
-                execution_limits=limits,
-                deadline_monotonic=deadline,
-            )
-        ):
-            elapsed = time.monotonic() - t_start
-            if elapsed > limits.max_wall_time_s:
-                raise ResourceLimitError(
-                    f"Evaluation exceeded max_wall_time_s ({elapsed:.3f}s > "
-                    f"{limits.max_wall_time_s:.3f}s) at batch {batch_idx}/{total_batches}"
-                )
-            bx = bx.to(device)
-            by = by.to(device)
-            # Do not retain the previous batch's logits during the next forward.
-            loss = model(bx, by)[1]
-            assert loss is not None
-            n_tokens = int(by.numel())
-            total_loss += float(loss.item()) * n_tokens
-            total_tokens += n_tokens
-            if time.monotonic() > deadline:
-                raise ResourceLimitError("Evaluation exceeded max_wall_time_s")
+        batches = iter_eval_batches(
+            eval_snap,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            execution_limits=limits,
+            deadline_monotonic=deadline,
+        )
+        with fp32_arithmetic(device):
+            for batch_idx, (bx, by) in enumerate(batches):
+                elapsed = time.monotonic() - t_start
+                if elapsed > limits.max_wall_time_s:
+                    raise ResourceLimitError(
+                        f"Evaluation exceeded max_wall_time_s ({elapsed:.3f}s > "
+                        f"{limits.max_wall_time_s:.3f}s) at batch {batch_idx}/{total_batches}"
+                    )
+                bx = bx.to(device)
+                by = by.to(device)
+                # Do not retain the previous batch's logits during the next forward.
+                loss = model(bx, by)[1]
+                assert loss is not None
+                n_tokens = int(by.numel())
+                total_loss += float(loss.item()) * n_tokens
+                total_tokens += n_tokens
+                if time.monotonic() > deadline:
+                    raise ResourceLimitError("Evaluation exceeded max_wall_time_s")
         return total_loss / max(total_tokens, 1)
     finally:
         if was_training:
