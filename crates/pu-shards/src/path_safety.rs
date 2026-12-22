@@ -861,9 +861,14 @@ mod imp {
         }
 
         /// Create an exclusive `O_RDWR` staged file anchored inside this private `0o700` staging
-        /// directory, capturing the process umask-masked target mode (`0o644 & !umask`) atomically
-        /// from the kernel and locking the staged file to `0o600` while writing (`INV-7`, `R14`).
-        pub(crate) fn create_exclusive_staged(&self, base_name: &str) -> Result<StagedFile> {
+        /// directory, capturing the process umask-masked target mode (`0o444 & !umask` when
+        /// `read_only` is true for immutable store artifacts, or `0o644 & !umask` otherwise)
+        /// atomically from the kernel and locking the staged file to `0o600` while writing (`INV-7`, `R14`).
+        pub(crate) fn create_exclusive_staged(
+            &self,
+            base_name: &str,
+            read_only: bool,
+        ) -> Result<StagedFile> {
             let ctx = self.path.join(base_name);
             validate_single_component_name(base_name, &ctx)?;
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -900,8 +905,9 @@ mod imp {
                     return Err(e);
                 }
             };
+            let mode_mask = if read_only { 0o444 } else { 0o644 };
             #[allow(clippy::unnecessary_cast)]
-            let published_mode = (st.st_mode & 0o644) as libc::mode_t;
+            let published_mode = (st.st_mode & mode_mask) as libc::mode_t;
             // Restrict the staged file to owner-only `0o600` while writing.
             // SAFETY: `file` is a valid open descriptor owned exclusively by us.
             let chmod_rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
@@ -1117,8 +1123,9 @@ mod imp {
                 }
             }
 
-            // 4. Restore the process umask-respecting mode (`0o644 & !umask`) on the published
-            //    inode and unlink the staging name. Never widen permissions past the process umask.
+            // 4. Apply the process umask-respecting target mode (`0o444 & !umask` for immutable
+            //    store artifacts, or `0o644 & !umask` for writable outputs) on the published inode
+            //    and unlink the staging name. Never widen permissions past the process umask.
             // SAFETY: `staged.file` is a valid open descriptor to the exact published inode.
             let chmod_rc = unsafe { libc::fchmod(staged.file.as_raw_fd(), staged.published_mode) };
             if chmod_rc < 0 {
@@ -1357,7 +1364,11 @@ mod imp {
             fs::remove_dir(&full).map_err(|e| ShardError::io(&full, e))
         }
 
-        pub(crate) fn create_exclusive_staged(&self, base_name: &str) -> Result<StagedFile> {
+        pub(crate) fn create_exclusive_staged(
+            &self,
+            base_name: &str,
+            _read_only: bool,
+        ) -> Result<StagedFile> {
             let ctx = self.path.join(base_name);
             validate_single_component_name(base_name, &ctx)?;
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1509,7 +1520,7 @@ where
     }
 
     let stage = dir.create_private_staging_dir("pu-stage")?;
-    let mut staged = match stage.dir.create_exclusive_staged(file_name) {
+    let mut staged = match stage.dir.create_exclusive_staged(file_name, false) {
         Ok(s) => s,
         Err(e) => {
             let _ = dir.remove_empty_subdir(&stage.dir_name);

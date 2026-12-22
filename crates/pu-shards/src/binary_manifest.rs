@@ -26,21 +26,14 @@ pub const NONE_U16: u16 = u16::MAX;
 /// (`layer_end` is `u16` with `0xFFFF` reserved for `NONE_U16`).
 pub const MAX_MODEL_LAYERS: u32 = (NONE_U16 - 1) as u32;
 
-/// Bit flags for `ModelManifestV1::flags`.
+/// Bit flags for `ModelManifestV1::flags` (V1 wire contract).
 pub const MODEL_FLAG_IS_MOE: u16 = 1 << 0;
 pub const MODEL_FLAG_HAS_MLA: u16 = 1 << 1;
 pub const MODEL_FLAG_TIED_EMBEDDINGS: u16 = 1 << 2;
-pub const MODEL_FLAG_HAS_HYBRID_RECURRENT: u16 = 1 << 3;
-pub const MODEL_FLAG_HAS_ENGRAM: u16 = 1 << 4;
-pub const MODEL_FLAG_HAS_WIDE_STATE: u16 = 1 << 5;
-const MODEL_FLAGS_KNOWN_MASK: u16 = MODEL_FLAG_IS_MOE
-    | MODEL_FLAG_HAS_MLA
-    | MODEL_FLAG_TIED_EMBEDDINGS
-    | MODEL_FLAG_HAS_HYBRID_RECURRENT
-    | MODEL_FLAG_HAS_ENGRAM
-    | MODEL_FLAG_HAS_WIDE_STATE;
+const MODEL_FLAGS_KNOWN_MASK: u16 =
+    MODEL_FLAG_IS_MOE | MODEL_FLAG_HAS_MLA | MODEL_FLAG_TIED_EMBEDDINGS;
 
-/// Shard role discriminant matching `ShardKind`.
+/// Shard role discriminant matching `ShardKind` (V1 wire contract: `0..=7`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -54,7 +47,6 @@ pub enum ShardKind {
     SharedExpert = 5,
     Attn = 6,
     DenseMlp = 7,
-    EngramTable = 8,
 }
 
 impl ShardKind {
@@ -72,7 +64,6 @@ impl ShardKind {
             5 => Some(Self::SharedExpert),
             6 => Some(Self::Attn),
             7 => Some(Self::DenseMlp),
-            8 => Some(Self::EngramTable),
             _ => None,
         }
     }
@@ -398,7 +389,7 @@ impl ShardManifestV1 {
             )));
         }
         match self.kind {
-            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead | ShardKind::EngramTable => {
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => {
                 if self.layer_start != NONE_U16 || self.layer_end != NONE_U16 {
                     return Err(ShardError::BinaryCodec(format!(
                         "ShardManifestV1 shared boundary kind {:?} must not declare layer range [{}, {})",

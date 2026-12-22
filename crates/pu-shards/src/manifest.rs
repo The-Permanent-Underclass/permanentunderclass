@@ -8,8 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::binary_manifest::{
     ModelManifestV1, ShardKind, ShardManifestV1, MANIFEST_BINARY_VERSION_V1, MAX_MODEL_LAYERS,
-    MODEL_FLAG_HAS_ENGRAM, MODEL_FLAG_HAS_HYBRID_RECURRENT, MODEL_FLAG_HAS_MLA,
-    MODEL_FLAG_HAS_WIDE_STATE, MODEL_FLAG_IS_MOE, MODEL_FLAG_TIED_EMBEDDINGS, NONE_U16,
+    MODEL_FLAG_HAS_MLA, MODEL_FLAG_IS_MOE, MODEL_FLAG_TIED_EMBEDDINGS, NONE_U16,
 };
 use crate::classify::{
     classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
@@ -19,7 +18,7 @@ use crate::error::{Result, ShardError};
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
 use crate::safetensors_io::{
-    deserialize_bounded_metadata_map, deserialize_bounded_shape, deserialize_bounded_string,
+    deserialize_bounded_metadata_map_mode, deserialize_bounded_shape, deserialize_bounded_string,
     validate_metadata_map_budget, TensorDtype, MAX_METADATA_EXPANDED_BYTES, MAX_TENSOR_NAME_BYTES,
     MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
 };
@@ -743,28 +742,36 @@ impl<'de> Visitor<'de> for BoundedShardsSeed<'_, '_> {
     }
 }
 
-struct BoundedMetadataMapSeed;
+struct BoundedMetadataMapSeed<'a> {
+    retain: bool,
+    deferred_error: Option<&'a mut Option<ShardError>>,
+}
 
-impl<'de> DeserializeSeed<'de> for BoundedMetadataMapSeed {
+impl<'de> DeserializeSeed<'de> for BoundedMetadataMapSeed<'_> {
     type Value = BTreeMap<String, String>;
 
     fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserialize_bounded_metadata_map(deserializer)
+        deserialize_bounded_metadata_map_mode(deserializer, self.retain, self.deferred_error)
     }
 }
 
 struct ManifestDeserializeSeed<'a> {
     budget: ManifestDecodeBudget,
+    retain_source_metadata: bool,
     deferred_error: Option<&'a mut Option<ShardError>>,
 }
 
 impl<'a> ManifestDeserializeSeed<'a> {
-    fn new(deferred_error: Option<&'a mut Option<ShardError>>) -> Self {
+    fn new(
+        retain_source_metadata: bool,
+        deferred_error: Option<&'a mut Option<ShardError>>,
+    ) -> Self {
         Self {
             budget: ManifestDecodeBudget::new(),
+            retain_source_metadata,
             deferred_error,
         }
     }
@@ -853,8 +860,8 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
         let mut attn_res_blocks: Option<Option<u32>> = None;
         let mut recurrent_state_bytes_per_layer: Option<u64> = None;
         let mut csa_window_size: Option<Option<u32>> = None;
-        let mut storage_total_bytes: Option<u64> = None;
-        let mut active_vram_weight_bytes: Option<u64> = None;
+        let mut storage_total_bytes: Option<Option<u64>> = None;
+        let mut active_vram_weight_bytes: Option<Option<u64>> = None;
         let mut tied_embeddings: Option<bool> = None;
         let mut chunk_size: Option<u32> = None;
         let mut config_digest: Option<String> = None;
@@ -1105,7 +1112,10 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
                     if source_metadata.is_some() {
                         return Err(de::Error::duplicate_field("source_metadata"));
                     }
-                    source_metadata = Some(map.next_value_seed(BoundedMetadataMapSeed)?);
+                    source_metadata = Some(map.next_value_seed(BoundedMetadataMapSeed {
+                        retain: self.retain_source_metadata,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
                 }
                 Field::Ignore => {
                     let _ = map.next_value::<de::IgnoredAny>()?;
@@ -1139,8 +1149,8 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
             attn_res_blocks: attn_res_blocks.unwrap_or(None),
             recurrent_state_bytes_per_layer: recurrent_state_bytes_per_layer.unwrap_or(0),
             csa_window_size: csa_window_size.unwrap_or(None),
-            storage_total_bytes: storage_total_bytes.unwrap_or(0),
-            active_vram_weight_bytes: active_vram_weight_bytes.unwrap_or(0),
+            storage_total_bytes: storage_total_bytes.unwrap_or(None),
+            active_vram_weight_bytes: active_vram_weight_bytes.unwrap_or(None),
             tied_embeddings: tied_embeddings
                 .ok_or_else(|| de::Error::missing_field("tied_embeddings"))?,
             chunk_size: chunk_size.ok_or_else(|| de::Error::missing_field("chunk_size"))?,
@@ -1163,14 +1173,21 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
 }
 
 /// Deserialize a `ModelManifest` from a streaming reader under the cumulative `ManifestDecodeBudget`,
-/// recording structured `ShardError` violations (such as `UnsafePath` or `ManifestValidation`) into
-/// `deferred_error` when encountered mid-stream (`INV-2`, `INV-7`, `S2`).
+/// recording structured `ShardError` violations (such as `UnsafePath`, `ManifestValidation`, or
+/// `MemoryLimitExceeded`) into `deferred_error` when encountered mid-stream (`INV-2`, `INV-7`, `S2`).
+///
+/// When `retain_source_metadata` is `false` (used by `verify` / `verify --stage-range`),
+/// `source_metadata` syntax, key uniqueness, and limits are validated in-stream without
+/// retaining value strings in RAM.
 pub(crate) fn deserialize_manifest_from_reader<R: Read>(
     reader: R,
+    retain_source_metadata: bool,
     deferred_error: &mut Option<ShardError>,
 ) -> std::result::Result<ModelManifest, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_reader(reader);
-    let manifest = ManifestDeserializeSeed::new(Some(deferred_error)).deserialize(&mut de)?;
+    let manifest =
+        ManifestDeserializeSeed::new(retain_source_metadata, Some(deferred_error))
+            .deserialize(&mut de)?;
     de.end()?;
     Ok(manifest)
 }
@@ -1232,8 +1249,8 @@ pub struct LayerByteBreakdown {
     pub moe_router_bytes: u64,
     #[serde(default)]
     pub engram_bytes: u64,
-    #[serde(default)]
-    pub active_vram_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_vram_bytes: Option<u64>,
     pub is_moe: bool,
     pub num_routed_experts_present: u32,
 }
@@ -1245,7 +1262,7 @@ pub struct SharedTensorsSummary {
     pub embed: Vec<ExpectedTensor>,
     pub norm: Vec<ExpectedTensor>,
     pub lm_head: Vec<ExpectedTensor>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engram: Vec<ExpectedTensor>,
 }
 
@@ -1365,7 +1382,7 @@ impl ShardEntry {
 
         // Validate layer_range presence and bounds according to kind.
         let required_range = match self.kind {
-            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead | ShardKind::EngramTable => {
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => {
                 if self.layer_range.is_some() {
                     return Err(ShardError::ManifestValidation(format!(
                         "shared boundary shard '{}' ({:?}) must not declare layer_range",
@@ -1427,14 +1444,14 @@ impl ShardEntry {
 
             let placement = classify_tensor(&t.name, num_layers)?;
             match (self.kind, placement, required_range) {
-                (ShardKind::Embed, TensorPlacement::Shared(SharedBoundaryKind::Embed), None)
-                | (ShardKind::Norm, TensorPlacement::Shared(SharedBoundaryKind::Norm), None)
-                | (ShardKind::LmHead, TensorPlacement::Shared(SharedBoundaryKind::LmHead), None)
-                | (
-                    ShardKind::EngramTable,
-                    TensorPlacement::Shared(SharedBoundaryKind::Engram),
+                (
+                    ShardKind::Embed,
+                    TensorPlacement::Shared(SharedBoundaryKind::Embed | SharedBoundaryKind::Engram),
                     None,
-                ) => {}
+                )
+                | (ShardKind::Norm, TensorPlacement::Shared(SharedBoundaryKind::Norm), None)
+                | (ShardKind::LmHead, TensorPlacement::Shared(SharedBoundaryKind::LmHead), None) => {
+                }
                 (ShardKind::LayerRange, TensorPlacement::Layer { layer_idx, .. }, Some(range))
                     if range.contains(layer_idx) =>
                 {
@@ -1522,15 +1539,21 @@ pub struct ModelManifest {
     /// Wide-state boundary expansion multiplier (`1` for standard residual stream; `>1` for mHC).
     pub state_width_multiplier: u32,
     /// Optional block-AttnRes boundary depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attn_res_blocks: Option<u32>,
     /// Fixed per-sequence recurrent state bytes per layer for hybrid KDA/GatedDeltaNet/SSM models.
     pub recurrent_state_bytes_per_layer: u64,
     /// Optional CSA2 / sliding sparse attention window size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csa_window_size: Option<u32>,
-    /// Total tensor weight storage bytes across all shards (including offloaded Engram tables).
-    pub storage_total_bytes: u64,
-    /// Active compute weight bytes required in VRAM (`storage_total_bytes - total_engram_bytes`).
-    pub active_vram_weight_bytes: u64,
+    /// Optional total tensor weight storage bytes across all shards (including offloaded Engram tables).
+    /// Derived from verified descriptors when omitted in base V1 manifests; rejected if contradictory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_total_bytes: Option<u64>,
+    /// Optional active compute weight bytes required in VRAM (`storage_total_bytes - total_engram_bytes`).
+    /// Derived from verified descriptors when omitted in base V1 manifests; rejected if contradictory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_vram_weight_bytes: Option<u64>,
     pub tied_embeddings: bool,
     pub chunk_size: u32,
     pub config_digest: String,
@@ -1552,7 +1575,7 @@ impl<'de> Deserialize<'de> for ModelManifest {
     where
         D: Deserializer<'de>,
     {
-        ManifestDeserializeSeed::new(None).deserialize(deserializer)
+        ManifestDeserializeSeed::new(true, None).deserialize(deserializer)
     }
 }
 
@@ -1936,10 +1959,40 @@ impl ModelManifest {
             )));
         }
 
+        let total_declared_tensors: usize = self
+            .shards
+            .iter()
+            .map(|s| s.expected_tensors.len())
+            .sum();
         let mut seen_ids: HashSet<&str> = HashSet::new();
+        seen_ids
+            .try_reserve(self.shards.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (self.shards.len() as u64).saturating_mul(24),
+                context: "manifest validation shard_id set".to_string(),
+            })?;
         let mut seen_paths: HashSet<&str> = HashSet::new();
+        seen_paths
+            .try_reserve(self.shards.len().saturating_mul(2))
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (self.shards.len() as u64).saturating_mul(48),
+                context: "manifest validation path set".to_string(),
+            })?;
         let mut seen_tensors: HashSet<&str> = HashSet::new();
+        seen_tensors
+            .try_reserve(total_declared_tensors)
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (total_declared_tensors as u64).saturating_mul(24),
+                context: "manifest validation tensor set".to_string(),
+            })?;
         let mut layer_ranges = Vec::new();
+        layer_ranges
+            .try_reserve_exact(self.shards.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (self.shards.len() as u64)
+                    .saturating_mul(std::mem::size_of::<LayerRange>() as u64),
+                context: "manifest validation layer ranges".to_string(),
+            })?;
 
         let mut computed_per_layer_bytes = vec![0u64; n_layers];
         let mut computed_attn_bytes = vec![0u64; n_layers];
@@ -2119,6 +2172,16 @@ impl ModelManifest {
                     )));
                 }
             }
+            let expected_layer_active_vram =
+                computed_per_layer_bytes[idx].saturating_sub(computed_engram_bytes[idx]);
+            let actual_stat = &self.per_layer_stats[idx];
+            if let Some(declared_active) = actual_stat.active_vram_bytes {
+                if declared_active != expected_layer_active_vram {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "per_layer_stats[{idx}].active_vram_bytes ({declared_active}) does not match non-Engram active weights total ({expected_layer_active_vram})"
+                    )));
+                }
+            }
             let expected_stat = LayerByteBreakdown {
                 layer_index: idx as u32,
                 total_bytes: computed_per_layer_bytes[idx],
@@ -2128,12 +2191,11 @@ impl ModelManifest {
                 moe_shared_bytes: computed_moe_shared_bytes[idx],
                 moe_router_bytes: computed_moe_router_bytes[idx],
                 engram_bytes: computed_engram_bytes[idx],
-                active_vram_bytes: computed_per_layer_bytes[idx]
-                    .saturating_sub(computed_engram_bytes[idx]),
+                active_vram_bytes: actual_stat.active_vram_bytes,
                 is_moe: layer_is_moe,
                 num_routed_experts_present: num_experts,
             };
-            if self.per_layer_stats[idx] != expected_stat {
+            if actual_stat != &expected_stat {
                 return Err(ShardError::ManifestValidation(format!(
                     "per_layer_stats[{idx}] does not match expected tensors breakdown"
                 )));
@@ -2162,20 +2224,23 @@ impl ModelManifest {
             }
         }
 
-        // Reconcile split storage vs active VRAM weight accounting.
+        // Reconcile optional split storage vs active VRAM weight accounting (deriving omitted
+        // values from verified descriptors for base V1 compatibility while rejecting contradictions).
         let computed_active_vram_bytes =
             computed_storage_bytes.saturating_sub(computed_total_engram_bytes);
-        if self.storage_total_bytes != computed_storage_bytes {
-            return Err(ShardError::ManifestValidation(format!(
-                "storage_total_bytes ({}) does not match expected tensors payload total ({computed_storage_bytes})",
-                self.storage_total_bytes
-            )));
+        if let Some(declared_storage) = self.storage_total_bytes {
+            if declared_storage != computed_storage_bytes {
+                return Err(ShardError::ManifestValidation(format!(
+                    "storage_total_bytes ({declared_storage}) does not match expected tensors payload total ({computed_storage_bytes})"
+                )));
+            }
         }
-        if self.active_vram_weight_bytes != computed_active_vram_bytes {
-            return Err(ShardError::ManifestValidation(format!(
-                "active_vram_weight_bytes ({}) does not match non-Engram active weights total ({computed_active_vram_bytes})",
-                self.active_vram_weight_bytes
-            )));
+        if let Some(declared_active) = self.active_vram_weight_bytes {
+            if declared_active != computed_active_vram_bytes {
+                return Err(ShardError::ManifestValidation(format!(
+                    "active_vram_weight_bytes ({declared_active}) does not match non-Engram active weights total ({computed_active_vram_bytes})"
+                )));
+            }
         }
 
         // Reconcile shared boundary tensor summaries.
@@ -2232,17 +2297,6 @@ impl ModelManifest {
         }
         if self.tied_embeddings {
             flags |= MODEL_FLAG_TIED_EMBEDDINGS;
-        }
-        if self.recurrent_state_bytes_per_layer > 0 {
-            flags |= MODEL_FLAG_HAS_HYBRID_RECURRENT;
-        }
-        if !self.shared_tensors.engram.is_empty()
-            || self.per_layer_stats.iter().any(|s| s.engram_bytes > 0)
-        {
-            flags |= MODEL_FLAG_HAS_ENGRAM;
-        }
-        if self.state_width_multiplier > 1 || self.attn_res_blocks.is_some() {
-            flags |= MODEL_FLAG_HAS_WIDE_STATE;
         }
 
         let mut total_model_bytes: u64 = 0;

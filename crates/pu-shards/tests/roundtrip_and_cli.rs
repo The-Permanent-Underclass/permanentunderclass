@@ -597,6 +597,13 @@ fn cli_split_verify_reassemble_end_to_end() {
         .unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0x01;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&shard_file).unwrap().permissions();
+        perms.set_mode(perms.mode() | 0o200);
+        fs::set_permissions(&shard_file, perms).unwrap();
+    }
     fs::write(&shard_file, &bytes).unwrap();
 
     let bad_verify = Command::new(bin)
@@ -918,11 +925,13 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
     assert_eq!(manifest.attn_res_blocks, Some(2));
     assert_eq!(manifest.recurrent_state_bytes_per_layer, 65536);
     assert_eq!(manifest.csa_window_size, Some(4096));
-    assert!(manifest.storage_total_bytes > manifest.active_vram_weight_bytes);
+    assert!(
+        manifest.storage_total_bytes.unwrap() > manifest.active_vram_weight_bytes.unwrap()
+    );
     assert!(manifest
         .shards
         .iter()
-        .any(|s| s.kind == ShardKind::EngramTable));
+        .any(|s| s.shard_id == "engram" && s.kind == ShardKind::Embed));
     assert_eq!(manifest.shared_tensors.engram.len(), 2);
 
     // Layer 0 dense; layers 1..6 MoE (both fused and per-expert); layers 2 & 4 report split engram_bytes.
@@ -935,10 +944,10 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
     assert!(manifest.per_layer_stats[2].engram_bytes > 0);
     assert_eq!(
         manifest.per_layer_stats[2].active_vram_bytes,
-        manifest.per_layer_stats[2].total_bytes - manifest.per_layer_stats[2].engram_bytes
+        Some(manifest.per_layer_stats[2].total_bytes - manifest.per_layer_stats[2].engram_bytes)
     );
 
-    // Binary V1 manifest carries frontier flags in exact 176 B / 160 B records.
+    // Binary V1 manifest stays strictly within approved V1 flags/kinds in exact 176 B / 160 B records.
     let (model_bin, shard_bins) = manifest.to_binary_v1().unwrap();
     assert_eq!(model_bin.pack().unwrap().len(), MODEL_MANIFEST_V1_BYTES);
     assert_eq!(shard_bins.len(), manifest.shards.len());
@@ -970,7 +979,7 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
 
     // 3. Tampered active_vram_weight_bytes / engram_bytes rejected in manifest validation.
     let mut bad_vram = manifest.clone();
-    bad_vram.active_vram_weight_bytes += 1;
+    bad_vram.active_vram_weight_bytes = Some(manifest.active_vram_weight_bytes.unwrap() + 1);
     assert!(bad_vram.validate().is_err());
 
     let mut bad_engram = manifest.clone();
@@ -989,4 +998,154 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
     assert!(
         pu_shards::HfModelConfig::from_json_bytes(&serde_json::to_vec(&bad_cfg).unwrap()).is_err()
     );
+}
+
+/// F3 compatibility regression test: standard dense and MoE base V1 JSON manifests omitting
+/// optional frontier fields (`storage_total_bytes`, `active_vram_weight_bytes`,
+/// `state_width_multiplier`, `attn_res_blocks`, `recurrent_state_bytes_per_layer`,
+/// `csa_window_size`, `per_layer_stats[*].engram_bytes`, `per_layer_stats[*].active_vram_bytes`,
+/// `shared_tensors.engram`) MUST validate, verify, reassemble byte-for-byte, and encode to V1
+/// binary headers cleanly, while contradictory supplied values MUST still be rejected.
+#[test]
+fn base_v1_manifest_compatibility_omitting_optional_frontier_fields() {
+    for is_moe in [false, true] {
+        let tmp = tempdir().unwrap();
+        let hf_dir = tmp.path().join("hf");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&hf_dir).unwrap();
+
+        let original = if is_moe {
+            build_sharded_moe_hf_fixture(&hf_dir)
+        } else {
+            build_dense_hf_fixture(&hf_dir)
+        };
+
+        let mut opts = SplitOptions::new(
+            &hf_dir,
+            &store_dir,
+            vec![
+                LayerRange::new(0, 2).unwrap(),
+                LayerRange::new(2, 4).unwrap(),
+            ],
+        );
+        opts.chunk_size = 512;
+        let full_manifest = split_model(&opts).unwrap();
+        let base_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(store_dir.join("manifest.json")).unwrap()).unwrap();
+
+        // 1. Omit `active_vram_weight_bytes` alone.
+        let mut omit_active = base_json.clone();
+        omit_active
+            .as_object_mut()
+            .unwrap()
+            .remove("active_vram_weight_bytes");
+        let p_active = store_dir.join("omit_active.json");
+        fs::write(&p_active, serde_json::to_vec_pretty(&omit_active).unwrap()).unwrap();
+        verify_manifest_file(&p_active).unwrap();
+
+        // 2. Omit `storage_total_bytes` alone.
+        let mut omit_storage = base_json.clone();
+        omit_storage
+            .as_object_mut()
+            .unwrap()
+            .remove("storage_total_bytes");
+        let p_storage = store_dir.join("omit_storage.json");
+        fs::write(
+            &p_storage,
+            serde_json::to_vec_pretty(&omit_storage).unwrap(),
+        )
+        .unwrap();
+        verify_manifest_file(&p_storage).unwrap();
+
+        // 3. Omit ALL optional frontier fields simultaneously (minimal base V1 manifest).
+        let mut minimal = base_json.clone();
+        let obj = minimal.as_object_mut().unwrap();
+        for key in [
+            "state_width_multiplier",
+            "attn_res_blocks",
+            "recurrent_state_bytes_per_layer",
+            "csa_window_size",
+            "storage_total_bytes",
+            "active_vram_weight_bytes",
+        ] {
+            obj.remove(key);
+        }
+        if let Some(stats) = obj.get_mut("per_layer_stats").and_then(|v| v.as_array_mut()) {
+            for stat in stats {
+                if let Some(sobj) = stat.as_object_mut() {
+                    sobj.remove("engram_bytes");
+                    sobj.remove("active_vram_bytes");
+                }
+            }
+        }
+        if let Some(shared) = obj.get_mut("shared_tensors").and_then(|v| v.as_object_mut()) {
+            shared.remove("engram");
+        }
+
+        let minimal_path = store_dir.join("minimal_v1.json");
+        fs::write(&minimal_path, serde_json::to_vec_pretty(&minimal).unwrap()).unwrap();
+
+        let loaded = load_manifest_file(&minimal_path).unwrap();
+        assert_eq!(loaded.storage_total_bytes, None);
+        assert_eq!(loaded.active_vram_weight_bytes, None);
+        assert_eq!(loaded.state_width_multiplier, 1);
+        assert_eq!(loaded.recurrent_state_bytes_per_layer, 0);
+        assert!(loaded
+            .per_layer_stats
+            .iter()
+            .all(|s| s.active_vram_bytes.is_none() && s.engram_bytes == 0));
+
+        let vrep = verify_manifest_file(&minimal_path).unwrap();
+        assert_eq!(vrep.verified_tensors, original.len());
+        let srep = verify_stage_range(&minimal_path, LayerRange::new(0, 2).unwrap()).unwrap();
+        assert_eq!(srep.verified_shards, 1);
+
+        let (mbin, sbins) = loaded.to_binary_v1().unwrap();
+        assert_eq!(mbin.pack().unwrap().len(), MODEL_MANIFEST_V1_BYTES);
+        assert_eq!(sbins.len(), full_manifest.shards.len());
+        for sb in &sbins {
+            assert_eq!(sb.pack().unwrap().len(), SHARD_MANIFEST_V1_BYTES);
+        }
+
+        let reassembled = tmp.path().join("minimal_reassembled.safetensors");
+        reassemble_model(&minimal_path, &reassembled).unwrap();
+        assert_safetensors_matches_original(&reassembled, &original);
+
+        // 4. Contradictory supplied values MUST still be rejected fail-closed.
+        let mut bad_storage = minimal.clone();
+        bad_storage
+            .as_object_mut()
+            .unwrap()
+            .insert("storage_total_bytes".to_string(), serde_json::json!(1));
+        let p_bad_storage = store_dir.join("bad_storage.json");
+        fs::write(
+            &p_bad_storage,
+            serde_json::to_vec_pretty(&bad_storage).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_manifest_file(&p_bad_storage).is_err());
+
+        let mut bad_active = minimal.clone();
+        bad_active
+            .as_object_mut()
+            .unwrap()
+            .insert("active_vram_weight_bytes".to_string(), serde_json::json!(1));
+        let p_bad_active = store_dir.join("bad_active.json");
+        fs::write(
+            &p_bad_active,
+            serde_json::to_vec_pretty(&bad_active).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_manifest_file(&p_bad_active).is_err());
+
+        let mut bad_layer_active = minimal;
+        bad_layer_active["per_layer_stats"][0]["active_vram_bytes"] = serde_json::json!(1);
+        let p_bad_layer_active = store_dir.join("bad_layer_active.json");
+        fs::write(
+            &p_bad_layer_active,
+            serde_json::to_vec_pretty(&bad_layer_active).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_manifest_file(&p_bad_layer_active).is_err());
+    }
 }

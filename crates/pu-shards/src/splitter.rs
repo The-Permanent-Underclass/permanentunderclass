@@ -27,10 +27,11 @@ use crate::path_safety::{
 use crate::safetensors_io::{
     build_canonical_safetensors_header_refs, check_canonical_safetensors_header_size_refs,
     copy_exact_range, deserialize_bounded_string, metadata_entry_expanded_bytes,
-    parse_safetensors_header_for_source, validate_metadata_map_budget, SourceDescriptorBudget,
-    TensorDescriptor, TensorDtype, WriteTensorSpecRef, MAP_ENTRY_OVERHEAD_BYTES,
-    MAX_METADATA_ENTRIES, MAX_METADATA_EXPANDED_BYTES, MAX_SAFETENSORS_HEADER_BYTES,
-    MAX_TENSOR_NAME_BYTES, MAX_TOTAL_TENSORS, MAX_WEIGHT_MAP_EXPANDED_BYTES,
+    parse_safetensors_header_for_source, probe_alloc_headroom, validate_metadata_map_budget,
+    SourceDescriptorBudget, TensorDescriptor, TensorDtype, WriteTensorSpecRef,
+    MAP_ENTRY_OVERHEAD_BYTES, MAX_METADATA_ENTRIES, MAX_METADATA_EXPANDED_BYTES,
+    MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_NAME_BYTES, MAX_TOTAL_TENSORS,
+    MAX_WEIGHT_MAP_EXPANDED_BYTES, METADATA_ENTRY_HEADROOM_BYTES,
 };
 use crate::verifier::verify_open_shard_files;
 
@@ -298,6 +299,7 @@ fn merge_metadata_budgeted(
                 max: max_expanded,
             });
         }
+        probe_alloc_headroom(METADATA_ENTRY_HEADROOM_BYTES, "merged source_metadata map")?;
         dst.insert(k, v);
     }
     Ok(())
@@ -952,7 +954,7 @@ where
     if !engram_tensors.is_empty() {
         planned.push(PlannedShard {
             shard_id: "engram".to_string(),
-            kind: ShardKind::EngramTable,
+            kind: ShardKind::Embed,
             layer_range: None,
             tensor_indices: engram_tensors,
             expected_total_bytes: 0,
@@ -1170,11 +1172,11 @@ where
             });
         }
 
-        match plan.kind {
-            ShardKind::Embed => shared_summary.embed = expected_tensors.clone(),
-            ShardKind::Norm => shared_summary.norm = expected_tensors.clone(),
-            ShardKind::LmHead => shared_summary.lm_head = expected_tensors.clone(),
-            ShardKind::EngramTable => shared_summary.engram = expected_tensors.clone(),
+        match (plan.kind, plan.shard_id.as_str()) {
+            (ShardKind::Embed, "engram") => shared_summary.engram = expected_tensors.clone(),
+            (ShardKind::Embed, _) => shared_summary.embed = expected_tensors.clone(),
+            (ShardKind::Norm, _) => shared_summary.norm = expected_tensors.clone(),
+            (ShardKind::LmHead, _) => shared_summary.lm_head = expected_tensors.clone(),
             _ => {}
         }
 
@@ -1203,10 +1205,10 @@ where
         };
         let chunk_size = options.chunk_size;
 
-        let mut shard_staged = stage.dir.create_exclusive_staged(&shard_file_name)?;
+        let mut shard_staged = stage.dir.create_exclusive_staged(&shard_file_name, true)?;
         rollback.track_part(shard_staged.part_name.clone());
 
-        let mut idx_staged = stage.dir.create_exclusive_staged(&idx_file_name)?;
+        let mut idx_staged = stage.dir.create_exclusive_staged(&idx_file_name, true)?;
         rollback.track_part(idx_staged.part_name.clone());
 
         let (total_bytes, n_chunks, chunk_root) = {
@@ -1332,7 +1334,7 @@ where
             moe_shared_bytes: layer_moe_shared_bytes[idx],
             moe_router_bytes: layer_moe_router_bytes[idx],
             engram_bytes: layer_engram_bytes[idx],
-            active_vram_bytes: per_layer_bytes[idx].saturating_sub(layer_engram_bytes[idx]),
+            active_vram_bytes: Some(per_layer_bytes[idx].saturating_sub(layer_engram_bytes[idx])),
             is_moe: is_moe_layer,
             num_routed_experts_present: num_experts_present,
         });
@@ -1367,8 +1369,8 @@ where
         attn_res_blocks: loaded.config.attn_res_blocks,
         recurrent_state_bytes_per_layer: loaded.config.recurrent_state_bytes_per_layer.unwrap_or(0),
         csa_window_size: loaded.config.csa_window_size,
-        storage_total_bytes,
-        active_vram_weight_bytes,
+        storage_total_bytes: Some(storage_total_bytes),
+        active_vram_weight_bytes: Some(active_vram_weight_bytes),
         tied_embeddings: loaded.config.tie_word_embeddings.unwrap_or(false),
         chunk_size: options.chunk_size,
         config_digest: hex::encode(loaded.config_digest),
@@ -1384,7 +1386,7 @@ where
     manifest.validate()?;
     let _ = manifest.to_binary_v1()?;
 
-    let mut manifest_staged = stage.dir.create_exclusive_staged("manifest.json")?;
+    let mut manifest_staged = stage.dir.create_exclusive_staged("manifest.json", true)?;
     rollback.track_part(manifest_staged.part_name.clone());
 
     let (manifest_len, manifest_digest) = {

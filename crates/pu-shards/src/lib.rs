@@ -48,9 +48,8 @@ pub use path_safety::{
 pub use reassembler::{reassemble_model, ReassembleReport};
 pub use safetensors_io::{
     parse_safetensors_header, write_safetensors_from_slices, SafetensorsHeader, TensorDescriptor,
-    TensorDtype, MAX_DISCARDED_METADATA_KEY_BYTES, MAX_METADATA_ENTRIES,
-    MAX_METADATA_EXPANDED_BYTES, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_NAME_BYTES,
-    MAX_TENSOR_RANK, MAX_TOTAL_TENSORS, MAX_WEIGHT_MAP_EXPANDED_BYTES,
+    TensorDtype, MAX_METADATA_ENTRIES, MAX_METADATA_EXPANDED_BYTES, MAX_SAFETENSORS_HEADER_BYTES,
+    MAX_TENSOR_NAME_BYTES, MAX_TENSOR_RANK, MAX_TOTAL_TENSORS, MAX_WEIGHT_MAP_EXPANDED_BYTES,
 };
 pub use splitter::{
     split_model, SplitOptions, MAX_CONFIG_JSON_BYTES, MAX_CUMULATIVE_DESCRIPTOR_BYTES,

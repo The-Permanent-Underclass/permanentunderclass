@@ -1,6 +1,5 @@
 use pu_shards::binary_manifest::{
-    MANIFEST_BINARY_VERSION_V1, MODEL_FLAG_HAS_ENGRAM, MODEL_FLAG_HAS_HYBRID_RECURRENT,
-    MODEL_FLAG_HAS_MLA, MODEL_FLAG_HAS_WIDE_STATE, MODEL_FLAG_IS_MOE, NONE_U16,
+    MANIFEST_BINARY_VERSION_V1, MODEL_FLAG_HAS_MLA, MODEL_FLAG_IS_MOE, NONE_U16,
 };
 use pu_shards::{
     compute_merkle_root, hash_chunk_leaf, hash_internal_node, proof_for_chunk, validate_chunk_size,
@@ -176,10 +175,18 @@ fn model_manifest_v1_exact_176_byte_roundtrip_and_negative_checks() {
     bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
     assert!(ModelManifestV1::unpack(&bad_ver).is_err());
 
-    // Unknown flag bit
-    let mut bad_flags = packed;
-    bad_flags[10..12].copy_from_slice(&0x8000u16.to_le_bytes());
-    assert!(ModelManifestV1::unpack(&bad_flags).is_err());
+    // Unknown/unapproved V1 flag bits (including bits 3, 4, 5, and 15) must be rejected.
+    for bad_flag_bits in [1u16 << 3, 1u16 << 4, 1u16 << 5, 0x8000u16] {
+        let mut bad_flags = packed;
+        bad_flags[10..12].copy_from_slice(&bad_flag_bits.to_le_bytes());
+        assert!(
+            matches!(
+                ModelManifestV1::unpack(&bad_flags),
+                Err(ShardError::BinaryCodec(_))
+            ),
+            "expected BinaryCodec for unapproved V1 flag bits 0x{bad_flag_bits:04x}"
+        );
+    }
 
     // Non-zero reserved byte
     let mut bad_res = packed;
@@ -203,14 +210,10 @@ fn model_manifest_v1_exact_176_byte_roundtrip_and_negative_checks() {
         assert!(matches!(bad_m.pack(), Err(ShardError::BinaryCodec(_))));
     }
 
-    // Valid 2026+ frontier MXFP4 + hybrid recurrent + Engram + wide-state flags round-trip.
+    // Valid 2026+ frontier MXFP4 dimensions round-trip cleanly using strictly approved V1 flags.
     let mxfp4_frontier = ModelManifestV1 {
         dtype_id: pu_shards::TensorDtype::F4.to_code(),
-        flags: MODEL_FLAG_IS_MOE
-            | MODEL_FLAG_HAS_MLA
-            | MODEL_FLAG_HAS_HYBRID_RECURRENT
-            | MODEL_FLAG_HAS_ENGRAM
-            | MODEL_FLAG_HAS_WIDE_STATE,
+        flags: MODEL_FLAG_IS_MOE | MODEL_FLAG_HAS_MLA,
         num_layers: 80,
         hidden_size: 8192,
         num_routed_experts: 384,
@@ -391,10 +394,19 @@ fn shard_manifest_v1_exact_160_byte_roundtrip_and_negative_checks() {
     bad_magic[3] = b'9';
     assert!(ShardManifestV1::unpack(&bad_magic).is_err());
 
-    // Unknown ShardKind discriminant
-    let mut bad_kind = packed;
-    bad_kind[6..8].copy_from_slice(&99u16.to_le_bytes());
-    assert!(ShardManifestV1::unpack(&bad_kind).is_err());
+    // Unknown/unapproved V1 ShardKind discriminants (including 8 and 99) must be rejected.
+    assert!(ShardKind::from_u16(8).is_none());
+    for bad_kind_raw in [8u16, 99u16] {
+        let mut bad_kind = packed;
+        bad_kind[6..8].copy_from_slice(&bad_kind_raw.to_le_bytes());
+        assert!(
+            matches!(
+                ShardManifestV1::unpack(&bad_kind),
+                Err(ShardError::BinaryCodec(_))
+            ),
+            "expected BinaryCodec for unapproved V1 ShardKind {bad_kind_raw}"
+        );
+    }
 
     // Mismatched n_chunks vs total_bytes
     let mut bad_chunks = packed;
@@ -434,14 +446,9 @@ fn shard_manifest_v1_exact_160_byte_roundtrip_and_negative_checks() {
         assert!(matches!(bad_s.pack(), Err(ShardError::BinaryCodec(_))));
     }
 
-    // F5: Shared boundary shard kinds (`Embed`, `Norm`, `LmHead`, `EngramTable`) with layer bounds `[0, 1)`
+    // F5: Shared boundary shard kinds (`Embed`, `Norm`, `LmHead`) with layer bounds `[0, 1)`
     // MUST fail pack & unpack, while `(NONE_U16, NONE_U16)` MUST succeed.
-    for shared_kind in [
-        ShardKind::Embed,
-        ShardKind::Norm,
-        ShardKind::LmHead,
-        ShardKind::EngramTable,
-    ] {
+    for shared_kind in [ShardKind::Embed, ShardKind::Norm, ShardKind::LmHead] {
         let mut raw_with_range = packed;
         raw_with_range[6..8].copy_from_slice(&shared_kind.to_u16().to_le_bytes());
         raw_with_range[8..10].copy_from_slice(&0u16.to_le_bytes());

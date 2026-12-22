@@ -93,6 +93,24 @@ fn split_fixture(chunk_size: u32) -> (tempfile::TempDir, std::path::PathBuf, Mod
     (tmp, out_dir, manifest)
 }
 
+/// Make a disposable published store file in `tempdir()` writable before an intentional
+/// corruption test mutates it (immutable stores are published read-only `0o444 & !umask`).
+fn make_writable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o200);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 /// Recompute chunks.idx and chunk_root for a tampered shard on disk (leaving `expected_tensors`
 /// pinned in `manifest.json`) to prove that tensor-completeness checks catch tampering even if
 /// an attacker re-hashes a modified shard.
@@ -110,19 +128,15 @@ fn rehash_tampered_shard_in_manifest(
         .map(|(i, c)| hash_chunk_leaf(i as u32, c))
         .collect();
     let root = compute_merkle_root(&leaves).unwrap();
-    fs::write(
-        store_dir.join(&shard.chunks_index_path),
-        encode_chunks_index(&leaves),
-    )
-    .unwrap();
+    let idx_path = store_dir.join(&shard.chunks_index_path);
+    make_writable(&idx_path);
+    fs::write(&idx_path, encode_chunks_index(&leaves)).unwrap();
     shard.total_bytes = raw.len() as u64;
     shard.n_chunks = leaves.len() as u32;
     shard.chunk_root = hex::encode(root);
-    fs::write(
-        store_dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
+    let manifest_path = store_dir.join("manifest.json");
+    make_writable(&manifest_path);
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
 }
 
 #[test]
@@ -136,6 +150,7 @@ fn s2_one_bit_flip_in_header_payload_middle_and_last_byte_fails_immediately() {
         .find(|s| s.kind == ShardKind::LayerRange)
         .unwrap();
     let shard_path = store_dir.join(&layer_shard.relative_path);
+    make_writable(&shard_path);
     let original = fs::read(&shard_path).unwrap();
     let header_len = u64::from_le_bytes(original[0..8].try_into().unwrap()) as usize;
     let first_payload_byte = 8 + header_len;
@@ -362,6 +377,7 @@ fn s2_path_traversal_and_unsafe_manifest_paths_rejected_before_open() {
     let (_tmp, store_dir, base_manifest) = split_fixture(512);
     let manifest_path = store_dir.join("manifest.json");
 
+    make_writable(&manifest_path);
     for bad in [
         "../escape.safetensors",
         "a/../../b.safetensors",
@@ -508,6 +524,8 @@ fn s2_truncated_oversized_shard_and_corrupt_chunks_idx_rejected() {
     let shard = &manifest.shards[0];
     let shard_path = store_dir.join(&shard.relative_path);
     let idx_path = store_dir.join(&shard.chunks_index_path);
+    make_writable(&shard_path);
+    make_writable(&idx_path);
     let orig_shard = fs::read(&shard_path).unwrap();
     let orig_idx = fs::read(&idx_path).unwrap();
 
@@ -734,6 +752,7 @@ fn s2_swapped_layer_ranges_incomplete_layers_and_contradictory_metadata_rejected
         let r1 = manifest.shards[layer_indices[1]].layer_range;
         manifest.shards[layer_indices[0]].layer_range = r1;
         manifest.shards[layer_indices[1]].layer_range = r0;
+        make_writable(&manifest_path);
         fs::write(
             &manifest_path,
             serde_json::to_vec_pretty(&manifest).unwrap(),
@@ -759,6 +778,7 @@ fn s2_swapped_layer_ranges_incomplete_layers_and_contradictory_metadata_rejected
     {
         let (_tmp, store_dir, base) = split_fixture(512);
         let manifest_path = store_dir.join("manifest.json");
+        make_writable(&manifest_path);
 
         // Zeroed per_layer_bytes
         let mut m = base.clone();
@@ -846,6 +866,7 @@ fn s2_bounded_resource_checks_reject_oversize_index_metadata_and_layer_counts() 
         let (_tmp, store_dir, manifest) = split_fixture(1_048_576);
         let manifest_path = store_dir.join("manifest.json");
         let idx_path = store_dir.join(&manifest.shards[0].chunks_index_path);
+        make_writable(&idx_path);
         let expected_idx_bytes = u64::from(manifest.shards[0].n_chunks) * 32;
         let sparse_len = 2 * 1024 * 1024 * 1024u64; // 2 GiB sparse file
         let f = File::create(&idx_path).unwrap();
@@ -1406,7 +1427,9 @@ fn s2_stage_verification_covers_exact_and_overlapping_supplemental_shards() {
                 .map(|(i, c)| hash_chunk_leaf(i as u32, c))
                 .collect();
             let root = compute_merkle_root(&leaves).unwrap();
-            fs::write(store_dir.join(idx_path), encode_chunks_index(&leaves)).unwrap();
+            let full_idx_path = store_dir.join(idx_path);
+            make_writable(&full_idx_path);
+            fs::write(&full_idx_path, encode_chunks_index(&leaves)).unwrap();
             let expected: Vec<ExpectedTensor> = shard_tensors
                 .iter()
                 .map(|(name, (dtype, shape, data))| ExpectedTensor {
@@ -1492,6 +1515,7 @@ fn s2_stage_verification_covers_exact_and_overlapping_supplemental_shards() {
     });
 
     let manifest_path = store_dir.join("manifest.json");
+    make_writable(&manifest_path);
     fs::write(
         &manifest_path,
         serde_json::to_vec_pretty(&manifest).unwrap(),
@@ -1676,6 +1700,7 @@ fn s2_unicode_control_characters_rejected_in_shard_and_index_paths() {
             manifest.shards[0].chunks_index_path = bad_rel;
         }
         let manifest_path = store_dir.join("manifest.json");
+        make_writable(&manifest_path);
         fs::write(
             &manifest_path,
             serde_json::to_vec_pretty(&manifest).unwrap(),
@@ -2169,6 +2194,7 @@ fn s2_excessive_tensor_rank_rejected_in_safetensors_and_manifest_under_64mb_rlim
             "expected shape marker in base manifest"
         );
         let bad_manifest = base_json.replacen(marker, &format!(r#""shape":[{huge_shape}]"#), 1);
+        make_writable(&manifest_path);
         fs::write(&manifest_path, bad_manifest).unwrap();
 
         let out = run_under_64mb(&["verify", "--manifest", manifest_path.to_str().unwrap()]);
@@ -2264,6 +2290,7 @@ fn s2_contradictory_kv_capacity_metadata_rejected_in_full_and_stage_verify() {
     {
         let (_tmp, store_dir, base) = split_fixture(512);
         let manifest_path = store_dir.join("manifest.json");
+        make_writable(&manifest_path);
         assert!(!base.has_mla);
         // Base fixture is F32 (4 B), num_kv_heads=2, head_dim=4 -> 2*2*4*4 = 64 B/tok/layer.
         assert_eq!(base.kv_bytes_per_token_per_layer, 64);
@@ -2438,6 +2465,7 @@ fn s2_contradictory_kv_capacity_metadata_rejected_in_full_and_stage_verify() {
             * 2;
         cases.push(("non-mla with MLA operands", non_mla_with_operands));
 
+        make_writable(&manifest_path);
         for (label, tampered) in cases {
             fs::write(
                 &manifest_path,
@@ -2614,7 +2642,32 @@ fn s2_published_files_respect_umask_077_and_fixture_writer_preserves_symlinks() 
             String::from_utf8_lossy(&split_b.stderr)
         );
 
-        let check_no_group_other = |p: &Path| {
+        let check_store_readonly_umask_077 = |p: &Path| {
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "store file '{}' widened permissions under umask 077: mode 0o{:03o}",
+                p.display(),
+                mode
+            );
+            assert_eq!(
+                mode & 0o222,
+                0,
+                "immutable store file '{}' must not have write bits: mode 0o{:03o}",
+                p.display(),
+                mode
+            );
+            assert_eq!(
+                mode,
+                0o400,
+                "expected 0o400 under umask 077 for immutable store file '{}', got 0o{:03o}",
+                p.display(),
+                mode
+            );
+        };
+
+        let check_output_umask_077 = |p: &Path| {
             let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(
                 mode & 0o077,
@@ -2634,13 +2687,74 @@ fn s2_published_files_respect_umask_077_and_fixture_writer_preserves_symlinks() 
 
         for store in [&new_store, &existing_store] {
             let manifest = load_manifest_file(&store.join("manifest.json")).unwrap();
-            check_no_group_other(&store.join("manifest.json"));
+            check_store_readonly_umask_077(&store.join("manifest.json"));
             for shard in &manifest.shards {
-                check_no_group_other(&store.join(&shard.relative_path));
-                check_no_group_other(&store.join(&shard.chunks_index_path));
+                check_store_readonly_umask_077(&store.join(&shard.relative_path));
+                check_store_readonly_umask_077(&store.join(&shard.chunks_index_path));
             }
         }
-        check_no_group_other(&reassembled);
+        check_output_umask_077(&reassembled);
+
+        // Case C: Under `umask 022`, immutable store artifacts are published `0o444` (zero write
+        // bits) and opening any published artifact for writing without chmod fails with PermissionDenied.
+        let run_umask_022 = |args: &[&str]| {
+            let mut cmd = Command::new(bin);
+            cmd.args(args);
+            // SAFETY: `umask` is async-signal-safe and only affects the child process before `exec`.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::umask(0o022);
+                    Ok(())
+                });
+            }
+            cmd.output().unwrap()
+        };
+
+        let store_022 = tmp.path().join("store_umask_022");
+        let split_022 = run_umask_022(&[
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            store_022.to_str().unwrap(),
+            "--ranges",
+            "0-2,2-4",
+            "--chunk-size",
+            "512",
+        ]);
+        assert!(
+            split_022.status.success(),
+            "umask 022 split failed: {}",
+            String::from_utf8_lossy(&split_022.stderr)
+        );
+
+        let check_store_readonly_umask_022 = |p: &Path| {
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o444,
+                "expected 0o444 under umask 022 for immutable store file '{}', got 0o{:03o}",
+                p.display(),
+                mode
+            );
+            // Non-root processes cannot open a 0o444 file for writing without chmod.
+            if unsafe { libc::geteuid() } != 0 {
+                let open_err = fs::OpenOptions::new().write(true).open(p).unwrap_err();
+                assert_eq!(
+                    open_err.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "expected PermissionDenied opening read-only store file '{}' for write, got: {open_err}",
+                    p.display()
+                );
+            }
+        };
+
+        let m_022 = load_manifest_file(&store_022.join("manifest.json")).unwrap();
+        check_store_readonly_umask_022(&store_022.join("manifest.json"));
+        for shard in &m_022.shards {
+            check_store_readonly_umask_022(&store_022.join(&shard.relative_path));
+            check_store_readonly_umask_022(&store_022.join(&shard.chunks_index_path));
+        }
     }
 }
 
@@ -2738,6 +2852,7 @@ fn s2_f1_one_bit_header_length_flip_at_64mb_chunk_under_64mb_rlimit_as() {
 
     // Flip bit 2 of byte 3: header length 106 -> 67,108,970 (8 + 67,108,970 == total_bytes).
     let shard_path = store_dir.join(&manifest.shards[0].relative_path);
+    make_writable(&shard_path);
     {
         let mut f = OpenOptions::new()
             .read(true)
@@ -2819,6 +2934,7 @@ fn s2_f2_high_cardinality_json_maps_rejected_before_unbounded_growth() {
         // Discarded metadata path (`verify_manifest_file` on a shard whose header has >MAX_METADATA_ENTRIES).
         let (_store_tmp, store_dir, mut manifest) = split_fixture(512);
         let shard_path = store_dir.join(&manifest.shards[0].relative_path);
+        make_writable(&shard_path);
         fs::copy(&sf_path, &shard_path).unwrap();
         rehash_tampered_shard_in_manifest(&store_dir, &mut manifest, 0);
         let err_discard = verify_manifest_file(&store_dir.join("manifest.json")).unwrap_err();
@@ -4035,10 +4151,12 @@ fn s2_f2_rehashed_200k_extra_descriptors_and_source_split_under_64mb_rlimit_as()
     let (hashed_bytes, leaves, root) = hasher.finalize().unwrap();
     assert_eq!(hashed_bytes, total_bytes);
     assert_eq!(leaves.len(), 1);
+    make_writable(&idx_path);
     fs::write(&idx_path, pu_shards::encode_chunks_index(&leaves)).unwrap();
     manifest.shards[0].total_bytes = total_bytes;
     manifest.shards[0].n_chunks = 1;
     manifest.shards[0].chunk_root = hex::encode(root);
+    make_writable(&manifest_path);
     fs::write(
         &manifest_path,
         serde_json::to_vec_pretty(&manifest).unwrap(),
@@ -4592,5 +4710,422 @@ fn s2_large_90305_tensor_61_layer_moe_roundtrip_control() {
         assert_eq!(manifest.num_layers, 61);
         let report = verify_manifest_file(&store_dir.join("manifest.json")).unwrap();
         assert_eq!(report.verified_tensors, 90_305);
+    }
+}
+
+/// F1 regression test (cycle 4): exact mixed-size splitter output (1 F32 [4,4] tensor with
+/// 55 x 1 MiB metadata values `0000`..`0054` + 1 x 4 MiB value `"last"`, ~61.87 MiB manifest)
+/// MUST NEVER abort with SIGABRT under Linux `RLIMIT_AS = 64 MiB`:
+/// - `verify` and `verify --stage-range 0-1` stream-validate `source_metadata` without retaining
+///   values in RAM and succeed (exit 0).
+/// - `reassemble` detects memory exhaustion cleanly via fallible allocation + next-token headroom
+///   probing, exiting with code 1 (never SIGABRT), leaving zero output and zero staging files.
+/// - Under normal resources, all three consumers succeed and round-trip byte-for-byte.
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_f1_mixed_size_splitter_metadata_under_64mb_rlimit_as() {
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf_mixed_meta");
+    let store_dir = tmp.path().join("store_mixed_meta");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 1,
+        "hidden_size": 4,
+        "vocab_size": 16,
+        "num_attention_heads": 2,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let tensor_bytes = vec![0x7Au8; 64];
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![4, 4], tensor_bytes.clone()),
+    );
+
+    let one_mib = "a".repeat(1024 * 1024);
+    let four_mib = "z".repeat(4 * 1024 * 1024);
+    let mut meta = BTreeMap::new();
+    for i in 0..55u32 {
+        meta.insert(format!("{i:04}"), one_mib.clone());
+    }
+    meta.insert("last".to_string(), four_mib);
+    write_safetensors_from_slices(&hf_dir.join("model.safetensors"), &tensors, &meta).unwrap();
+    drop(meta);
+
+    let bin = env!("CARGO_BIN_EXE_pu-shards");
+    let split_out = Command::new(bin)
+        .args([
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            store_dir.to_str().unwrap(),
+            "--ranges",
+            "0-1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        split_out.status.success(),
+        "normal split failed: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+
+    let manifest_path = store_dir.join("manifest.json");
+    let manifest_len = fs::metadata(&manifest_path).unwrap().len();
+    assert!(
+        manifest_len > 59 * 1024 * 1024,
+        "expected >59 MiB manifest, got {manifest_len}"
+    );
+
+    // 1. Under `RLIMIT_AS = 64 MiB`: `verify` and `verify --stage-range 0-1` MUST succeed (exit 0),
+    //    because verification stream-validates `source_metadata` without retaining values in RAM.
+    let v_64 =
+        run_cli_under_64mb_rlimit_as(&["verify", "--manifest", manifest_path.to_str().unwrap()]);
+    assert_eq!(
+        v_64.status.code(),
+        Some(0),
+        "64 MiB verify must succeed (never SIGABRT), got {:?}; stderr: {}",
+        v_64.status,
+        String::from_utf8_lossy(&v_64.stderr)
+    );
+
+    let vs_64 = run_cli_under_64mb_rlimit_as(&[
+        "verify",
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--stage-range",
+        "0-1",
+    ]);
+    assert_eq!(
+        vs_64.status.code(),
+        Some(0),
+        "64 MiB verify --stage-range must succeed (never SIGABRT), got {:?}; stderr: {}",
+        vs_64.status,
+        String::from_utf8_lossy(&vs_64.stderr)
+    );
+
+    // 2. Under `RLIMIT_AS = 64 MiB`: `reassemble` CANNOT hold 59 MiB of retained metadata + header
+    //    inside 64 MiB virtual address space, so it MUST return a clean bounded exit code 1 (NEVER
+    //    a signal / SIGABRT), leaving zero output file and zero staging artifacts.
+    let out_64_dir = tmp.path().join("out_64");
+    fs::create_dir_all(&out_64_dir).unwrap();
+    let out_64 = out_64_dir.join("reassembled_64.safetensors");
+    let r_64 = run_cli_under_64mb_rlimit_as(&[
+        "reassemble",
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--output",
+        out_64.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        r_64.status.code(),
+        Some(1),
+        "64 MiB reassemble must exit cleanly with code 1 (never SIGABRT), got {:?}; stderr: {}",
+        r_64.status,
+        String::from_utf8_lossy(&r_64.stderr)
+    );
+    let r_64_stderr = String::from_utf8_lossy(&r_64.stderr);
+    assert!(
+        r_64_stderr.contains("memory allocation of") && r_64_stderr.contains("failed"),
+        "expected typed MemoryLimitExceeded error in stderr, got: {r_64_stderr}"
+    );
+    assert!(
+        !out_64.exists(),
+        "failed 64 MiB reassemble must not publish output"
+    );
+    for entry in fs::read_dir(&out_64_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".pu-stage") && !name.ends_with(".part"),
+            "leftover staging artifact after 64 MiB reassemble failure: {name}"
+        );
+    }
+
+    // 3. Under normal resources, `reassemble` succeeds and matches original tensor + all 56 metadata keys.
+    let out_normal = tmp.path().join("reassembled_normal.safetensors");
+    let r_ok = Command::new(bin)
+        .args([
+            "reassemble",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--output",
+            out_normal.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_ok.status.success(),
+        "normal reassemble failed: {}",
+        String::from_utf8_lossy(&r_ok.stderr)
+    );
+    let mut rf = File::open(&out_normal).unwrap();
+    let hdr = parse_safetensors_header(&mut rf, &out_normal).unwrap();
+    assert_eq!(hdr.metadata.len(), 56);
+    assert_eq!(hdr.metadata["0000"].len(), 1024 * 1024);
+    assert_eq!(hdr.metadata["last"].len(), 4 * 1024 * 1024);
+    let raw = fs::read(&out_normal).unwrap();
+    let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+    assert_eq!(
+        st.tensor("model.layers.0.self_attn.q_proj.weight")
+            .unwrap()
+            .data(),
+        tensor_bytes.as_slice()
+    );
+}
+
+/// F2 regression test (cycle 4): unified metadata key-set policy across `split`, `manifest.validate`,
+/// `verify`, `verify --stage-range`, and `reassemble` — NO store accepted by `split`/`verify` can
+/// ever fail `reassemble`. Tests 1,024 x 4 KiB keys (single file), 4,096 x 4 KiB keys merged
+/// across 2 source files (at exact `MAX_METADATA_ENTRIES` cap), and rejects 4,097 merged keys and
+/// 4,097-byte keys BEFORE publishing any store.
+#[test]
+fn s2_f2_unified_metadata_key_policy_1024x4k_and_merged_boundaries() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Exact F2 reproducer: 5 F32 tensors + 1,024 unique 4,096-byte keys and 1-byte values.
+    {
+        let hf_dir = tmp.path().join("hf_1024x4k");
+        let store_dir = tmp.path().join("store_1024x4k");
+        let out_path = tmp.path().join("reassembled_1024x4k.safetensors");
+        fs::create_dir_all(&hf_dir).unwrap();
+
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 1,
+            "hidden_size": 4,
+            "vocab_size": 8,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.embed_tokens.weight".to_string(),
+            (TensorDtype::F32, vec![8, 4], vec![0x11u8; 128]),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![4, 4], vec![0x22u8; 64]),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            (TensorDtype::F32, vec![4, 4], vec![0x33u8; 64]),
+        );
+        tensors.insert(
+            "model.norm.weight".to_string(),
+            (TensorDtype::F32, vec![4], vec![0x44u8; 16]),
+        );
+        tensors.insert(
+            "lm_head.weight".to_string(),
+            (TensorDtype::F32, vec![8, 4], vec![0x55u8; 128]),
+        );
+
+        let mut meta = BTreeMap::new();
+        for i in 0..1_024u32 {
+            meta.insert(format!("{i:04096}"), "x".to_string());
+        }
+        write_safetensors_from_slices(&hf_dir.join("model.safetensors"), &tensors, &meta).unwrap();
+
+        let mut opts = SplitOptions::new(&hf_dir, &store_dir, vec![LayerRange::new(0, 1).unwrap()]);
+        opts.chunk_size = 29;
+        let manifest = split_model(&opts).unwrap();
+        assert_eq!(manifest.source_metadata.len(), 1_024);
+
+        let manifest_path = store_dir.join("manifest.json");
+        verify_manifest_file(&manifest_path).unwrap();
+        verify_stage_range(&manifest_path, LayerRange::new(0, 1).unwrap()).unwrap();
+        let report = reassemble_model(&manifest_path, &out_path).unwrap();
+        assert_eq!(report.tensor_count, 5);
+
+        let mut rf = File::open(&out_path).unwrap();
+        let hdr = parse_safetensors_header(&mut rf, &out_path).unwrap();
+        assert_eq!(hdr.metadata.len(), 1_024);
+        assert_eq!(hdr.metadata[&format!("{:04096}", 0)], "x");
+        assert_eq!(hdr.metadata[&format!("{:04096}", 1023)], "x");
+
+        let raw = fs::read(&out_path).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        for (name, (_, _, expected_bytes)) in &tensors {
+            assert_eq!(st.tensor(name).unwrap().data(), expected_bytes.as_slice());
+        }
+    }
+
+    // Helper for 2-file merged key-count boundary fixtures with 4,096-byte keys.
+    let build_merged_4k_key_fixture = |hf_dir: &Path, count_a: usize, count_b: usize| {
+        fs::create_dir_all(hf_dir).unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 4,
+            "vocab_size": 8,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut meta0 = BTreeMap::new();
+        for i in 0..count_a {
+            meta0.insert(format!("a{i:04095}"), "1".to_string());
+        }
+        let mut t0 = BTreeMap::new();
+        t0.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![4, 4], vec![0xAAu8; 64]),
+        );
+        write_safetensors_from_slices(&hf_dir.join("part0.safetensors"), &t0, &meta0).unwrap();
+
+        let mut meta1 = BTreeMap::new();
+        for i in 0..count_b {
+            meta1.insert(format!("b{i:04095}"), "2".to_string());
+        }
+        let mut t1 = BTreeMap::new();
+        t1.insert(
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![4, 4], vec![0xBBu8; 64]),
+        );
+        write_safetensors_from_slices(&hf_dir.join("part1.safetensors"), &t1, &meta1).unwrap();
+
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.layers.0.self_attn.q_proj.weight": "part0.safetensors",
+                "model.layers.1.self_attn.q_proj.weight": "part1.safetensors"
+            }
+        });
+        fs::write(
+            hf_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // 2. Merged 2-file boundary AT exact cap: 2,048 + 2,048 = 4,096 unique 4 KiB keys (~16.8 MiB key bytes).
+    //    MUST pass split, verify, verify --stage-range, AND reassemble byte-for-byte.
+    {
+        let hf_at = tmp.path().join("hf_merged_4096");
+        let store_at = tmp.path().join("store_merged_4096");
+        let out_at = tmp.path().join("reassembled_merged_4096.safetensors");
+        build_merged_4k_key_fixture(&hf_at, 2_048, 2_048);
+
+        let opts = SplitOptions::new(
+            &hf_at,
+            &store_at,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let manifest = split_model(&opts).unwrap();
+        assert_eq!(manifest.source_metadata.len(), MAX_METADATA_ENTRIES);
+
+        let manifest_path = store_at.join("manifest.json");
+        verify_manifest_file(&manifest_path).unwrap();
+        verify_stage_range(&manifest_path, LayerRange::new(0, 1).unwrap()).unwrap();
+        verify_stage_range(&manifest_path, LayerRange::new(1, 2).unwrap()).unwrap();
+        let report = reassemble_model(&manifest_path, &out_at).unwrap();
+        assert_eq!(report.tensor_count, 2);
+
+        let raw = fs::read(&out_at).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        assert_eq!(
+            st.tensor("model.layers.0.self_attn.q_proj.weight")
+                .unwrap()
+                .data(),
+            vec![0xAAu8; 64].as_slice()
+        );
+        assert_eq!(
+            st.tensor("model.layers.1.self_attn.q_proj.weight")
+                .unwrap()
+                .data(),
+            vec![0xBBu8; 64].as_slice()
+        );
+    }
+
+    // 3. Merged 2-file boundary JUST ABOVE entry cap (2,048 + 2,049 = 4,097 keys) -> rejected BEFORE publish.
+    {
+        let hf_over = tmp.path().join("hf_merged_4097");
+        let store_over = tmp.path().join("store_merged_4097");
+        build_merged_4k_key_fixture(&hf_over, 2_048, 2_049);
+
+        let opts = SplitOptions::new(
+            &hf_over,
+            &store_over,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let err = split_model(&opts).unwrap_err();
+        assert!(
+            matches!(err, ShardError::InvalidSafetensorsHeader(_))
+                && err.to_string().contains("entry count exceeds"),
+            "expected entry count rejection on 4,097 merged keys, got: {err}"
+        );
+        assert!(
+            !store_over.exists(),
+            "store must not be created when merged metadata exceeds MAX_METADATA_ENTRIES"
+        );
+    }
+
+    // 4. Single-file boundary JUST ABOVE key-length cap (4,097-byte key) -> rejected BEFORE publish.
+    {
+        let hf_key = tmp.path().join("hf_key_4097");
+        let store_key = tmp.path().join("store_key_4097");
+        fs::create_dir_all(&hf_key).unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 1,
+            "hidden_size": 4,
+            "vocab_size": 8,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_key.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![4, 4], vec![0xCCu8; 64]),
+        );
+        let mut meta = BTreeMap::new();
+        meta.insert("k".repeat(4_097), "v".to_string());
+        write_safetensors_from_slices(&hf_key.join("model.safetensors"), &tensors, &meta).unwrap();
+
+        let opts = SplitOptions::new(&hf_key, &store_key, vec![LayerRange::new(0, 1).unwrap()]);
+        let err = split_model(&opts).unwrap_err();
+        assert!(
+            matches!(err, ShardError::ManifestValidation(_))
+                && err.to_string().contains("key length"),
+            "expected ManifestValidation key length error for 4,097-byte key, got: {err}"
+        );
+        assert!(
+            !store_key.exists(),
+            "store must not be created when key length exceeds MAX_METADATA_KEY_BYTES"
+        );
     }
 }

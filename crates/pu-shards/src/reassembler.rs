@@ -81,7 +81,7 @@ where
     }
 
     // 2. Pin ONE validated manifest and ONE anchored store directory handle.
-    let (store_dir, mut manifest) = load_manifest_anchored(manifest_path)?;
+    let (store_dir, mut manifest) = load_manifest_anchored(manifest_path, true)?;
 
     // 3. Verify every shard ONCE anchored to `store_dir`, retaining ONLY the pinned File handles,
     //    `data_start` offsets, and Merkle-bound per-tensor descriptors/digests in a fallible Vec
@@ -456,6 +456,13 @@ mod tests {
             &manifest_path,
             &out_path,
             || {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = fs::metadata(&shard_path).unwrap().permissions();
+                    perms.set_mode(perms.mode() | 0o200);
+                    fs::set_permissions(&shard_path, perms).unwrap();
+                }
                 let mut f = OpenOptions::new()
                     .read(true)
                     .write(true)

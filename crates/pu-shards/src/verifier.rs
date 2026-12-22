@@ -50,7 +50,14 @@ pub(crate) struct VerifiedShardHandle {
 
 /// Load and strictly validate `manifest.json` while anchoring the store root directory
 /// without following any symlinks along any path component (`INV-2`, `INV-7`, `S2`).
-pub(crate) fn load_manifest_anchored(manifest_path: &Path) -> Result<(CheckedDir, ModelManifest)> {
+///
+/// When `retain_source_metadata` is `false` (`verify` / `verify --stage-range`),
+/// `source_metadata` is stream-validated for syntax, key uniqueness, and limits without
+/// retaining values in RAM.
+pub(crate) fn load_manifest_anchored(
+    manifest_path: &Path,
+    retain_source_metadata: bool,
+) -> Result<(CheckedDir, ModelManifest)> {
     let (store_dir, full_path, file, file_len) =
         open_standalone_regular_file_anchored(manifest_path)?;
     if file_len > MAX_MANIFEST_JSON_BYTES {
@@ -68,7 +75,8 @@ pub(crate) fn load_manifest_anchored(manifest_path: &Path) -> Result<(CheckedDir
         ),
     );
     let mut deferred_error: Option<ShardError> = None;
-    let parsed_res = deserialize_manifest_from_reader(&mut reader, &mut deferred_error);
+    let parsed_res =
+        deserialize_manifest_from_reader(&mut reader, retain_source_metadata, &mut deferred_error);
     let mut json_guard = reader.into_inner();
     let json_err = json_guard.take_error();
     let bounded = json_guard.into_inner();
@@ -92,7 +100,7 @@ pub(crate) fn load_manifest_anchored(manifest_path: &Path) -> Result<(CheckedDir
 
 /// Load and strictly validate `manifest.json` without allowing symlinks on any ancestor or target.
 pub fn load_manifest_file(manifest_path: &Path) -> Result<ModelManifest> {
-    let (_, manifest) = load_manifest_anchored(manifest_path)?;
+    let (_, manifest) = load_manifest_anchored(manifest_path, true)?;
     Ok(manifest)
 }
 
@@ -103,7 +111,7 @@ pub fn verify_manifest_dir(dir: &Path) -> Result<VerificationReport> {
 
 /// Verify all shards referenced by `manifest_path` fail-closed (`INV-2`, `S2`).
 pub fn verify_manifest_file(manifest_path: &Path) -> Result<VerificationReport> {
-    let (store_dir, manifest) = load_manifest_anchored(manifest_path)?;
+    let (store_dir, manifest) = load_manifest_anchored(manifest_path, false)?;
 
     let mut report = VerificationReport {
         model_id: manifest.model_id.clone(),
@@ -137,7 +145,7 @@ pub fn verify_manifest_file(manifest_path: &Path) -> Result<VerificationReport> 
 /// `SharedExpert`) overlapping `range` — asserting exact per-layer byte completeness for
 /// every layer in `range`.
 pub fn verify_stage_range(manifest_path: &Path, range: LayerRange) -> Result<VerificationReport> {
-    let (store_dir, manifest) = load_manifest_anchored(manifest_path)?;
+    let (store_dir, manifest) = load_manifest_anchored(manifest_path, false)?;
 
     if range.start >= range.end || range.end > manifest.num_layers {
         return Err(ShardError::StageRangeNotFound {
@@ -194,9 +202,7 @@ pub fn verify_stage_range(manifest_path: &Path, range: LayerRange) -> Result<Ver
             | ShardKind::SharedExpert => s
                 .layer_range
                 .is_some_and(|r| r.start < range.end && r.end > range.start),
-            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead | ShardKind::EngramTable => {
-                false
-            }
+            ShardKind::Embed | ShardKind::Norm | ShardKind::LmHead => false,
         })
         .collect();
 
@@ -1011,7 +1017,19 @@ mod tests {
     use crate::safetensors_io::{write_safetensors_from_slices, TensorDtype};
     use crate::splitter::{split_model, SplitOptions};
 
+    fn make_writable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(perms.mode() | 0o200);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
     fn mutate_header_and_index_in_place(shard_path: &Path, idx_path: &Path, chunk_size: u32) {
+        make_writable(shard_path);
+        make_writable(idx_path);
         let mut raw = fs::read(shard_path).unwrap();
         let header_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
         // Replace a valid JSON shape digit or add harmless whitespace? Better: swap two equal-length

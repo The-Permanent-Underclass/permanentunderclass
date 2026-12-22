@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
 
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -35,14 +35,21 @@ pub const MAX_METADATA_EXPANDED_BYTES: usize = MAX_SAFETENSORS_HEADER_BYTES as u
 /// Maximum permitted byte length of a single tensor name (`INV-7`, `S2`).
 pub const MAX_TENSOR_NAME_BYTES: usize = 4_096;
 
-/// Maximum expanded key-set byte budget when validating discarded `__metadata__` maps (`INV-7`, `S2`).
-pub const MAX_DISCARDED_METADATA_KEY_BYTES: usize = 4 * 1024 * 1024;
-
 /// Maximum expanded in-memory byte budget for Hugging Face `weight_map` deserialization (`INV-7`, `S2`).
 pub const MAX_WEIGHT_MAP_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Conservative per-entry in-memory overhead estimate for `BTreeMap`/`HashSet` entries (`INV-7`, `S2`).
 pub(crate) const MAP_ENTRY_OVERHEAD_BYTES: usize = 128;
+
+/// Fallible headroom probed BEFORE `serde_json` decodes a `source_metadata` value token,
+/// covering worst-case `Vec` scratch doubling for a `MAX_METADATA_VALUE_BYTES` (4 MiB) string
+/// plus allocator margin so `serde_json` cannot abort under tight `RLIMIT_AS` (`INV-7`, `S2`).
+pub(crate) const METADATA_VALUE_DECODE_HEADROOM_BYTES: usize =
+    MAX_METADATA_VALUE_BYTES * 2 + 2 * 1024 * 1024;
+
+/// Fallible headroom probed BEFORE small infallible allocations (short key decode, `BTreeMap`
+/// node insertion) so tight `RLIMIT_AS` returns `MemoryLimitExceeded` instead of `SIGABRT` (`INV-7`, `S2`).
+pub(crate) const METADATA_ENTRY_HEADROOM_BYTES: usize = 256 * 1024;
 
 /// Conservative per-heap-allocation allocator overhead for owned `String` / `Vec` buffers.
 const HEAP_ALLOC_OVERHEAD_BYTES: usize = 32;
@@ -564,53 +571,220 @@ where
     deserializer.deserialize_str(BoundedStringVisitor::<MAX_BYTES>)
 }
 
-struct BoundedMetadataKey(String);
-
-impl<'de> Deserialize<'de> for BoundedMetadataKey {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserialize_bounded_string::<D, MAX_METADATA_KEY_BYTES>(deserializer).map(Self)
-    }
-}
-
-struct BoundedMetadataValue(String);
-
-impl<'de> Deserialize<'de> for BoundedMetadataValue {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserialize_bounded_string::<D, MAX_METADATA_VALUE_BYTES>(deserializer).map(Self)
-    }
-}
-
-fn ensure_btree_headroom(entries: usize, context: &str) -> Result<()> {
-    if entries.is_multiple_of(8) {
-        let mut probe = Vec::<u8>::new();
-        probe
-            .try_reserve_exact(512 * 1024)
-            .map_err(|_| ShardError::MemoryLimitExceeded {
-                requested_bytes: 512 * 1024,
-                context: context.to_string(),
-            })?;
-    }
+/// Fallibly probe that at least `bytes` of virtual memory headroom is available before calling
+/// into an infallible allocator path (such as `serde_json`'s internal scratch `Vec` or `BTreeMap`
+/// node insertion), immediately releasing the temporary probe reservation (`INV-7`, `S2`).
+pub(crate) fn probe_alloc_headroom(bytes: usize, context: &str) -> Result<()> {
+    let mut probe = Vec::<u8>::new();
+    probe
+        .try_reserve_exact(bytes)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: bytes as u64,
+            context: context.to_string(),
+        })?;
+    drop(probe);
     Ok(())
 }
 
-/// Deserialize a metadata JSON object of `String -> String` while strictly rejecting duplicate
-/// keys and enforcing `MAX_METADATA_ENTRIES`, per-entry string limits, fallible `try_reserve_exact`,
-/// and `MAX_METADATA_EXPANDED_BYTES` BEFORE growing the map (`INV-2`, `INV-7`, `S2`).
-pub(crate) fn deserialize_bounded_metadata_map<'de, D>(
+fn record_deferred_err(deferred: &mut Option<&mut Option<ShardError>>, err: ShardError) {
+    if let Some(slot) = deferred.as_deref_mut() {
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+}
+
+struct FallibleMetadataStringSeed<'a, const MAX_BYTES: usize> {
+    deferred_error: Option<&'a mut Option<ShardError>>,
+    context: &'static str,
+}
+
+impl<'de, const MAX_BYTES: usize> DeserializeSeed<'de> for FallibleMetadataStringSeed<'_, MAX_BYTES> {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<const MAX_BYTES: usize> Visitor<'_> for FallibleMetadataStringSeed<'_, MAX_BYTES> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a JSON string of at most {MAX_BYTES} bytes")
+    }
+
+    fn visit_str<E>(mut self, v: &str) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if v.len() > MAX_BYTES {
+            let msg = format!(
+                "string length ({} bytes) exceeds maximum allowed {MAX_BYTES} bytes",
+                v.len()
+            );
+            record_deferred_err(
+                &mut self.deferred_error,
+                ShardError::ManifestValidation(msg.clone()),
+            );
+            return Err(de::Error::custom(msg));
+        }
+        let mut s = String::new();
+        if s.try_reserve_exact(v.len()).is_err() {
+            let err = ShardError::MemoryLimitExceeded {
+                requested_bytes: v.len() as u64,
+                context: self.context.to_string(),
+            };
+            let msg = err.to_string();
+            record_deferred_err(&mut self.deferred_error, err);
+            return Err(de::Error::custom(msg));
+        }
+        s.push_str(v);
+        Ok(s)
+    }
+
+    fn visit_string<E>(mut self, v: String) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if v.len() > MAX_BYTES {
+            let msg = format!(
+                "string length ({} bytes) exceeds maximum allowed {MAX_BYTES} bytes",
+                v.len()
+            );
+            record_deferred_err(
+                &mut self.deferred_error,
+                ShardError::ManifestValidation(msg.clone()),
+            );
+            return Err(de::Error::custom(msg));
+        }
+        Ok(v)
+    }
+}
+
+struct DiscardedMetadataKeySeed<'a, 'b> {
+    seen_hashes: &'a mut HashSet<[u8; 32]>,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for DiscardedMetadataKeySeed<'_, '_> {
+    type Value = usize;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for DiscardedMetadataKeySeed<'_, '_> {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a unique JSON metadata key of at most {MAX_METADATA_KEY_BYTES} bytes"
+        )
+    }
+
+    fn visit_str<E>(mut self, v: &str) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if v.len() > MAX_METADATA_KEY_BYTES {
+            let msg = format!(
+                "source_metadata key length ({} bytes) exceeds maximum allowed {MAX_METADATA_KEY_BYTES} bytes",
+                v.len()
+            );
+            record_deferred_err(
+                &mut self.deferred_error,
+                ShardError::ManifestValidation(msg.clone()),
+            );
+            return Err(de::Error::custom(msg));
+        }
+        if self.seen_hashes.len() >= MAX_METADATA_ENTRIES {
+            return Err(de::Error::custom(format!(
+                "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
+            )));
+        }
+        let digest = *blake3::hash(v.as_bytes()).as_bytes();
+        if self.seen_hashes.contains(&digest) {
+            return Err(de::Error::custom(format!("duplicate JSON key '{v}'")));
+        }
+        if self.seen_hashes.try_reserve(1).is_err() {
+            let err = ShardError::MemoryLimitExceeded {
+                requested_bytes: (self.seen_hashes.len().saturating_add(1) as u64)
+                    .saturating_mul(32),
+                context: "manifest source_metadata key index".to_string(),
+            };
+            let msg = err.to_string();
+            record_deferred_err(&mut self.deferred_error, err);
+            return Err(de::Error::custom(msg));
+        }
+        self.seen_hashes.insert(digest);
+        Ok(v.len())
+    }
+}
+
+struct ValidatedDiscardedMetadataValue(usize);
+
+impl<'de> Deserialize<'de> for ValidatedDiscardedMetadataValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DiscardStrVisitor;
+
+        impl Visitor<'_> for DiscardStrVisitor {
+            type Value = ValidatedDiscardedMetadataValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "a JSON string of at most {MAX_METADATA_VALUE_BYTES} bytes"
+                )
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if v.len() > MAX_METADATA_VALUE_BYTES {
+                    return Err(de::Error::custom(format!(
+                        "string length ({} bytes) exceeds maximum allowed {MAX_METADATA_VALUE_BYTES} bytes",
+                        v.len()
+                    )));
+                }
+                Ok(ValidatedDiscardedMetadataValue(v.len()))
+            }
+        }
+
+        deserializer.deserialize_str(DiscardStrVisitor)
+    }
+}
+
+/// Deserialize (or stream-validate without retaining values when `retain == false`) a metadata
+/// JSON object of `String -> String` while strictly rejecting duplicate keys and enforcing
+/// `MAX_METADATA_ENTRIES`, per-entry string limits, next-token memory headroom probes,
+/// fallible `try_reserve_exact`, and `MAX_METADATA_EXPANDED_BYTES` (`INV-2`, `INV-7`, `S2`).
+pub(crate) fn deserialize_bounded_metadata_map_mode<'de, D>(
     deserializer: D,
+    retain: bool,
+    deferred_error: Option<&mut Option<ShardError>>,
 ) -> std::result::Result<BTreeMap<String, String>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct BoundedMetadataMapVisitor;
+    struct BoundedMetadataMapVisitor<'a> {
+        retain: bool,
+        deferred_error: Option<&'a mut Option<ShardError>>,
+    }
 
-    impl<'de> Visitor<'de> for BoundedMetadataMapVisitor {
+    impl<'de> Visitor<'de> for BoundedMetadataMapVisitor<'_> {
         type Value = BTreeMap<String, String>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -620,41 +794,120 @@ where
             )
         }
 
-        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        fn visit_map<A>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error>
         where
             A: MapAccess<'de>,
         {
             let mut out = BTreeMap::new();
+            let mut seen_hashes: HashSet<[u8; 32]> = HashSet::new();
             let mut expanded_bytes: u64 = 0;
             let max_expanded = MAX_METADATA_EXPANDED_BYTES as u64;
-            while let Some((k, v)) = map.next_entry::<BoundedMetadataKey, BoundedMetadataValue>()? {
-                let k = k.0;
-                let v = v.0;
-                if out.len() >= MAX_METADATA_ENTRIES {
-                    return Err(de::Error::custom(format!(
-                        "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
-                    )));
+
+            loop {
+                if let Err(err) = probe_alloc_headroom(
+                    METADATA_ENTRY_HEADROOM_BYTES,
+                    "manifest source_metadata key",
+                ) {
+                    let msg = err.to_string();
+                    record_deferred_err(&mut self.deferred_error, err);
+                    return Err(de::Error::custom(msg));
                 }
-                let entry_cost =
-                    metadata_entry_expanded_bytes(&k, &v).map_err(de::Error::custom)?;
-                expanded_bytes = expanded_bytes.saturating_add(entry_cost);
-                if expanded_bytes > max_expanded {
-                    return Err(de::Error::custom(format!(
-                        "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
-                    )));
+
+                if self.retain {
+                    let Some(k) = map.next_key_seed(FallibleMetadataStringSeed::<
+                        MAX_METADATA_KEY_BYTES,
+                    > {
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                        context: "manifest source_metadata key",
+                    })?
+                    else {
+                        break;
+                    };
+                    if out.len() >= MAX_METADATA_ENTRIES {
+                        return Err(de::Error::custom(format!(
+                            "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
+                        )));
+                    }
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
+                    }
+                    if let Err(err) = probe_alloc_headroom(
+                        METADATA_VALUE_DECODE_HEADROOM_BYTES,
+                        "manifest source_metadata value",
+                    ) {
+                        let msg = err.to_string();
+                        record_deferred_err(&mut self.deferred_error, err);
+                        return Err(de::Error::custom(msg));
+                    }
+                    let v = map.next_value_seed(FallibleMetadataStringSeed::<
+                        MAX_METADATA_VALUE_BYTES,
+                    > {
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                        context: "manifest source_metadata value",
+                    })?;
+                    let entry_cost =
+                        metadata_entry_expanded_bytes(&k, &v).map_err(de::Error::custom)?;
+                    expanded_bytes = expanded_bytes.saturating_add(entry_cost);
+                    if expanded_bytes > max_expanded {
+                        return Err(de::Error::custom(format!(
+                            "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
+                        )));
+                    }
+                    if let Err(err) = probe_alloc_headroom(
+                        METADATA_ENTRY_HEADROOM_BYTES,
+                        "manifest source_metadata map",
+                    ) {
+                        let msg = err.to_string();
+                        record_deferred_err(&mut self.deferred_error, err);
+                        return Err(de::Error::custom(msg));
+                    }
+                    out.insert(k, v);
+                } else {
+                    let Some(key_len) = map.next_key_seed(DiscardedMetadataKeySeed {
+                        seen_hashes: &mut seen_hashes,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?
+                    else {
+                        break;
+                    };
+                    if let Err(err) = probe_alloc_headroom(
+                        METADATA_VALUE_DECODE_HEADROOM_BYTES,
+                        "manifest source_metadata value",
+                    ) {
+                        let msg = err.to_string();
+                        record_deferred_err(&mut self.deferred_error, err);
+                        return Err(de::Error::custom(msg));
+                    }
+                    let val_len = map.next_value::<ValidatedDiscardedMetadataValue>()?.0;
+                    let entry_cost = (MAP_ENTRY_OVERHEAD_BYTES as u64)
+                        .saturating_add(key_len as u64)
+                        .saturating_add(val_len as u64);
+                    expanded_bytes = expanded_bytes.saturating_add(entry_cost);
+                    if expanded_bytes > max_expanded {
+                        return Err(de::Error::custom(format!(
+                            "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
+                        )));
+                    }
                 }
-                if out.contains_key(&k) {
-                    return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
-                }
-                ensure_btree_headroom(out.len(), "source_metadata map")
-                    .map_err(de::Error::custom)?;
-                out.insert(k, v);
             }
             Ok(out)
         }
     }
 
-    deserializer.deserialize_map(BoundedMetadataMapVisitor)
+    deserializer.deserialize_map(BoundedMetadataMapVisitor {
+        retain,
+        deferred_error,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn deserialize_bounded_metadata_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_metadata_map_mode(deserializer, true, None)
 }
 
 /// Deserialize a tensor `shape` JSON array while enforcing `MAX_TENSOR_RANK` directly inside
@@ -744,8 +997,22 @@ fn fallible_push<T>(vec: &mut Vec<T>, item: T, max_len: usize, context: &str) ->
 
 /// Sink receiving decoded UTF-8 bytes from `SafetensorsJsonParser::read_string`.
 enum StringSink<'a> {
-    /// Validate UTF-8 and JSON escapes in O(1) stack memory without allocating or retaining bytes.
-    Discard,
+    /// Validate UTF-8, JSON escapes, and `max_bytes` in O(1) stack memory without allocating.
+    Discard {
+        decoded_bytes: usize,
+        max_bytes: usize,
+        context: &'a str,
+    },
+    /// Stream-hash decoded UTF-8 bytes with BLAKE3-256 and track length in O(1) stack memory
+    /// (zero heap allocation, used for key-uniqueness verification without retaining keys).
+    HashAndCount {
+        hasher: blake3::Hasher,
+        decoded_bytes: usize,
+        max_bytes: usize,
+        preview: [u8; 64],
+        preview_len: usize,
+        context: &'a str,
+    },
     /// Write into a fixed stack buffer (e.g. dtype or tensor object field name).
     Fixed {
         buf: &'a mut [u8],
@@ -763,7 +1030,51 @@ enum StringSink<'a> {
 impl StringSink<'_> {
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         match self {
-            Self::Discard => Ok(()),
+            Self::Discard {
+                decoded_bytes,
+                max_bytes,
+                context,
+            } => {
+                let next = decoded_bytes.saturating_add(bytes.len());
+                if next > *max_bytes {
+                    return Err(json_custom_err(
+                        *context,
+                        format!(
+                            "string length ({next} bytes) exceeds maximum allowed {} bytes",
+                            *max_bytes
+                        ),
+                    ));
+                }
+                *decoded_bytes = next;
+                Ok(())
+            }
+            Self::HashAndCount {
+                hasher,
+                decoded_bytes,
+                max_bytes,
+                preview,
+                preview_len,
+                context,
+            } => {
+                let next = decoded_bytes.saturating_add(bytes.len());
+                if next > *max_bytes {
+                    return Err(json_custom_err(
+                        *context,
+                        format!(
+                            "string length ({next} bytes) exceeds maximum allowed {} bytes",
+                            *max_bytes
+                        ),
+                    ));
+                }
+                if *preview_len < preview.len() {
+                    let take = (preview.len() - *preview_len).min(bytes.len());
+                    preview[*preview_len..*preview_len + take].copy_from_slice(&bytes[..take]);
+                    *preview_len += take;
+                }
+                hasher.update(bytes);
+                *decoded_bytes = next;
+                Ok(())
+            }
             Self::Fixed {
                 buf,
                 len,
@@ -1121,34 +1432,36 @@ impl<R: Read> SafetensorsJsonParser<R> {
             return Ok(());
         }
 
-        let mut discarded_keys: HashSet<String> = HashSet::new();
+        let mut seen_key_hashes: HashSet<[u8; 32]> = HashSet::new();
         let mut expanded_bytes: u64 = 0;
         let max_expanded = MAX_METADATA_EXPANDED_BYTES as u64;
-        let mut discarded_key_budget: usize = 0;
 
         loop {
-            let key_limit = if retain {
-                MAX_METADATA_EXPANDED_BYTES
-            } else {
-                MAX_DISCARDED_METADATA_KEY_BYTES
-            };
-            let mut key_sink = StringSink::FallibleString {
-                out: String::new(),
-                max_bytes: key_limit,
-                context: "safetensors __metadata__ key",
-            };
-            self.read_string(&mut key_sink)?;
-            let key = match key_sink {
-                StringSink::FallibleString { out, .. } => out,
-                _ => unreachable!(),
-            };
-            self.expect_byte(b':')?;
-
             if retain {
                 if metadata_out.len() >= MAX_METADATA_ENTRIES {
                     return Err(self.syntax_err(format!(
                         "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
                     )));
+                }
+                let remaining_key_budget = max_expanded
+                    .saturating_sub(expanded_bytes)
+                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64);
+                let key_limit =
+                    usize::try_from(remaining_key_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
+                let mut key_sink = StringSink::FallibleString {
+                    out: String::new(),
+                    max_bytes: key_limit,
+                    context: "safetensors __metadata__ key",
+                };
+                self.read_string(&mut key_sink)?;
+                let key = match key_sink {
+                    StringSink::FallibleString { out, .. } => out,
+                    _ => unreachable!(),
+                };
+                self.expect_byte(b':')?;
+
+                if metadata_out.contains_key(&key) {
+                    return Err(self.syntax_err(format!("duplicate JSON key '{key}'")));
                 }
                 let remaining_val_budget = max_expanded
                     .saturating_sub(expanded_bytes)
@@ -1173,28 +1486,85 @@ impl<R: Read> SafetensorsJsonParser<R> {
                         "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
                     )));
                 }
-                if metadata_out.contains_key(&key) {
-                    return Err(self.syntax_err(format!("duplicate JSON key '{key}'")));
-                }
-                ensure_btree_headroom(metadata_out.len(), "safetensors __metadata__ map")?;
+                probe_alloc_headroom(METADATA_ENTRY_HEADROOM_BYTES, "safetensors __metadata__ map")?;
                 metadata_out.insert(key, val);
             } else {
-                // Validate value string in O(1) stack memory with ZERO heap allocation.
-                self.read_string(&mut StringSink::Discard)?;
-                if discarded_keys.len() >= MAX_METADATA_ENTRIES {
+                // Stream-validate key and value in O(1) per-entry memory using BLAKE3-256 key
+                // digests (~192 KiB worst case for MAX_METADATA_ENTRIES) and enforce the EXACT
+                // same entry-count and expanded-byte policy as `retain == true` (`INV-2`, `INV-7`).
+                if seen_key_hashes.len() >= MAX_METADATA_ENTRIES {
                     return Err(self.syntax_err(format!(
                         "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
                     )));
                 }
-                let key_cost = MAP_ENTRY_OVERHEAD_BYTES.saturating_add(key.len());
-                discarded_key_budget = discarded_key_budget.saturating_add(key_cost);
-                if discarded_key_budget > MAX_DISCARDED_METADATA_KEY_BYTES {
-                    return Err(self.syntax_err(format!(
-                        "metadata key memory budget ({discarded_key_budget} bytes) exceeds maximum allowed {MAX_DISCARDED_METADATA_KEY_BYTES} bytes"
-                    )));
+                let remaining_key_budget = max_expanded
+                    .saturating_sub(expanded_bytes)
+                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64);
+                let key_limit =
+                    usize::try_from(remaining_key_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
+                let mut key_sink = StringSink::HashAndCount {
+                    hasher: blake3::Hasher::new(),
+                    decoded_bytes: 0,
+                    max_bytes: key_limit,
+                    preview: [0u8; 64],
+                    preview_len: 0,
+                    context: "safetensors __metadata__ key",
+                };
+                self.read_string(&mut key_sink)?;
+                let (key_hash, key_len, preview, preview_len) = match key_sink {
+                    StringSink::HashAndCount {
+                        hasher,
+                        decoded_bytes,
+                        preview,
+                        preview_len,
+                        ..
+                    } => (
+                        *hasher.finalize().as_bytes(),
+                        decoded_bytes,
+                        preview,
+                        preview_len,
+                    ),
+                    _ => unreachable!(),
+                };
+                self.expect_byte(b':')?;
+
+                if seen_key_hashes.contains(&key_hash) {
+                    let preview_str = String::from_utf8_lossy(&preview[..preview_len]);
+                    return Err(self.syntax_err(format!("duplicate JSON key '{preview_str}'")));
                 }
-                if !discarded_keys.insert(key.clone()) {
-                    return Err(self.syntax_err(format!("duplicate JSON key '{key}'")));
+                seen_key_hashes.try_reserve(1).map_err(|_| {
+                    ShardError::MemoryLimitExceeded {
+                        requested_bytes: (seen_key_hashes.len().saturating_add(1) as u64)
+                            .saturating_mul(32),
+                        context: "safetensors __metadata__ key index".to_string(),
+                    }
+                })?;
+                seen_key_hashes.insert(key_hash);
+
+                let remaining_val_budget = max_expanded
+                    .saturating_sub(expanded_bytes)
+                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64)
+                    .saturating_sub(key_len as u64);
+                let val_limit =
+                    usize::try_from(remaining_val_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
+                let mut val_sink = StringSink::Discard {
+                    decoded_bytes: 0,
+                    max_bytes: val_limit,
+                    context: "safetensors __metadata__ value",
+                };
+                self.read_string(&mut val_sink)?;
+                let val_len = match val_sink {
+                    StringSink::Discard { decoded_bytes, .. } => decoded_bytes,
+                    _ => unreachable!(),
+                };
+                let entry_cost = (MAP_ENTRY_OVERHEAD_BYTES as u64)
+                    .saturating_add(key_len as u64)
+                    .saturating_add(val_len as u64);
+                expanded_bytes = expanded_bytes.saturating_add(entry_cost);
+                if expanded_bytes > max_expanded {
+                    return Err(self.syntax_err(format!(
+                        "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
+                    )));
                 }
             }
 
@@ -1904,6 +2274,7 @@ struct BoundedHeaderWriter {
     max_bytes: usize,
     attempted_bytes: u64,
     exceeded: bool,
+    alloc_failed_bytes: Option<u64>,
 }
 
 impl BoundedHeaderWriter {
@@ -1915,6 +2286,7 @@ impl BoundedHeaderWriter {
             max_bytes: max_usize,
             attempted_bytes: 0,
             exceeded: false,
+            alloc_failed_bytes: None,
         })
     }
 }
@@ -1931,16 +2303,21 @@ impl Write for BoundedHeaderWriter {
         }
         let needed = self.buf.len() + data.len();
         if self.buf.capacity() < needed {
-            let target_cap = self
-                .buf
-                .capacity()
-                .saturating_mul(2)
+            let old_cap = self.buf.capacity();
+            let target_cap = old_cap
+                .saturating_add((old_cap / 2).max(4096))
                 .max(needed)
-                .max(4096)
                 .min(self.max_bytes);
-            self.buf
+            if self
+                .buf
                 .try_reserve_exact(target_cap - self.buf.len())
-                .map_err(|_| std::io::Error::other("memory allocation failed for header writer"))?;
+                .is_err()
+            {
+                self.alloc_failed_bytes = Some(target_cap as u64);
+                return Err(std::io::Error::other(
+                    "memory allocation failed for header writer",
+                ));
+            }
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -2131,6 +2508,12 @@ pub(crate) fn build_canonical_safetensors_header_refs(
             return Err(ShardError::HeaderTooLarge {
                 size: writer.attempted_bytes,
                 max: max_header_bytes,
+            });
+        }
+        if let Some(requested_bytes) = writer.alloc_failed_bytes {
+            return Err(ShardError::MemoryLimitExceeded {
+                requested_bytes,
+                context: "canonical safetensors header buffer".to_string(),
             });
         }
         return Err(ShardError::json("serialize safetensors header", e));
