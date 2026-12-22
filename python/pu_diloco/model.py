@@ -27,18 +27,23 @@ class ModelConfig:
     rms_norm_eps: float = 1e-6
 
     def __post_init__(self) -> None:
-        if self.vocab_size < 2:
-            raise ValidationError("vocab_size must be >= 2")
-        if self.d_model < 8 or self.d_model % self.n_heads != 0:
-            raise ValidationError("d_model must be >= 8 and divisible by n_heads")
+        for fname, val, min_v in (
+            ("vocab_size", self.vocab_size, 2),
+            ("d_model", self.d_model, 8),
+            ("n_heads", self.n_heads, 1),
+            ("n_layers", self.n_layers, 1),
+            ("d_ff", self.d_ff, 8),
+            ("max_seq_len", self.max_seq_len, 4),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < min_v:
+                raise ValidationError(f"{fname} must be an integer >= {min_v}, got {val!r}")
+        if self.d_model % self.n_heads != 0:
+            raise ValidationError("d_model must be divisible by n_heads")
         if (self.d_model // self.n_heads) % 2 != 0:
             raise ValidationError("head_dim (d_model // n_heads) must be even for RoPE")
-        if self.n_layers < 1:
-            raise ValidationError("n_layers must be >= 1")
-        if self.d_ff < 8:
-            raise ValidationError("d_ff must be >= 8")
-        if self.max_seq_len < 4:
-            raise ValidationError("max_seq_len must be >= 4")
+        for fname, val in (("rope_theta", self.rope_theta), ("rms_norm_eps", self.rms_norm_eps)):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+                raise ValidationError(f"{fname} must be a finite float > 0, got {val!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

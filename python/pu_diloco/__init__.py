@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pu_diloco.corpus import PublicCorpus
+from pu_diloco.corpus import PublicCorpus, WorkerAssignment
 from pu_diloco.hash_utils import (
     blake3_digest,
     blake3_hex,
@@ -25,6 +25,7 @@ from pu_diloco.spec import (
     InsufficientQuorumError,
     MalformedDeltaError,
     ReplayAuditError,
+    RoundExpiredError,
     RoundResult,
     RoundSpec,
     UncommittedWorkerError,
@@ -50,10 +51,13 @@ __all__ = [
     "DuplicateSubmissionError",
     "GENESIS_DIGEST",
     "InsufficientQuorumError",
+    "LineageEdge",
     "MalformedDeltaError",
     "ModelConfig",
+    "PreflightInfo",
     "PublicCorpus",
     "ReplayAuditError",
+    "RoundExpiredError",
     "RoundResult",
     "RoundSpec",
     "TinyCausalLM",
@@ -61,6 +65,7 @@ __all__ = [
     "UncommittedWorkerError",
     "ValidationError",
     "ValidationGateError",
+    "WorkerAssignment",
     "audit_worker_update",
     "blake3_digest",
     "blake3_hex",
@@ -68,25 +73,33 @@ __all__ = [
     "canonical_json_bytes",
     "compress_delta",
     "compute_commit_digest",
+    "compute_expected_wire_bytes",
     "compute_lineage_hash",
     "create_model",
     "decompress_delta",
     "default_inner_optimizer_config",
     "default_outer_optimizer_config",
     "evaluate_loss",
+    "preflight_delta",
     "run_diloco_training",
     "run_local_inner_steps",
+    "select_audit_order",
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ByzantineResilientAggregator": ("pu_diloco.aggregator", "ByzantineResilientAggregator"),
     "audit_worker_update": ("pu_diloco.aggregator", "audit_worker_update"),
+    "select_audit_order": ("pu_diloco.aggregator", "select_audit_order"),
     "CheckpointManifest": ("pu_diloco.checkpoint", "CheckpointManifest"),
     "CheckpointRecord": ("pu_diloco.checkpoint", "CheckpointRecord"),
     "CheckpointStore": ("pu_diloco.checkpoint", "CheckpointStore"),
+    "LineageEdge": ("pu_diloco.checkpoint", "LineageEdge"),
     "CompressedDelta": ("pu_diloco.compression", "CompressedDelta"),
+    "PreflightInfo": ("pu_diloco.compression", "PreflightInfo"),
     "compress_delta": ("pu_diloco.compression", "compress_delta"),
+    "compute_expected_wire_bytes": ("pu_diloco.compression", "compute_expected_wire_bytes"),
     "decompress_delta": ("pu_diloco.compression", "decompress_delta"),
+    "preflight_delta": ("pu_diloco.compression", "preflight_delta"),
     "ModelConfig": ("pu_diloco.model", "ModelConfig"),
     "TinyCausalLM": ("pu_diloco.model", "TinyCausalLM"),
     "create_model": ("pu_diloco.model", "create_model"),

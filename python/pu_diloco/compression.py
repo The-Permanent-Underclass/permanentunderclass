@@ -14,6 +14,7 @@ import ctypes
 import math
 import struct
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -71,6 +72,18 @@ _CODEC_ID_TO_NAME = {
 
 
 @dataclass(frozen=True)
+class PreflightInfo:
+    """Bounded header and schema metadata verified before any tensor allocation."""
+
+    codec: str
+    num_tensors: int
+    wire_bytes_len: int
+    total_elements: int
+    decoded_fp32_bytes: int
+    tensor_shapes: tuple[tuple[str, tuple[int, ...]], ...]
+
+
+@dataclass(frozen=True)
 class CompressedDelta:
     """Immutable content-addressed compressed pseudo-gradient wire packet."""
 
@@ -79,23 +92,71 @@ class CompressedDelta:
     digest: str
     num_tensors: int
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.wire_bytes, (bytes, bytearray, memoryview)):
+            raise MalformedDeltaError("wire_bytes must be a bytes-like object")
+        total_len = len(self.wire_bytes)
+        if total_len < HEADER_SIZE:
+            raise MalformedDeltaError(
+                f"Truncated CompressedDelta header: {total_len} < {HEADER_SIZE} bytes"
+            )
+        if total_len > MAX_WIRE_BYTES:
+            raise MalformedDeltaError(
+                f"CompressedDelta exceeds MAX_WIRE_BYTES ({total_len} > {MAX_WIRE_BYTES})"
+            )
+        snapshot = bytes(self.wire_bytes)
+        object.__setattr__(self, "wire_bytes", snapshot)
+        codec_id, _block_size, header_num_tensors, _payload_len = _parse_and_validate_header(snapshot)
+        wire_codec = _CODEC_ID_TO_NAME[codec_id]
+        if self.codec != wire_codec:
+            raise MalformedDeltaError(
+                f"codec_mismatch: wrapper codec {self.codec!r} conflicts with wire codec {wire_codec!r}"
+            )
+        if self.num_tensors != header_num_tensors:
+            raise MalformedDeltaError(
+                f"CompressedDelta num_tensors {self.num_tensors} conflicts with wire header {header_num_tensors}"
+            )
+        wire_digest = blake3_hex(snapshot)
+        if self.digest != wire_digest:
+            raise MalformedDeltaError(
+                "CompressedDelta digest conflicts with BLAKE3 digest of wire_bytes"
+            )
+
     @property
     def byte_size(self) -> int:
         return len(self.wire_bytes)
 
     @classmethod
-    def from_wire_bytes(cls, wire_bytes: bytes) -> CompressedDelta:
-        """Validate header/bounds on untrusted wire bytes and wrap as CompressedDelta."""
-        codec_id, _block_size, num_tensors, _payload_len = _parse_and_validate_header(wire_bytes)
+    def from_wire_bytes(
+        cls,
+        wire_bytes: bytes | bytearray | memoryview,
+        *,
+        max_wire_bytes: int = MAX_WIRE_BYTES,
+    ) -> CompressedDelta:
+        """Validate header/bounds on untrusted wire bytes and wrap as immutable CompressedDelta."""
+        if not isinstance(wire_bytes, (bytes, bytearray, memoryview)):
+            raise MalformedDeltaError("wire_bytes must be a bytes-like object")
+        if len(wire_bytes) > max_wire_bytes:
+            raise MalformedDeltaError(
+                f"CompressedDelta exceeds max_wire_bytes ({len(wire_bytes)} > {max_wire_bytes})"
+            )
+        snapshot = bytes(wire_bytes)
+        codec_id, _block_size, num_tensors, _payload_len = _parse_and_validate_header(
+            snapshot, max_wire_bytes=max_wire_bytes
+        )
         return cls(
             codec=_CODEC_ID_TO_NAME[codec_id],
-            wire_bytes=bytes(wire_bytes),
-            digest=blake3_hex(wire_bytes),
+            wire_bytes=snapshot,
+            digest=blake3_hex(snapshot),
             num_tensors=num_tensors,
         )
 
 
-def _parse_and_validate_header(wire_bytes: bytes) -> tuple[int, int, int, int]:
+def _parse_and_validate_header(
+    wire_bytes: bytes | bytearray | memoryview,
+    *,
+    max_wire_bytes: int = MAX_WIRE_BYTES,
+) -> tuple[int, int, int, int]:
     if not isinstance(wire_bytes, (bytes, bytearray, memoryview)):
         raise MalformedDeltaError("wire_bytes must be a bytes-like object")
     total_len = len(wire_bytes)
@@ -103,9 +164,10 @@ def _parse_and_validate_header(wire_bytes: bytes) -> tuple[int, int, int, int]:
         raise MalformedDeltaError(
             f"Truncated CompressedDelta header: {total_len} < {HEADER_SIZE} bytes"
         )
-    if total_len > MAX_WIRE_BYTES:
+    limit = min(MAX_WIRE_BYTES, max_wire_bytes)
+    if total_len > limit:
         raise MalformedDeltaError(
-            f"CompressedDelta exceeds MAX_WIRE_BYTES ({total_len} > {MAX_WIRE_BYTES})"
+            f"CompressedDelta exceeds wire limit ({total_len} > {limit})"
         )
     magic, version, codec_id, block_size, num_tensors, payload_len = struct.unpack_from(
         HEADER_FMT, wire_bytes, 0
@@ -132,6 +194,150 @@ def _parse_and_validate_header(wire_bytes: bytes) -> tuple[int, int, int, int]:
             f"({total_len - HEADER_SIZE})"
         )
     return codec_id, block_size, num_tensors, payload_len
+
+
+def compute_expected_wire_bytes(
+    expected_shapes: Mapping[str, tuple[int, ...]],
+    codec: str,
+) -> int:
+    """Compute exact wire byte size for a CompressedDelta matching ``expected_shapes`` and ``codec``."""
+    if codec not in _CODEC_NAME_TO_ID:
+        raise ValidationError(f"Unsupported compression codec {codec!r}")
+    if not expected_shapes:
+        raise ValidationError("expected_shapes must be non-empty")
+    total = HEADER_SIZE
+    for name, shape in expected_shapes.items():
+        name_len = len(name.encode("utf-8"))
+        numel = 1
+        for dim in shape:
+            numel *= int(dim)
+        total += 2 + name_len + 1 + len(shape) * 4
+        if codec == "fp16":
+            total += numel * 2
+        else:
+            num_blocks = math.ceil(numel / INT8_BLOCK_SIZE)
+            total += num_blocks * 4 + numel
+    return total
+
+
+def preflight_delta(
+    wire_bytes: CompressedDelta | bytes | bytearray | memoryview,
+    *,
+    expected_codec: str | None = None,
+    expected_shapes: Mapping[str, tuple[int, ...]] | None = None,
+    max_wire_bytes: int = MAX_WIRE_BYTES,
+    max_decoded_bytes: int | None = None,
+) -> PreflightInfo:
+    """Validate complete header, schema, shapes, and encoded/decoded byte bounds with zero tensor allocation."""
+    raw = wire_bytes.wire_bytes if isinstance(wire_bytes, CompressedDelta) else wire_bytes
+    codec_id, block_size, num_tensors, _payload_len = _parse_and_validate_header(
+        raw, max_wire_bytes=max_wire_bytes
+    )
+    wire_codec = _CODEC_ID_TO_NAME[codec_id]
+    if isinstance(wire_bytes, CompressedDelta):
+        if wire_bytes.codec != wire_codec:
+            raise MalformedDeltaError(
+                f"codec_mismatch: wrapper codec {wire_bytes.codec!r} != wire codec {wire_codec!r}"
+            )
+        if wire_bytes.num_tensors != num_tensors:
+            raise MalformedDeltaError(
+                f"num_tensors mismatch: wrapper {wire_bytes.num_tensors} != wire {num_tensors}"
+            )
+    if expected_codec is not None and wire_codec != expected_codec:
+        raise MalformedDeltaError(f"codec_mismatch:{wire_codec}!={expected_codec}")
+    if expected_shapes is not None and num_tensors != len(expected_shapes):
+        raise MalformedDeltaError(
+            f"parameter_key_mismatch: expected {len(expected_shapes)} tensors, got {num_tensors}"
+        )
+
+    total_len = len(raw)
+    offset = HEADER_SIZE
+    seen_names: set[str] = set()
+    tensor_shapes: list[tuple[str, tuple[int, ...]]] = []
+    total_elements = 0
+    decoded_fp32_bytes = 0
+
+    for _ in range(num_tensors):
+        if offset + 2 > total_len:
+            raise MalformedDeltaError("Truncated tensor name_len")
+        (name_len,) = struct.unpack_from("<H", raw, offset)
+        offset += 2
+        if name_len == 0 or name_len > MAX_NAME_BYTES:
+            raise MalformedDeltaError(f"Tensor name_len out of bounds: {name_len}")
+        if offset + name_len + 1 > total_len:
+            raise MalformedDeltaError("Truncated tensor name or ndim")
+        try:
+            name = bytes(raw[offset : offset + name_len]).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MalformedDeltaError("Tensor name is not valid UTF-8") from exc
+        offset += name_len
+        if name in seen_names:
+            raise MalformedDeltaError(f"Duplicate tensor name {name!r} in CompressedDelta")
+        seen_names.add(name)
+
+        if expected_shapes is not None and name not in expected_shapes:
+            raise MalformedDeltaError(f"parameter_key_mismatch: unexpected tensor {name!r}")
+
+        (ndim,) = struct.unpack_from("<B", raw, offset)
+        offset += 1
+        if ndim > MAX_NDIM:
+            raise MalformedDeltaError(f"Tensor {name!r} ndim {ndim} exceeds MAX_NDIM ({MAX_NDIM})")
+        shape_bytes = ndim * 4
+        if offset + shape_bytes > total_len:
+            raise MalformedDeltaError(f"Truncated shape for tensor {name!r}")
+        shape = tuple(int(d) for d in struct.unpack_from(f"<{ndim}I", raw, offset))
+        offset += shape_bytes
+
+        numel = 1
+        for dim in shape:
+            if dim == 0:
+                raise MalformedDeltaError(f"Zero dimension in shape {shape} for tensor {name!r}")
+            numel *= dim
+            if numel > MAX_TENSOR_ELEMENTS:
+                raise MalformedDeltaError(
+                    f"Tensor {name!r} element count exceeds MAX_TENSOR_ELEMENTS ({MAX_TENSOR_ELEMENTS})"
+                )
+
+        if expected_shapes is not None and shape != tuple(expected_shapes[name]):
+            raise MalformedDeltaError(
+                f"shape_mismatch: tensor {name!r} expected {tuple(expected_shapes[name])}, got {shape}"
+            )
+
+        total_elements += numel
+        decoded_fp32_bytes += numel * 4
+        if max_decoded_bytes is not None and decoded_fp32_bytes > max_decoded_bytes:
+            raise MalformedDeltaError(
+                f"Decoded size {decoded_fp32_bytes} exceeds max_decoded_bytes ({max_decoded_bytes})"
+            )
+
+        if codec_id == CODEC_FP16:
+            entry_bytes = numel * 2
+        else:
+            num_blocks = math.ceil(numel / block_size)
+            entry_bytes = num_blocks * 4 + numel
+
+        if offset + entry_bytes > total_len:
+            raise MalformedDeltaError(
+                f"Truncated payload for tensor {name!r}: need {entry_bytes} bytes"
+            )
+        offset += entry_bytes
+        tensor_shapes.append((name, shape))
+
+    if offset != total_len:
+        raise MalformedDeltaError(
+            f"Trailing unparsed bytes in CompressedDelta: {total_len - offset} bytes"
+        )
+    if expected_shapes is not None and seen_names != set(expected_shapes.keys()):
+        raise MalformedDeltaError("parameter_key_mismatch: missing expected tensor keys")
+
+    return PreflightInfo(
+        codec=wire_codec,
+        num_tensors=num_tensors,
+        wire_bytes_len=total_len,
+        total_elements=total_elements,
+        decoded_fp32_bytes=decoded_fp32_bytes,
+        tensor_shapes=tuple(tensor_shapes),
+    )
 
 
 def _quantize_int8_block32(flat: torch.Tensor) -> tuple[bytes, bytes]:
@@ -245,85 +451,92 @@ def compress_delta(
     )
 
 
-def decompress_delta(compressed: CompressedDelta | bytes) -> dict[str, torch.Tensor]:
-    """Decode and dequantize a typed binary CompressedDelta with header-first bounds validation."""
-    wire_bytes = compressed.wire_bytes if isinstance(compressed, CompressedDelta) else compressed
-    codec_id, block_size, num_tensors, _payload_len = _parse_and_validate_header(wire_bytes)
+def decompress_delta(
+    compressed: CompressedDelta | bytes | bytearray | memoryview,
+    *,
+    expected_codec: str | None = None,
+    expected_shapes: Mapping[str, tuple[int, ...]] | None = None,
+    max_wire_bytes: int = MAX_WIRE_BYTES,
+    max_decoded_bytes: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Decode and dequantize a typed binary CompressedDelta with full preflight before allocation."""
+    if isinstance(compressed, CompressedDelta):
+        wire_bytes = compressed.wire_bytes
+        preflight_delta(
+            compressed,
+            expected_codec=expected_codec,
+            expected_shapes=expected_shapes,
+            max_wire_bytes=max_wire_bytes,
+            max_decoded_bytes=max_decoded_bytes,
+        )
+    else:
+        if not isinstance(compressed, (bytes, bytearray, memoryview)):
+            raise MalformedDeltaError("compressed must be CompressedDelta or bytes-like object")
+        limit = min(MAX_WIRE_BYTES, max_wire_bytes)
+        if len(compressed) > limit:
+            raise MalformedDeltaError(
+                f"CompressedDelta exceeds wire limit ({len(compressed)} > {limit})"
+            )
+        wire_bytes = bytes(compressed)
+        preflight_delta(
+            wire_bytes,
+            expected_codec=expected_codec,
+            expected_shapes=expected_shapes,
+            max_wire_bytes=max_wire_bytes,
+            max_decoded_bytes=max_decoded_bytes,
+        )
+    codec_id, block_size, num_tensors, _payload_len = _parse_and_validate_header(
+        wire_bytes, max_wire_bytes=max_wire_bytes
+    )
 
-    total_len = len(wire_bytes)
     offset = HEADER_SIZE
     tensors: dict[str, torch.Tensor] = {}
 
     for _ in range(num_tensors):
-        if offset + 2 > total_len:
-            raise MalformedDeltaError("Truncated tensor name_len")
         (name_len,) = struct.unpack_from("<H", wire_bytes, offset)
         offset += 2
-        if name_len == 0 or name_len > MAX_NAME_BYTES:
-            raise MalformedDeltaError(f"Tensor name_len out of bounds: {name_len}")
-        if offset + name_len + 1 > total_len:
-            raise MalformedDeltaError("Truncated tensor name or ndim")
-        try:
-            name = wire_bytes[offset : offset + name_len].decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise MalformedDeltaError("Tensor name is not valid UTF-8") from exc
+        name = wire_bytes[offset : offset + name_len].decode("utf-8")
         offset += name_len
-        if name in tensors:
-            raise MalformedDeltaError(f"Duplicate tensor name {name!r} in CompressedDelta")
 
         (ndim,) = struct.unpack_from("<B", wire_bytes, offset)
         offset += 1
-        if ndim > MAX_NDIM:
-            raise MalformedDeltaError(f"Tensor {name!r} ndim {ndim} exceeds MAX_NDIM ({MAX_NDIM})")
-        shape_bytes = ndim * 4
-        if offset + shape_bytes > total_len:
-            raise MalformedDeltaError(f"Truncated shape for tensor {name!r}")
         shape = struct.unpack_from(f"<{ndim}I", wire_bytes, offset)
-        offset += shape_bytes
+        offset += ndim * 4
 
         numel = 1
         for dim in shape:
-            if dim == 0:
-                raise MalformedDeltaError(f"Zero dimension in shape {shape} for tensor {name!r}")
             numel *= dim
-            if numel > MAX_TENSOR_ELEMENTS:
-                raise MalformedDeltaError(
-                    f"Tensor {name!r} element count exceeds MAX_TENSOR_ELEMENTS ({MAX_TENSOR_ELEMENTS})"
-                )
 
         if codec_id == CODEC_FP16:
             data_bytes = numel * 2
-            if offset + data_bytes > total_len:
-                raise MalformedDeltaError(
-                    f"Truncated FP16 payload for tensor {name!r}: need {data_bytes} bytes"
-                )
             raw_slice = wire_bytes[offset : offset + data_bytes]
             offset += data_bytes
-            # Safe typed deserialization (zero pickle)
             arr = _le_bytes_to_tensor(raw_slice, torch.float16)
-            tensors[name] = arr.to(torch.float32).reshape(shape).clone()
+            tensors[name] = arr.to(torch.float32).reshape(shape).contiguous()
         else:
             num_blocks = math.ceil(numel / block_size)
             scales_len = num_blocks * 4
             quants_len = numel
-            if offset + scales_len + quants_len > total_len:
-                raise MalformedDeltaError(
-                    f"Truncated INT8 payload for tensor {name!r}: need {scales_len + quants_len} bytes"
-                )
             scales_slice = wire_bytes[offset : offset + scales_len]
             offset += scales_len
             quants_slice = wire_bytes[offset : offset + quants_len]
             offset += quants_len
 
             scales = _le_bytes_to_tensor(scales_slice, torch.float32)
-            quants = _le_bytes_to_tensor(quants_slice, torch.int8).to(torch.float32)
-            block_indices = torch.arange(numel, dtype=torch.long) // block_size
-            dequant = (quants * scales[block_indices]).reshape(shape).clone()
-            tensors[name] = dequant
+            quants = _le_bytes_to_tensor(quants_slice, torch.int8)
 
-    if offset != total_len:
-        raise MalformedDeltaError(
-            f"Trailing unparsed bytes in CompressedDelta: {total_len - offset} bytes"
-        )
+            # Blockwise in-place dequantization without per-element int64 index tensors
+            out = torch.empty(numel, dtype=torch.float32)
+            full_blocks = numel // block_size
+            full_elems = full_blocks * block_size
+            if full_blocks > 0:
+                out_blocks = out[:full_elems].view(full_blocks, block_size)
+                out_blocks.copy_(quants[:full_elems].view(full_blocks, block_size))
+                out_blocks.mul_(scales[:full_blocks].unsqueeze(1))
+            if full_elems < numel:
+                tail = out[full_elems:]
+                tail.copy_(quants[full_elems:])
+                tail.mul_(scales[full_blocks])
+            tensors[name] = out.reshape(shape)
 
     return tensors

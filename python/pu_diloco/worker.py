@@ -136,42 +136,33 @@ class DiLoCoWorker:
     def compute_round_update(
         self,
         round_spec: RoundSpec,
-        assigned_slice: bytes,
+        assigned_slice: bytes | None = None,
         *,
         worker_seed: int | None = None,
     ) -> WorkerPreparedRound:
-        """Verify pinned manifests/checkpoint, run H inner steps, compress delta, and commit."""
-        if self.corpus.dataset_manifest_digest != round_spec.dataset_manifest_digest:
-            raise ValidationError(
-                f"Worker {self.worker_id!r} dataset_manifest_digest mismatch: "
-                f"{self.corpus.dataset_manifest_digest} != {round_spec.dataset_manifest_digest}"
-            )
-        if self.corpus.eval_shard_digest != round_spec.eval_shard_digest:
-            raise ValidationError(
-                f"Worker {self.worker_id!r} eval_shard_digest mismatch: "
-                f"{self.corpus.eval_shard_digest} != {round_spec.eval_shard_digest}"
-            )
+        """Verify pinned manifests/assignment/checkpoint, run H inner steps, compress delta, and commit."""
+        assignment = self.corpus.verify_worker_assignment(
+            round_spec,
+            self.worker_id,
+            assigned_slice,
+            worker_seed=worker_seed,
+        )
 
         # Strict BLAKE3-verified parent checkpoint load
         parent_ckpt = self.checkpoint_store.load_checkpoint(round_spec.parent_checkpoint_digest)
-        model_config = ModelConfig.from_dict(parent_ckpt.manifest.model_config)
-
-        seed = (
-            worker_seed
-            if worker_seed is not None
-            else self.corpus.derive_worker_seed(
-                round_id=round_spec.round_id,
-                shard_assignment_seed=round_spec.shard_assignment_seed,
-                worker_id=self.worker_id,
+        if round_spec.round_id <= parent_ckpt.manifest.round_id:
+            raise ValidationError(
+                f"RoundSpec.round_id ({round_spec.round_id}) must be strictly greater than "
+                f"parent checkpoint round_id ({parent_ckpt.manifest.round_id})"
             )
-        )
+        model_config = ModelConfig.from_dict(parent_ckpt.manifest.model_config)
 
         delta, local_loss = run_local_inner_steps(
             round_spec=round_spec,
             parent_weights=parent_ckpt.weights,
             model_config=model_config,
-            shard_bytes=assigned_slice,
-            worker_seed=seed,
+            shard_bytes=assignment.slice_bytes,
+            worker_seed=assignment.worker_seed,
             device=self.device,
         )
 
@@ -189,5 +180,5 @@ class DiLoCoWorker:
             compressed_delta=compressed,
             raw_delta=delta,
             local_loss=local_loss,
-            worker_seed=seed,
+            worker_seed=assignment.worker_seed,
         )

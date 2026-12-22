@@ -16,7 +16,7 @@ from pu_diloco.hash_utils import (
     blake3_hex,
     validate_hex_digest,
 )
-from pu_diloco.spec import ValidationError
+from pu_diloco.spec import RoundSpec, ValidationError
 
 # Public-domain prose passages (classical 18th/19th-century literature & essays,
 # zero copyright restrictions, zero network fetch).
@@ -232,6 +232,18 @@ class DatasetChunk:
     digest: str
 
 
+@dataclass(frozen=True)
+class WorkerAssignment:
+    """Verified deterministic training slice and RNG seed pinned to a worker for a round."""
+
+    worker_id: str
+    round_id: int
+    chunk_ids: tuple[int, ...]
+    slice_bytes: bytes
+    slice_digest: str
+    worker_seed: int
+
+
 class PublicCorpus:
     """Built-in public-domain corpus partitioned into BLAKE3-pinned train chunks & eval shard."""
 
@@ -389,3 +401,86 @@ class PublicCorpus:
         )
         # Positive 63-bit seed compatible with torch.Generator.manual_seed
         return int.from_bytes(digest[:8], "little") & 0x7FFFFFFFFFFFFFFF
+
+    def derive_worker_assignment(
+        self,
+        round_spec: RoundSpec,
+        worker_id: str,
+    ) -> WorkerAssignment:
+        """Derive the exact verified training slice and RNG seed pinned to ``worker_id``."""
+        if self._dataset_manifest_digest != round_spec.dataset_manifest_digest:
+            raise ValidationError(
+                f"Corpus dataset_manifest_digest mismatch: "
+                f"{self._dataset_manifest_digest} != {round_spec.dataset_manifest_digest}"
+            )
+        if self._eval_shard_digest != round_spec.eval_shard_digest:
+            raise ValidationError(
+                f"Corpus eval_shard_digest mismatch: "
+                f"{self._eval_shard_digest} != {round_spec.eval_shard_digest}"
+            )
+        if not round_spec.worker_roster:
+            raise ValidationError(
+                "RoundSpec must pin a non-empty worker_roster to derive verified worker assignments"
+            )
+        if worker_id not in round_spec.worker_roster:
+            raise ValidationError(
+                f"Worker {worker_id!r} is not in pinned RoundSpec.worker_roster"
+            )
+
+        chunk_map = self.assign_disjoint_chunk_ids(
+            round_id=round_spec.round_id,
+            shard_assignment_seed=round_spec.shard_assignment_seed,
+            worker_ids=round_spec.worker_roster,
+        )
+        chunk_ids = chunk_map[worker_id]
+        slice_bytes = b"".join(self._chunks[cid].data for cid in chunk_ids)
+        slice_digest = blake3_hex(slice_bytes)
+        if slice_digest == self._eval_shard_digest or slice_bytes == self._eval_bytes:
+            raise ValidationError("Derived training slice collided with held-out eval shard")
+
+        seed = self.derive_worker_seed(
+            round_id=round_spec.round_id,
+            shard_assignment_seed=round_spec.shard_assignment_seed,
+            worker_id=worker_id,
+        )
+        return WorkerAssignment(
+            worker_id=worker_id,
+            round_id=round_spec.round_id,
+            chunk_ids=chunk_ids,
+            slice_bytes=slice_bytes,
+            slice_digest=slice_digest,
+            worker_seed=seed,
+        )
+
+    def verify_worker_assignment(
+        self,
+        round_spec: RoundSpec,
+        worker_id: str,
+        assigned_slice: bytes | None = None,
+        *,
+        worker_seed: int | None = None,
+    ) -> WorkerAssignment:
+        """Verify caller-supplied slice and seed against the pinned round assignment."""
+        assignment = self.derive_worker_assignment(round_spec, worker_id)
+        if assigned_slice is not None:
+            if not isinstance(assigned_slice, (bytes, bytearray)):
+                raise ValidationError("assigned_slice must be bytes")
+            provided = bytes(assigned_slice)
+            provided_digest = blake3_hex(provided)
+            if provided_digest == round_spec.eval_shard_digest or provided == self._eval_bytes:
+                raise ValidationError(
+                    f"Worker {worker_id!r} was given held-out eval shard instead of training slice"
+                )
+            if provided_digest != assignment.slice_digest or provided != assignment.slice_bytes:
+                raise ValidationError(
+                    f"Worker {worker_id!r} assigned_slice digest mismatch: "
+                    f"{provided_digest} != expected {assignment.slice_digest}"
+                )
+        if worker_seed is not None:
+            if isinstance(worker_seed, bool) or not isinstance(worker_seed, int):
+                raise ValidationError(f"worker_seed must be an integer, got {worker_seed!r}")
+            if worker_seed != assignment.worker_seed:
+                raise ValidationError(
+                    f"Worker {worker_id!r} seed mismatch: {worker_seed} != expected {assignment.worker_seed}"
+                )
+        return assignment

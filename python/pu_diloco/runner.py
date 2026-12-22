@@ -88,7 +88,7 @@ def run_diloco_training(
         val_loss=genesis_val_loss,
     )
 
-    aggregator = ByzantineResilientAggregator(store, cfg, device=device)
+    aggregator = ByzantineResilientAggregator(store, cfg, corpus=data, device=device)
     workers = {
         wid: DiLoCoWorker(wid, store, data, device=device)
         for wid in worker_ids
@@ -99,6 +99,8 @@ def run_diloco_training(
     chain = [current_digest]
     specs: list[RoundSpec] = []
     results: list[RoundResult] = []
+
+    pinned_roster = tuple(sorted(worker_ids))
 
     for round_id in range(1, num_rounds + 1):
         shard_seed = blake3_digest(f"{run_id}:seed:{round_id}".encode("utf-8"))
@@ -113,12 +115,13 @@ def run_diloco_training(
             outer_optimizer_config=dict(outer_cfg),
             eval_shard_digest=data.eval_shard_digest,
             deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+            worker_roster=pinned_roster,
         )
 
         slices = data.assign_disjoint_slices(
             round_id=round_id,
             shard_assignment_seed=shard_seed,
-            worker_ids=worker_ids,
+            worker_ids=pinned_roster,
         )
 
         # Open Phase 1 (commit window)
@@ -139,7 +142,7 @@ def run_diloco_training(
             _, comp_delta = staged[wid]
             aggregator.submit_reveal(round_id, wid, comp_delta)
 
-        result = aggregator.finalize_round(data.eval_bytes)
+        result = aggregator.finalize_round(data.eval_bytes, corpus=data)
         current_digest = result.child_checkpoint_digest
         chain.append(current_digest)
         specs.append(round_spec)

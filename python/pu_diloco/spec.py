@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 from pu_diloco.hash_utils import (
@@ -38,6 +40,10 @@ class DiLoCoError(Exception):
 
 class ValidationError(DiLoCoError):
     """Invalid RoundSpec, configuration, or protocol state transition."""
+
+
+class RoundExpiredError(ValidationError):
+    """Round operation attempted after RoundSpec.deadline_epoch_ms."""
 
 
 class DuplicateRoundError(DiLoCoError):
@@ -89,6 +95,67 @@ class CheckpointIntegrityError(DiLoCoError):
     """Checkpoint failed BLAKE3 digest or manifest integrity verification (S2/INV-2)."""
 
 
+def _require_strict_int(value: Any, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{name} must be an integer, got {value!r}")
+    if min_value is not None and value < min_value:
+        raise ValidationError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
+def _require_finite_float(
+    value: Any,
+    name: str,
+    *,
+    min_value: float | None = None,
+    min_exclusive: bool = False,
+    max_value: float | None = None,
+    max_exclusive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(f"{name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValidationError(f"{name} must be finite, got {value!r}")
+    if min_value is not None:
+        if (fval <= min_value) if min_exclusive else (fval < min_value):
+            op = ">" if min_exclusive else ">="
+            raise ValidationError(f"{name} must be {op} {min_value}, got {fval}")
+    if max_value is not None:
+        if (fval >= max_value) if max_exclusive else (fval > max_value):
+            op = "<" if max_exclusive else "<="
+            raise ValidationError(f"{name} must be {op} {max_value}, got {fval}")
+    return fval
+
+
+def _freeze_config_value(value: Any, path: str) -> Any:
+    """Deep-copy and freeze a JSON-compatible config value, rejecting non-finite numbers."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValidationError(f"{path} must be finite, got {value!r}")
+        return value
+    if isinstance(value, Mapping):
+        frozen: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValidationError(f"{path} keys must be strings, got {k!r}")
+            frozen[k] = _freeze_config_value(v, f"{path}.{k}")
+        return MappingProxyType(frozen)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_config_value(v, f"{path}[{i}]") for i, v in enumerate(value))
+    raise ValidationError(f"{path} has unsupported non-JSON config type {type(value).__name__}")
+
+
+def _thaw_config_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _thaw_config_value(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_config_value(v) for v in value]
+    return value
+
+
 def default_inner_optimizer_config(
     *,
     lr: float = 3e-3,
@@ -118,6 +185,9 @@ def default_outer_optimizer_config(
     compression: str = "fp16",
     min_quorum: int = 3,
     max_val_regression: float = 0.05,
+    audit_sample_count: int = 1,
+    audit_tol: float = 1e-2,
+    audit_min_cosine: float = 0.99,
 ) -> dict[str, Any]:
     return {
         "outer_lr": outer_lr,
@@ -130,12 +200,15 @@ def default_outer_optimizer_config(
         "compression": compression,
         "min_quorum": min_quorum,
         "max_val_regression": max_val_regression,
+        "audit_sample_count": audit_sample_count,
+        "audit_tol": audit_tol,
+        "audit_min_cosine": audit_min_cosine,
     }
 
 
 @dataclass(frozen=True)
 class RoundSpec:
-    """Cryptographically pinned specification for one DiLoCo outer round (INV-6)."""
+    """Cryptographically pinned, deeply immutable specification for one DiLoCo outer round (INV-6)."""
 
     run_id: str
     round_id: int
@@ -143,16 +216,16 @@ class RoundSpec:
     dataset_manifest_digest: str
     shard_assignment_seed: bytes
     inner_steps_H: int
-    inner_optimizer_config: dict[str, Any]
-    outer_optimizer_config: dict[str, Any]
+    inner_optimizer_config: Mapping[str, Any]
+    outer_optimizer_config: Mapping[str, Any]
     eval_shard_digest: str
     deadline_epoch_ms: int
+    worker_roster: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id:
             raise ValidationError("run_id must be a non-empty string")
-        if not isinstance(self.round_id, int) or isinstance(self.round_id, bool) or self.round_id < 1:
-            raise ValidationError(f"round_id must be an integer >= 1, got {self.round_id!r}")
+        _require_strict_int(self.round_id, "round_id", min_value=1)
         try:
             validate_hex_digest(self.parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(self.dataset_manifest_digest, "dataset_manifest_digest")
@@ -161,46 +234,131 @@ class RoundSpec:
             raise ValidationError(str(exc)) from exc
         if not isinstance(self.shard_assignment_seed, (bytes, bytearray)) or len(self.shard_assignment_seed) != 32:
             raise ValidationError("shard_assignment_seed must be exactly 32 bytes")
-        if isinstance(self.shard_assignment_seed, bytearray):
-            object.__setattr__(self, "shard_assignment_seed", bytes(self.shard_assignment_seed))
-        if not isinstance(self.inner_steps_H, int) or isinstance(self.inner_steps_H, bool) or self.inner_steps_H < 1:
-            raise ValidationError(f"inner_steps_H must be >= 1, got {self.inner_steps_H!r}")
-        if not isinstance(self.deadline_epoch_ms, int) or isinstance(self.deadline_epoch_ms, bool) or self.deadline_epoch_ms < 0:
-            raise ValidationError(f"deadline_epoch_ms must be >= 0, got {self.deadline_epoch_ms!r}")
+        object.__setattr__(self, "shard_assignment_seed", bytes(self.shard_assignment_seed))
+        _require_strict_int(self.inner_steps_H, "inner_steps_H", min_value=1)
+        _require_strict_int(self.deadline_epoch_ms, "deadline_epoch_ms", min_value=0)
 
-        if not isinstance(self.inner_optimizer_config, dict):
-            raise ValidationError("inner_optimizer_config must be a dict")
+        if not isinstance(self.worker_roster, (tuple, list)):
+            raise ValidationError("worker_roster must be a tuple or list of worker_id strings")
+        roster_list: list[str] = []
+        for wid in self.worker_roster:
+            if not isinstance(wid, str) or not wid:
+                raise ValidationError(f"worker_roster entries must be non-empty strings, got {wid!r}")
+            roster_list.append(wid)
+        if len(set(roster_list)) != len(roster_list):
+            raise ValidationError("worker_roster must not contain duplicate worker IDs")
+        object.__setattr__(self, "worker_roster", tuple(sorted(roster_list)))
+
+        if not isinstance(self.inner_optimizer_config, Mapping):
+            raise ValidationError("inner_optimizer_config must be a mapping")
+        frozen_inner = _freeze_config_value(self.inner_optimizer_config, "inner_optimizer_config")
         for key in REQUIRED_INNER_KEYS:
-            if key not in self.inner_optimizer_config:
+            if key not in frozen_inner:
                 raise ValidationError(f"inner_optimizer_config missing required key {key!r}")
-        if float(self.inner_optimizer_config["lr"]) <= 0:
-            raise ValidationError("inner lr must be > 0")
-        if int(self.inner_optimizer_config["batch_size"]) < 1:
-            raise ValidationError("batch_size must be >= 1")
-        if int(self.inner_optimizer_config["seq_len"]) < 2:
-            raise ValidationError("seq_len must be >= 2")
+        _require_finite_float(frozen_inner["lr"], "inner_optimizer_config.lr", min_value=0.0, min_exclusive=True)
+        _require_finite_float(frozen_inner["weight_decay"], "inner_optimizer_config.weight_decay", min_value=0.0)
+        _require_finite_float(frozen_inner["clip_norm"], "inner_optimizer_config.clip_norm", min_value=0.0)
+        _require_strict_int(frozen_inner["batch_size"], "inner_optimizer_config.batch_size", min_value=1)
+        _require_strict_int(frozen_inner["seq_len"], "inner_optimizer_config.seq_len", min_value=2)
+        object.__setattr__(self, "inner_optimizer_config", frozen_inner)
 
-        if not isinstance(self.outer_optimizer_config, dict):
-            raise ValidationError("outer_optimizer_config must be a dict")
+        if not isinstance(self.outer_optimizer_config, Mapping):
+            raise ValidationError("outer_optimizer_config must be a mapping")
+        frozen_outer = _freeze_config_value(self.outer_optimizer_config, "outer_optimizer_config")
         for key in REQUIRED_OUTER_KEYS:
-            if key not in self.outer_optimizer_config:
+            if key not in frozen_outer:
                 raise ValidationError(f"outer_optimizer_config missing required key {key!r}")
-        comp = self.outer_optimizer_config["compression"]
-        if comp not in SUPPORTED_COMPRESSIONS:
+        comp = frozen_outer["compression"]
+        if not isinstance(comp, str) or comp not in SUPPORTED_COMPRESSIONS:
             raise ValidationError(f"Unsupported compression {comp!r}; expected one of {SUPPORTED_COMPRESSIONS}")
-        beta = float(self.outer_optimizer_config["trim_beta"])
-        if not (0.0 <= beta < 0.5):
-            raise ValidationError(f"trim_beta must be in [0.0, 0.5), got {beta}")
-        if float(self.outer_optimizer_config["outer_lr"]) <= 0:
-            raise ValidationError("outer_lr must be > 0")
-        mu = float(self.outer_optimizer_config["nesterov_momentum"])
-        if not (0.0 <= mu < 1.0):
-            raise ValidationError(f"nesterov_momentum must be in [0.0, 1.0), got {mu}")
-        low = float(self.outer_optimizer_config["norm_low_mult"])
-        high = float(self.outer_optimizer_config["norm_high_mult"])
-        clip = float(self.outer_optimizer_config["norm_clip_mult"])
-        if low < 0 or high <= low or clip <= 0:
-            raise ValidationError("Invalid norm filter multipliers")
+        beta = _require_finite_float(
+            frozen_outer["trim_beta"],
+            "outer_optimizer_config.trim_beta",
+            min_value=0.0,
+            max_value=0.5,
+            max_exclusive=True,
+        )
+        _require_finite_float(
+            frozen_outer["outer_lr"],
+            "outer_optimizer_config.outer_lr",
+            min_value=0.0,
+            min_exclusive=True,
+        )
+        _require_finite_float(
+            frozen_outer["nesterov_momentum"],
+            "outer_optimizer_config.nesterov_momentum",
+            min_value=0.0,
+            max_value=1.0,
+            max_exclusive=True,
+        )
+        low = _require_finite_float(
+            frozen_outer["norm_low_mult"],
+            "outer_optimizer_config.norm_low_mult",
+            min_value=0.0,
+        )
+        high = _require_finite_float(
+            frozen_outer["norm_high_mult"],
+            "outer_optimizer_config.norm_high_mult",
+            min_value=low,
+            min_exclusive=True,
+        )
+        _require_finite_float(
+            frozen_outer["norm_clip_mult"],
+            "outer_optimizer_config.norm_clip_mult",
+            min_value=0.0,
+            min_exclusive=True,
+        )
+        _require_finite_float(
+            frozen_outer["min_cosine"],
+            "outer_optimizer_config.min_cosine",
+            min_value=-1.0,
+            max_value=1.0,
+        )
+        min_quorum = _require_strict_int(
+            frozen_outer.get("min_quorum", 3),
+            "outer_optimizer_config.min_quorum",
+            min_value=1,
+        )
+        if min_quorum <= 2 * math.floor(beta * min_quorum):
+            raise ValidationError(
+                f"min_quorum ({min_quorum}) must exceed 2 * floor(trim_beta * min_quorum) for trim_beta={beta}"
+            )
+        _require_finite_float(
+            frozen_outer.get("max_val_regression", 0.05),
+            "outer_optimizer_config.max_val_regression",
+            min_value=0.0,
+        )
+        _require_strict_int(
+            frozen_outer.get("audit_sample_count", 1),
+            "outer_optimizer_config.audit_sample_count",
+            min_value=1,
+        )
+        _require_finite_float(
+            frozen_outer.get("audit_tol", 1e-2),
+            "outer_optimizer_config.audit_tol",
+            min_value=0.0,
+        )
+        _require_finite_float(
+            frozen_outer.get("audit_min_cosine", 0.99),
+            "outer_optimizer_config.audit_min_cosine",
+            min_value=-1.0,
+            max_value=1.0,
+        )
+        if "max_participants" in frozen_outer:
+            _require_strict_int(
+                frozen_outer["max_participants"],
+                "outer_optimizer_config.max_participants",
+                min_value=min_quorum,
+            )
+        if "max_round_bytes" in frozen_outer:
+            _require_strict_int(
+                frozen_outer["max_round_bytes"],
+                "outer_optimizer_config.max_round_bytes",
+                min_value=1,
+            )
+        if high <= low:  # defensive
+            raise ValidationError("norm_high_mult must be > norm_low_mult")
+        object.__setattr__(self, "outer_optimizer_config", frozen_outer)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,10 +368,11 @@ class RoundSpec:
             "dataset_manifest_digest": self.dataset_manifest_digest,
             "shard_assignment_seed": self.shard_assignment_seed.hex(),
             "inner_steps_H": self.inner_steps_H,
-            "inner_optimizer_config": dict(self.inner_optimizer_config),
-            "outer_optimizer_config": dict(self.outer_optimizer_config),
+            "inner_optimizer_config": _thaw_config_value(self.inner_optimizer_config),
+            "outer_optimizer_config": _thaw_config_value(self.outer_optimizer_config),
             "eval_shard_digest": self.eval_shard_digest,
             "deadline_epoch_ms": self.deadline_epoch_ms,
+            "worker_roster": list(self.worker_roster),
         }
 
     def to_canonical_bytes(self) -> bytes:
@@ -230,6 +389,23 @@ class RoundSpec:
             seed_bytes = bytes.fromhex(seed_hex)
         except ValueError as exc:
             raise ValidationError("shard_assignment_seed is not valid hex") from exc
+        required = (
+            "run_id",
+            "round_id",
+            "parent_checkpoint_digest",
+            "dataset_manifest_digest",
+            "inner_steps_H",
+            "inner_optimizer_config",
+            "outer_optimizer_config",
+            "eval_shard_digest",
+            "deadline_epoch_ms",
+        )
+        for key in required:
+            if key not in data:
+                raise ValidationError(f"RoundSpec missing required field {key!r}")
+        roster_raw = data.get("worker_roster", ())
+        if not isinstance(roster_raw, (list, tuple)):
+            raise ValidationError("worker_roster must be a list of strings")
         return cls(
             run_id=data["run_id"],
             round_id=data["round_id"],
@@ -237,10 +413,11 @@ class RoundSpec:
             dataset_manifest_digest=data["dataset_manifest_digest"],
             shard_assignment_seed=seed_bytes,
             inner_steps_H=data["inner_steps_H"],
-            inner_optimizer_config=dict(data["inner_optimizer_config"]),
-            outer_optimizer_config=dict(data["outer_optimizer_config"]),
+            inner_optimizer_config=data["inner_optimizer_config"],
+            outer_optimizer_config=data["outer_optimizer_config"],
             eval_shard_digest=data["eval_shard_digest"],
             deadline_epoch_ms=data["deadline_epoch_ms"],
+            worker_roster=tuple(roster_raw),
         )
 
     @classmethod
@@ -252,15 +429,16 @@ class RoundSpec:
         return cls.from_dict(obj)
 
     def hyperparams_hash(self) -> bytes:
-        """32-byte BLAKE3 hash over all round hyperparameters and pinned eval/seed config."""
+        """32-byte BLAKE3 hash over all round hyperparameters, roster, and pinned eval/seed config."""
         payload = canonical_json_bytes(
             {
                 "run_id": self.run_id,
                 "shard_assignment_seed": self.shard_assignment_seed.hex(),
                 "inner_steps_H": self.inner_steps_H,
-                "inner_optimizer_config": self.inner_optimizer_config,
-                "outer_optimizer_config": self.outer_optimizer_config,
+                "inner_optimizer_config": _thaw_config_value(self.inner_optimizer_config),
+                "outer_optimizer_config": _thaw_config_value(self.outer_optimizer_config),
                 "eval_shard_digest": self.eval_shard_digest,
+                "worker_roster": list(self.worker_roster),
             }
         )
         return blake3_digest(payload)
@@ -298,7 +476,11 @@ class Commitment:
             raise ValidationError(f"Invalid round_id in Commitment: {self.round_id!r}")
         if not isinstance(self.worker_id, str) or not self.worker_id:
             raise ValidationError("worker_id in Commitment must be non-empty")
-        if not isinstance(self.local_loss, (int, float)) or not math.isfinite(float(self.local_loss)):
+        if (
+            isinstance(self.local_loss, bool)
+            or not isinstance(self.local_loss, (int, float))
+            or not math.isfinite(float(self.local_loss))
+        ):
             raise ValidationError(f"local_loss in Commitment must be finite, got {self.local_loss!r}")
         try:
             validate_hex_digest(self.compressed_delta_digest, "compressed_delta_digest")
@@ -349,6 +531,7 @@ class RoundResult:
     child_val_loss: float
     accepted_workers: tuple[str, ...]
     rejected_workers: dict[str, str] = field(default_factory=dict)
+    audited_workers: tuple[str, ...] = ()
     median_norm: float = 0.0
     aggregated_norm: float = 0.0
     compressed_bytes_received: int = 0

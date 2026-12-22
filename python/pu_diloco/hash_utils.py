@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+from collections.abc import Mapping
 from typing import Any
 
 try:
@@ -47,6 +48,8 @@ LINEAGE_DOMAIN = b"pu-lineage-v1"
 COMMIT_DOMAIN = b"pu-diloco-commit-v1"
 SHARD_ASSIGN_DOMAIN = b"pu-shard-assign-v1"
 WORKER_SEED_DOMAIN = b"pu-worker-seed-v1"
+AUDIT_SELECT_DOMAIN = b"pu-audit-select-v1"
+AUDIT_RANK_DOMAIN = b"pu-audit-rank-v1"
 
 
 def _rotr32(x: int, n: int) -> int:
@@ -281,10 +284,18 @@ def validate_hex_digest(digest: str, name: str = "digest") -> bytes:
     return raw
 
 
+def _to_plain_json_obj(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {str(k): _to_plain_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain_json_obj(v) for v in obj]
+    return obj
+
+
 def canonical_json_bytes(obj: Any) -> bytes:
     """Deterministically serialize a JSON-compatible object to UTF-8 bytes."""
     return json.dumps(
-        obj,
+        _to_plain_json_obj(obj),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,

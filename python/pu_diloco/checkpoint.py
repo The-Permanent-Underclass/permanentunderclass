@@ -42,6 +42,19 @@ FALLBACK_MAGIC = b"PUTS"
 FALLBACK_VERSION = 1
 
 
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _serialize_tensors_fallback(state: dict[str, torch.Tensor]) -> bytes:
     """Deterministic zero-pickle canonical FP32 binary tensor encoding."""
     names = sorted(state.keys())
@@ -139,12 +152,31 @@ def compute_checkpoint_digest(
     weights_bytes: bytes,
     outer_state_bytes: bytes,
     model_config: ModelConfig,
+    *,
+    round_id: int = 0,
+    parent_checkpoint_digest: str = GENESIS_DIGEST,
+    lineage_hash: str = GENESIS_DIGEST,
 ) -> str:
-    """Compute content-addressed 32-byte BLAKE3 checkpoint digest."""
+    """Compute content-addressed 32-byte BLAKE3 checkpoint digest bound to lineage identity."""
+    if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
+        raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
+    try:
+        parent_bytes = validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
+        lineage_bytes = validate_hex_digest(lineage_hash, "lineage_hash")
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     w_hash = blake3_digest(weights_bytes)
     o_hash = blake3_digest(outer_state_bytes)
     cfg_hash = blake3_digest(canonical_json_bytes(model_config.to_dict()))
-    return blake3_hex(CHECKPOINT_DOMAIN + w_hash + o_hash + cfg_hash)
+    return blake3_hex(
+        CHECKPOINT_DOMAIN
+        + w_hash
+        + o_hash
+        + cfg_hash
+        + struct.pack("<Q", round_id)
+        + parent_bytes
+        + lineage_bytes
+    )
 
 
 @dataclass(frozen=True)
@@ -187,6 +219,44 @@ class CheckpointManifest:
 
 
 @dataclass(frozen=True)
+class LineageEdge:
+    """Immutable persisted lineage edge binding (parent, round_id) -> child checkpoint."""
+
+    format_version: int
+    parent_checkpoint_digest: str
+    round_id: int
+    child_checkpoint_digest: str
+    lineage_hash: str
+    spec_digest: str
+    val_loss: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LineageEdge:
+        try:
+            edge = cls(
+                format_version=int(data["format_version"]),
+                parent_checkpoint_digest=str(data["parent_checkpoint_digest"]),
+                round_id=int(data["round_id"]),
+                child_checkpoint_digest=str(data["child_checkpoint_digest"]),
+                lineage_hash=str(data["lineage_hash"]),
+                spec_digest=str(data["spec_digest"]),
+                val_loss=float(data["val_loss"]),
+            )
+            validate_hex_digest(edge.parent_checkpoint_digest, "parent_checkpoint_digest")
+            validate_hex_digest(edge.child_checkpoint_digest, "child_checkpoint_digest")
+            validate_hex_digest(edge.lineage_hash, "lineage_hash")
+            validate_hex_digest(edge.spec_digest, "spec_digest")
+            if edge.round_id < 1 or not math.isfinite(edge.val_loss):
+                raise ValueError("Invalid round_id or non-finite val_loss in LineageEdge")
+            return edge
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CheckpointIntegrityError(f"Malformed lineage edge: {exc}") from exc
+
+
+@dataclass(frozen=True)
 class CheckpointRecord:
     """Loaded and BLAKE3-verified checkpoint tensors and manifest."""
 
@@ -203,12 +273,14 @@ def _write_and_fsync(path: Path, data: bytes) -> None:
 
 
 class CheckpointStore:
-    """Immutable, atomic, BLAKE3 content-addressed checkpoint directory store."""
+    """Immutable, atomic, BLAKE3 content-addressed checkpoint and lineage edge store."""
 
     def __init__(self, root_dir: str | Path) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.checkpoints_dir = self.root_dir / "checkpoints"
+        self.edges_dir = self.root_dir / "edges"
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        self.edges_dir.mkdir(parents=True, exist_ok=True)
 
     def checkpoint_path(self, digest: str) -> Path:
         try:
@@ -217,10 +289,19 @@ class CheckpointStore:
             raise CheckpointIntegrityError(str(exc)) from exc
         return self.checkpoints_dir / digest
 
+    def edge_path(self, parent_checkpoint_digest: str, round_id: int) -> Path:
+        try:
+            validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
+        except ValueError as exc:
+            raise CheckpointIntegrityError(str(exc)) from exc
+        if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 1:
+            raise CheckpointIntegrityError(f"Invalid round_id for lineage edge: {round_id!r}")
+        return self.edges_dir / f"{parent_checkpoint_digest}_r{round_id}.json"
+
     def exists(self, digest: str) -> bool:
         return (self.checkpoint_path(digest) / "manifest.json").is_file()
 
-    def save_checkpoint(
+    def stage_checkpoint(
         self,
         *,
         weights: dict[str, torch.Tensor],
@@ -230,11 +311,13 @@ class CheckpointStore:
         parent_checkpoint_digest: str,
         lineage_hash: str,
         val_loss: float,
-    ) -> CheckpointManifest:
-        """Atomically persist an immutable BLAKE3-addressed checkpoint."""
+    ) -> tuple[CheckpointManifest, Path]:
+        """Serialize and fsync a candidate checkpoint into a hidden staging directory."""
         if not weights:
             raise ValidationError("weights state dict cannot be empty")
-        if not math.isfinite(val_loss):
+        if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
+            raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
+        if isinstance(val_loss, bool) or not isinstance(val_loss, (int, float)) or not math.isfinite(float(val_loss)):
             raise ValidationError(f"val_loss must be finite, got {val_loss!r}")
         try:
             validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
@@ -244,7 +327,18 @@ class CheckpointStore:
 
         weights_bytes, weights_fmt = serialize_tensors(weights)
         outer_bytes, outer_fmt = serialize_tensors(outer_state or {})
-        child_digest = compute_checkpoint_digest(weights_bytes, outer_bytes, model_config)
+        child_digest = compute_checkpoint_digest(
+            weights_bytes,
+            outer_bytes,
+            model_config,
+            round_id=round_id,
+            parent_checkpoint_digest=parent_checkpoint_digest,
+            lineage_hash=lineage_hash,
+        )
+        if round_id >= 1 and child_digest == parent_checkpoint_digest:
+            raise CheckpointIntegrityError(
+                f"Invalid self-referential checkpoint digest {child_digest} for round {round_id}"
+            )
 
         manifest = CheckpointManifest(
             format_version=1,
@@ -260,7 +354,6 @@ class CheckpointStore:
             val_loss=float(val_loss),
         )
 
-        target_dir = self.checkpoint_path(child_digest)
         tmp_dir = self.checkpoints_dir / f".tmp-{child_digest[:16]}-{os.getpid()}-{secrets.token_hex(6)}"
         tmp_dir.mkdir(parents=True, exist_ok=False)
         try:
@@ -272,18 +365,176 @@ class CheckpointStore:
                 )
                 _write_and_fsync(tmp_dir / o_filename, outer_bytes)
             _write_and_fsync(tmp_dir / "manifest.json", canonical_json_bytes(manifest.to_dict()))
+            _fsync_dir(tmp_dir)
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        return manifest, tmp_dir
 
+    def publish_staged_checkpoint(
+        self,
+        manifest: CheckpointManifest,
+        tmp_dir: Path,
+    ) -> bool:
+        """Atomically move a staged checkpoint into place, rejecting any conflicting existing manifest.
+
+        Returns True if a new checkpoint directory was created, False if an identical
+        checkpoint already existed.
+        """
+        target_dir = self.checkpoint_path(manifest.child_checkpoint_digest)
+        try:
             if target_dir.exists():
-                # Content-addressed immutability: verify existing directory before discarding temp
-                self.load_checkpoint(child_digest)
+                existing = self.load_checkpoint(manifest.child_checkpoint_digest)
+                if existing.manifest != manifest:
+                    raise CheckpointIntegrityError(
+                        f"Conflicting checkpoint metadata for existing digest "
+                        f"{manifest.child_checkpoint_digest}: "
+                        f"existing(round_id={existing.manifest.round_id}, "
+                        f"parent={existing.manifest.parent_checkpoint_digest}, "
+                        f"lineage={existing.manifest.lineage_hash}) != "
+                        f"new(round_id={manifest.round_id}, "
+                        f"parent={manifest.parent_checkpoint_digest}, "
+                        f"lineage={manifest.lineage_hash})"
+                    )
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-            else:
-                os.rename(tmp_dir, target_dir)
+                return False
+            os.rename(tmp_dir, target_dir)
+            _fsync_dir(self.checkpoints_dir)
+            return True
         except Exception:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
 
+    def save_checkpoint(
+        self,
+        *,
+        weights: dict[str, torch.Tensor],
+        outer_state: dict[str, torch.Tensor] | None,
+        model_config: ModelConfig,
+        round_id: int,
+        parent_checkpoint_digest: str,
+        lineage_hash: str,
+        val_loss: float,
+    ) -> CheckpointManifest:
+        """Atomically persist an immutable BLAKE3-addressed checkpoint."""
+        manifest, tmp_dir = self.stage_checkpoint(
+            weights=weights,
+            outer_state=outer_state,
+            model_config=model_config,
+            round_id=round_id,
+            parent_checkpoint_digest=parent_checkpoint_digest,
+            lineage_hash=lineage_hash,
+            val_loss=val_loss,
+        )
+        self.publish_staged_checkpoint(manifest, tmp_dir)
         return manifest
+
+    def save_lineage_edge(self, edge: LineageEdge) -> bool:
+        """Persist an immutable lineage edge, rejecting any conflicting existing edge.
+
+        Returns True if a new edge file was created, False if an identical edge existed.
+        """
+        target = self.edge_path(edge.parent_checkpoint_digest, edge.round_id)
+        if target.exists():
+            existing = self.load_lineage_edge(edge.parent_checkpoint_digest, edge.round_id)
+            if existing != edge:
+                raise CheckpointIntegrityError(
+                    f"Conflicting lineage edge for ({edge.parent_checkpoint_digest[:12]}..., "
+                    f"round_id={edge.round_id}): existing child={existing.child_checkpoint_digest}, "
+                    f"new child={edge.child_checkpoint_digest}"
+                )
+            return False
+        tmp_path = self.edges_dir / f".tmp-edge-{os.getpid()}-{secrets.token_hex(6)}.json"
+        try:
+            _write_and_fsync(tmp_path, canonical_json_bytes(edge.to_dict()))
+            try:
+                os.link(tmp_path, target)
+            except FileExistsError:
+                existing = self.load_lineage_edge(edge.parent_checkpoint_digest, edge.round_id)
+                if existing != edge:
+                    raise CheckpointIntegrityError(
+                        f"Conflicting lineage edge for ({edge.parent_checkpoint_digest[:12]}..., "
+                        f"round_id={edge.round_id})"
+                    )
+                return False
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+            _fsync_dir(self.edges_dir)
+            return True
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def load_lineage_edge(self, parent_checkpoint_digest: str, round_id: int) -> LineageEdge:
+        path = self.edge_path(parent_checkpoint_digest, round_id)
+        if not path.is_file():
+            raise CheckpointIntegrityError(
+                f"Lineage edge ({parent_checkpoint_digest}, round_id={round_id}) not found"
+            )
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CheckpointIntegrityError(f"Corrupted lineage edge {path.name}: {exc}") from exc
+        edge = LineageEdge.from_dict(data)
+        if edge.parent_checkpoint_digest != parent_checkpoint_digest or edge.round_id != round_id:
+            raise CheckpointIntegrityError(
+                f"Lineage edge file {path.name} contents do not match its key"
+            )
+        return edge
+
+    def verify_persisted_edge(
+        self,
+        parent_checkpoint_digest: str,
+        round_id: int,
+        child_checkpoint_digest: str,
+        round_spec: RoundSpec,
+    ) -> LineageEdge:
+        """Reload and strictly verify persisted parent, child, and lineage edge from disk."""
+        if round_spec.parent_checkpoint_digest != parent_checkpoint_digest:
+            raise CheckpointIntegrityError("RoundSpec parent_checkpoint_digest mismatch")
+        if round_spec.round_id != round_id:
+            raise CheckpointIntegrityError("RoundSpec round_id mismatch")
+        if child_checkpoint_digest == parent_checkpoint_digest:
+            raise CheckpointIntegrityError("Child checkpoint digest cannot equal parent checkpoint digest")
+
+        parent = self.load_checkpoint(parent_checkpoint_digest)
+        child = self.load_checkpoint(child_checkpoint_digest)
+        edge = self.load_lineage_edge(parent_checkpoint_digest, round_id)
+
+        if round_id <= parent.manifest.round_id:
+            raise CheckpointIntegrityError(
+                f"Non-increasing round_id {round_id} <= parent round_id {parent.manifest.round_id}"
+            )
+        expected_lineage = round_spec.lineage_hash()
+        expected_spec_digest = round_spec.spec_digest()
+        if edge.child_checkpoint_digest != child_checkpoint_digest:
+            raise CheckpointIntegrityError(
+                f"Persisted edge child {edge.child_checkpoint_digest} != {child_checkpoint_digest}"
+            )
+        if edge.lineage_hash != expected_lineage:
+            raise CheckpointIntegrityError(
+                f"Persisted edge lineage_hash {edge.lineage_hash} != {expected_lineage}"
+            )
+        if edge.spec_digest != expected_spec_digest:
+            raise CheckpointIntegrityError(
+                f"Persisted edge spec_digest {edge.spec_digest} != {expected_spec_digest}"
+            )
+        if child.manifest.parent_checkpoint_digest != parent_checkpoint_digest:
+            raise CheckpointIntegrityError(
+                f"Persisted child parent {child.manifest.parent_checkpoint_digest} != {parent_checkpoint_digest}"
+            )
+        if child.manifest.round_id != round_id:
+            raise CheckpointIntegrityError(
+                f"Persisted child round_id {child.manifest.round_id} != {round_id}"
+            )
+        if child.manifest.lineage_hash != expected_lineage:
+            raise CheckpointIntegrityError(
+                f"Persisted child lineage_hash {child.manifest.lineage_hash} != {expected_lineage}"
+            )
+        if child.manifest.model_config != parent.manifest.model_config:
+            raise CheckpointIntegrityError("Persisted child model_config differs from parent")
+        return edge
 
     def save_genesis(
         self,
@@ -349,7 +600,14 @@ class CheckpointStore:
             )
 
         cfg = ModelConfig.from_dict(manifest.model_config)
-        recomputed = compute_checkpoint_digest(weights_bytes, outer_bytes, cfg)
+        recomputed = compute_checkpoint_digest(
+            weights_bytes,
+            outer_bytes,
+            cfg,
+            round_id=manifest.round_id,
+            parent_checkpoint_digest=manifest.parent_checkpoint_digest,
+            lineage_hash=manifest.lineage_hash,
+        )
         if recomputed != digest:
             raise CheckpointIntegrityError(
                 f"Recomputed checkpoint digest {recomputed} != expected {digest}"
@@ -374,13 +632,22 @@ class CheckpointStore:
         if genesis.manifest.round_id != 0 or genesis.manifest.parent_checkpoint_digest != GENESIS_DIGEST:
             raise CheckpointIntegrityError("Genesis checkpoint must have round_id=0 and zero parent")
 
+        prev_round_id = genesis.manifest.round_id
         for idx, spec in enumerate(round_specs, start=1):
             parent_digest = checkpoint_digests[idx - 1]
             child_digest = checkpoint_digests[idx]
+            if child_digest == parent_digest:
+                raise CheckpointIntegrityError(
+                    f"Round {spec.round_id} child digest equals parent digest {parent_digest}"
+                )
             if spec.parent_checkpoint_digest != parent_digest:
                 raise CheckpointIntegrityError(
                     f"Round {spec.round_id} spec parent {spec.parent_checkpoint_digest} "
                     f"!= chain parent {parent_digest}"
+                )
+            if spec.round_id <= prev_round_id:
+                raise CheckpointIntegrityError(
+                    f"Non-increasing round_id {spec.round_id} <= {prev_round_id}"
                 )
             child = self.load_checkpoint(child_digest)
             if child.manifest.parent_checkpoint_digest != parent_digest:
@@ -398,4 +665,7 @@ class CheckpointStore:
                     f"Checkpoint {child_digest} lineage_hash mismatch: "
                     f"{child.manifest.lineage_hash} != {expected_lineage}"
                 )
+            if self.edge_path(parent_digest, spec.round_id).is_file():
+                self.verify_persisted_edge(parent_digest, spec.round_id, child_digest, spec)
+            prev_round_id = child.manifest.round_id
         return True
