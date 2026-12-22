@@ -233,6 +233,31 @@ fn s2_missing_required_tensor_fails_even_with_recomputed_hash() {
     );
     let stage_err = verify_stage_range(&manifest_path, stage_range).unwrap_err();
     assert!(matches!(stage_err, ShardError::TensorListMismatch { .. }));
+
+    // Case C: pad the reduced JSON header with legal whitespace to restore
+    // the original file size. Only the authenticated inventory reveals the omission.
+    let mut padded = fs::read(&shard_path).unwrap();
+    let header_len = u64::from_le_bytes(padded[..8].try_into().unwrap()) as usize;
+    let padding = raw.len() - padded.len();
+    padded.splice(
+        8 + header_len..8 + header_len,
+        std::iter::repeat_n(b' ', padding),
+    );
+    padded[..8].copy_from_slice(&((header_len + padding) as u64).to_le_bytes());
+    fs::write(&shard_path, padded).unwrap();
+    rehash_tampered_shard_in_manifest(&store_dir, &mut manifest, shard_idx);
+    manifest.validate().unwrap();
+    let missing = hdr.tensors.keys().next().unwrap();
+    for err in [
+        verify_manifest_file(&manifest_path).unwrap_err(),
+        verify_stage_range(&manifest_path, stage_range).unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, ShardError::TensorListMismatch { shard_id, details }
+            if shard_id == manifest.shards[shard_idx].shard_id
+            && details == format!("missing required tensor '{missing}'"))
+        );
+    }
 }
 
 #[test]

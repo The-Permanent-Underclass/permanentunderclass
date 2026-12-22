@@ -483,6 +483,53 @@ fn llama_gqa_cache_reservation_is_bound_to_both_projection_widths() {
 }
 
 #[test]
+fn mla_declaration_cannot_hide_separate_llama_kv_projections() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cfg = json!({
+        "model_type": "llama", "num_hidden_layers": 1, "hidden_size": 16,
+        "vocab_size": 32, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 4, "torch_dtype": "float16"
+    });
+    let weights = [
+        ("model.layers.0.self_attn.k_proj.weight", 8, 16),
+        ("model.layers.0.self_attn.v_proj.weight", 8, 16),
+    ];
+    let mut mixed = cfg.clone();
+    mixed["kv_lora_rank"] = json!(1);
+    mixed["qk_rope_head_dim"] = json!(1);
+    for matrices in [&weights[..], &weights[..1], &weights[1..]] {
+        let options = fp16_input(root, &mixed, matrices);
+        assert!(
+            matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+            if msg.contains("separate K/V projections"))
+        );
+        reject_split_cli(&options);
+        assert!(!options.output_dir.exists());
+    }
+
+    let options = fp16_input(root, &cfg, &weights);
+    let mut forged = split_model(&options).unwrap();
+    let range = options.ranges[0];
+    assert_eq!(forged.stage_state_bytes(range, 4096).unwrap(), 131_072);
+    verify_cli(&options.output_dir.join("manifest.json"), true);
+    // Change only the cache tuple, leaving all descriptors and digests intact.
+    forged.has_mla = true;
+    forged.kv_lora_rank = Some(1);
+    forged.qk_rope_head_dim = Some(1);
+    forged.kv_bytes_per_token_per_layer = 4;
+    let sizing_error = forged.stage_state_bytes(range, 4096).unwrap_err();
+    for err in rejection_errors(&options, &forged)
+        .into_iter()
+        .chain([sizing_error])
+    {
+        assert!(matches!(err, ShardError::ManifestValidation(msg)
+            if msg.contains("separate K/V projections")));
+    }
+    verify_cli(&options.output_dir.join("changed.json"), false);
+}
+
+#[test]
 fn mla_projection_resolves_omitted_width_and_binds_verified_capacity() {
     let dir = tempdir().unwrap();
     let root = dir.path();

@@ -640,67 +640,21 @@ impl PlannedShard {
 }
 
 struct StagedArtifact {
-    in_shards_dir: bool,
     staged: StagedFile,
     final_name: String,
 }
 
-/// RAII guard that removes every staged `.part` file in the private staging directory,
-/// rolls back any final files published during a failed split run, and removes the private
-/// staging directory itself so pre-existing stores remain untouched (`INV-2`, `INV-7`).
-struct SplitRollbackGuard<'a> {
+/// Private staging cleanup. Each public link has a separate inode-bound guard.
+struct StageCleanup<'a> {
     output_dir: &'a CheckedDir,
-    shards_dir: &'a CheckedDir,
     stage: &'a PrivateStagingDir,
-    staged_parts: Vec<String>,
-    published_finals: Vec<(bool, String)>,
-    committed: bool,
+    parts: Vec<String>,
 }
 
-impl<'a> SplitRollbackGuard<'a> {
-    fn new(
-        output_dir: &'a CheckedDir,
-        shards_dir: &'a CheckedDir,
-        stage: &'a PrivateStagingDir,
-    ) -> Self {
-        Self {
-            output_dir,
-            shards_dir,
-            stage,
-            staged_parts: Vec::new(),
-            published_finals: Vec::new(),
-            committed: false,
-        }
-    }
-
-    fn track_part(&mut self, part_name: String) {
-        self.staged_parts.push(part_name);
-    }
-
-    fn track_published(&mut self, in_shards_dir: bool, final_name: String) {
-        self.published_finals.push((in_shards_dir, final_name));
-    }
-
-    fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for SplitRollbackGuard<'_> {
+impl Drop for StageCleanup<'_> {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        for part_name in &self.staged_parts {
+        for part_name in &self.parts {
             let _ = self.stage.dir.unlink_name(part_name);
-        }
-        for (in_shards_dir, final_name) in &self.published_finals {
-            let dir = if *in_shards_dir {
-                self.shards_dir
-            } else {
-                self.output_dir
-            };
-            let _ = dir.unlink_name(final_name);
         }
         let _ = self.output_dir.remove_empty_subdir(&self.stage.dir_name);
     }
@@ -752,40 +706,36 @@ impl Write for BoundedManifestWriter<'_> {
 /// Split a Hugging Face `safetensors` model directory into immutable layer-range and
 /// shared-boundary shards indexed by a deterministic chunked BLAKE3 Merkle manifest (`INV-2`, `S2`).
 pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
-    split_model_with_limits(
-        options,
-        MAX_MANIFEST_JSON_BYTES,
-        MAX_CUMULATIVE_DESCRIPTOR_BYTES,
-        |_| Ok(()),
-    )
+    split_model_internal(options, MAX_MANIFEST_JSON_BYTES, |_, _| Ok(()))
 }
 
-#[cfg(test)]
-pub(crate) fn split_model_internal<F>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitPhase {
+    BeforeFreeze,
+    VerificationRead,
+    BeforePublish,
+    BeforeCommit,
+}
+
+fn split_model_internal(
     options: &SplitOptions,
     max_manifest_bytes: u64,
-    before_publish_hook: F,
-) -> Result<ModelManifest>
-where
-    F: FnOnce(&Path) -> Result<()>,
-{
+    hook: impl FnMut(SplitPhase, &Path) -> Result<()>,
+) -> Result<ModelManifest> {
     split_model_with_limits(
         options,
         max_manifest_bytes,
         MAX_CUMULATIVE_DESCRIPTOR_BYTES,
-        before_publish_hook,
+        hook,
     )
 }
 
-pub(crate) fn split_model_with_limits<F>(
+fn split_model_with_limits(
     options: &SplitOptions,
     max_manifest_bytes: u64,
     max_descriptor_bytes: u64,
-    before_publish_hook: F,
-) -> Result<ModelManifest>
-where
-    F: FnOnce(&Path) -> Result<()>,
-{
+    mut hook: impl FnMut(SplitPhase, &Path) -> Result<()>,
+) -> Result<ModelManifest> {
     validate_chunk_size(options.chunk_size)?;
     // Check existing ancestors of output_dir for symlinks BEFORE doing any work or creating dirs.
     CheckedDir::check_existing_ancestors_no_symlink(&options.output_dir)?;
@@ -1157,13 +1107,17 @@ where
 
     // Isolate all staged shards, indices, and manifest inside a private `0o700` staging directory.
     let stage = output_dir.create_private_staging_dir("pu-stage")?;
-    let mut rollback = SplitRollbackGuard::new(&output_dir, &shards_dir, &stage);
+    let mut cleanup = StageCleanup {
+        output_dir: &output_dir,
+        stage: &stage,
+        parts: Vec::new(),
+    };
     let mut staged_to_publish = Vec::with_capacity(planned.len() * 2);
     let mut shard_entries = Vec::with_capacity(planned.len());
     let mut shared_summary = SharedTensorsSummary::default();
 
     // Phase 1: Stream every shard + `chunks.idx` directly into private staged `O_RDWR` files
-    // with O(log N) memory, verify directly on the open descriptors, and pin verified inodes.
+    // with O(log N) memory, pin the inodes and verify directly on the open descriptors.
     for plan in planned {
         let shard_file_name = format!("{}.safetensors", plan.shard_id);
         let idx_file_name = format!("{}.chunks.idx", plan.shard_id);
@@ -1225,10 +1179,10 @@ where
         let chunk_size = options.chunk_size;
 
         let mut shard_staged = stage.dir.create_exclusive_staged(&shard_file_name, true)?;
-        rollback.track_part(shard_staged.part_name.clone());
+        cleanup.parts.push(shard_staged.part_name.clone());
 
         let mut idx_staged = stage.dir.create_exclusive_staged(&idx_file_name, true)?;
-        rollback.track_part(idx_staged.part_name.clone());
+        cleanup.parts.push(idx_staged.part_name.clone());
 
         let (total_bytes, n_chunks, chunk_root) = {
             let shard_buf = BufWriter::with_capacity(STAGE_IO_BUF_BYTES, &mut shard_staged.file);
@@ -1283,14 +1237,10 @@ where
             )));
         }
 
-        shard_staged
-            .file
-            .sync_all()
-            .map_err(|e| ShardError::io(&shard_staged.path, e))?;
-        idx_staged
-            .file
-            .sync_all()
-            .map_err(|e| ShardError::io(&idx_staged.path, e))?;
+        hook(SplitPhase::BeforeFreeze, &shard_staged.path)?;
+        hook(SplitPhase::BeforeFreeze, &idx_staged.path)?;
+        shard_staged.freeze(&stage.dir)?;
+        idx_staged.freeze(&stage.dir)?;
 
         let shard_entry = ShardEntry {
             shard_id: plan.shard_id,
@@ -1304,8 +1254,8 @@ where
             expected_tensors,
         };
 
-        // Verify BOTH staged files directly on their open descriptors in bounded streaming passes
-        // (O(1) buffers + O(log N) Merkle frontier), then lock and pin both verified inodes (`R14`).
+        // Both snapshots must survive the entire paired verification, including
+        // reads of chunks that will not be revisited by the header pass.
         verify_open_shard_files(
             &mut shard_staged.file,
             &shard_staged.path,
@@ -1313,18 +1263,19 @@ where
             &idx_staged.path,
             &shard_entry,
             chunk_size,
-            false,
+            || {
+                hook(SplitPhase::VerificationRead, &shard_staged.path)?;
+                hook(SplitPhase::VerificationRead, &idx_staged.path)
+            },
         )?;
-        shard_staged.pin_verified(&stage.dir)?;
-        idx_staged.pin_verified(&stage.dir)?;
+        shard_staged.check_frozen()?;
+        idx_staged.check_frozen()?;
 
         staged_to_publish.push(StagedArtifact {
-            in_shards_dir: true,
             staged: shard_staged,
             final_name: shard_file_name,
         });
         staged_to_publish.push(StagedArtifact {
-            in_shards_dir: true,
             staged: idx_staged,
             final_name: idx_file_name,
         });
@@ -1332,7 +1283,7 @@ where
     }
 
     // Phase 2: Assemble, validate, stream-serialize (strictly enforcing `max_manifest_bytes`),
-    // verify directly on the open descriptor, and pin `manifest.json` BEFORE publishing ANY file.
+    // pin and verify `manifest.json` before publishing any file.
     drop(loaded.tensors);
     drop(loaded.files);
     let legal_cut_indices: Vec<u32> = (0..=num_layers).collect();
@@ -1378,7 +1329,7 @@ where
     let _ = manifest.to_binary_v1()?;
 
     let mut manifest_staged = stage.dir.create_exclusive_staged("manifest.json", true)?;
-    rollback.track_part(manifest_staged.part_name.clone());
+    cleanup.parts.push(manifest_staged.part_name.clone());
 
     let (manifest_len, manifest_digest) = {
         let mut writer = BoundedManifestWriter::new(&mut manifest_staged.file, max_manifest_bytes);
@@ -1397,10 +1348,8 @@ where
             .map_err(|e| ShardError::io(&manifest_staged.path, e))?;
         (writer.written, *writer.hasher.finalize().as_bytes())
     };
-    manifest_staged
-        .file
-        .sync_all()
-        .map_err(|e| ShardError::io(&manifest_staged.path, e))?;
+    hook(SplitPhase::BeforeFreeze, &manifest_staged.path)?;
+    manifest_staged.freeze(&stage.dir)?;
 
     verify_open_exact_digest(
         &mut manifest_staged.file,
@@ -1409,31 +1358,43 @@ where
         &manifest_digest,
         "manifest.json",
     )?;
-    manifest_staged.pin_verified(&stage.dir)?;
+    hook(SplitPhase::VerificationRead, &manifest_staged.path)?;
+    manifest_staged.check_frozen()?;
 
-    // Hook used by deterministic regression tests to mutate/replace staged entries between
-    // verification and publication.
-    before_publish_hook(stage.dir.path())?;
-
-    // Phase 3: Atomic descriptor-bound NO-CLOBBER publication of all shards/indices first,
-    // then `manifest.json` last.
+    // A pinned fd alone can refer to a detached directory. Resolve the public
+    // names without following links before publishing and at manifest commit.
+    let check_dirs = || {
+        output_dir.require_same_dir(&CheckedDir::open_existing(&options.output_dir)?)?;
+        shards_dir.require_same_dir(&output_dir.open_subdir("shards")?)
+    };
+    hook(SplitPhase::BeforePublish, stage.dir.path())?;
+    check_dirs()?;
+    let mut published = Vec::with_capacity(staged_to_publish.len());
     for item in &staged_to_publish {
-        let dir = if item.in_shards_dir {
-            &shards_dir
-        } else {
-            &output_dir
-        };
-        dir.publish_staged_noclobber(&stage.dir, &item.staged, &item.final_name)?;
-        rollback.track_published(item.in_shards_dir, item.final_name.clone());
+        published.push(shards_dir.publish_staged_noclobber(
+            &stage.dir,
+            &item.staged,
+            &item.final_name,
+        )?);
     }
 
-    output_dir.publish_staged_noclobber(&stage.dir, &manifest_staged, "manifest.json")?;
-    rollback.track_published(false, "manifest.json".to_string());
-
-    drop(staged_to_publish);
-    drop(manifest_staged);
-    rollback.commit();
-    let _ = output_dir.remove_empty_subdir(&stage.dir_name);
+    hook(SplitPhase::BeforeCommit, stage.dir.path())?;
+    let check_store = || {
+        for link in &published {
+            link.check()?;
+        }
+        check_dirs()
+    };
+    check_store()?;
+    let manifest_link =
+        output_dir.publish_staged_noclobber(&stage.dir, &manifest_staged, "manifest.json")?;
+    check_store()?;
+    manifest_link.check()?;
+    manifest_link.commit();
+    for link in published {
+        link.commit();
+    }
+    cleanup.parts.clear();
 
     Ok(manifest)
 }
@@ -1593,12 +1554,140 @@ mod tests {
 
         // Set manifest limit small enough that loading & staging succeed, while full
         // serialized `manifest.json` exceeds the limit during Phase 2 serialization.
-        let err = split_model_internal(&opts, 512, |_| Ok(())).unwrap_err();
+        let err = split_model_internal(&opts, 512, |_, _| Ok(())).unwrap_err();
         assert!(
             matches!(err, ShardError::FileTooLarge { max: 512, .. }),
             "expected FileTooLarge on manifest serialization overflow, got: {err}"
         );
         assert_store_has_zero_published_or_staged_artifacts(&store_dir);
+    }
+
+    #[cfg(unix)]
+    fn publication_fixture(root: &Path) -> SplitOptions {
+        let hf_dir = root.join("hf");
+        fs::create_dir(&hf_dir).unwrap();
+        make_two_layer_fixture(&hf_dir);
+        let mut opts = SplitOptions::new(
+            hf_dir,
+            root.join("store"),
+            vec![LayerRange::new(0, 2).unwrap()],
+        );
+        opts.chunk_size = 128;
+        opts
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_inode_write_to_already_read_staged_bytes_aborts_split() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        for suffix in [".safetensors.", ".chunks.idx.", ".manifest.json."] {
+            let tmp = tempdir().unwrap();
+            let opts = publication_fixture(tmp.path());
+            let mut writer = None;
+            let mut mutated = false;
+            let err = split_model_internal(&opts, MAX_MANIFEST_JSON_BYTES, |phase, path| {
+                if !path.file_name().unwrap().to_string_lossy().contains(suffix) {
+                    return Ok(());
+                }
+                match phase {
+                    SplitPhase::BeforeFreeze => {
+                        writer = Some(
+                            fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(path)
+                                .unwrap(),
+                        );
+                    }
+                    SplitPhase::VerificationRead => {
+                        let f = writer.take().unwrap();
+                        let before = f.metadata().unwrap();
+                        assert_eq!(before.mode() & 0o777, 0o400);
+                        let offset = before.len() - 1;
+                        let mut byte = [0];
+                        f.read_exact_at(&mut byte, offset).unwrap();
+                        f.write_all_at(&[byte[0] ^ 1], offset).unwrap();
+                        // Avoid dependence on the filesystem's timestamp resolution.
+                        f.set_modified(std::time::UNIX_EPOCH).unwrap();
+                        let after = fs::metadata(path).unwrap();
+                        assert_eq!((after.ino(), after.len()), (before.ino(), before.len()));
+                        mutated = true;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(mutated, "write hook not reached for {suffix}");
+            assert!(
+                matches!(err, ShardError::PayloadIntegrityMismatch { .. }),
+                "{err}"
+            );
+            assert_store_has_zero_published_or_staged_artifacts(&opts.output_dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_shards_directory_aborts_before_publication_and_at_commit() {
+        for when in [SplitPhase::BeforePublish, SplitPhase::BeforeCommit] {
+            let tmp = tempdir().unwrap();
+            let opts = publication_fixture(tmp.path());
+            let shards = opts.output_dir.join("shards");
+            let detached = opts.output_dir.join("old-shards");
+            let err = split_model_internal(&opts, MAX_MANIFEST_JSON_BYTES, |phase, _| {
+                if phase == when {
+                    assert_eq!(
+                        fs::read_dir(&shards).unwrap().next().is_some(),
+                        when == SplitPhase::BeforeCommit
+                    );
+                    fs::rename(&shards, &detached).unwrap();
+                    fs::create_dir(&shards).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, ShardError::PayloadIntegrityMismatch { .. }),
+                "{err}"
+            );
+            assert_store_has_zero_published_or_staged_artifacts(&opts.output_dir);
+            assert_eq!(fs::read_dir(&detached).unwrap().count(), 0);
+            split_model(&opts).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_public_link_aborts_commit_without_unlinking_replacement() {
+        let tmp = tempdir().unwrap();
+        let opts = publication_fixture(tmp.path());
+        let shards = opts.output_dir.join("shards");
+        let mut replacement = None;
+        let err = split_model_internal(&opts, MAX_MANIFEST_JSON_BYTES, |phase, _| {
+            if phase == SplitPhase::BeforeCommit {
+                let path = fs::read_dir(&shards)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"other writer").unwrap();
+                replacement = Some(path);
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, ShardError::PayloadIntegrityMismatch { .. }),
+            "{err}"
+        );
+        let path = replacement.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"other writer");
+        fs::remove_file(path).unwrap();
+        assert_store_has_zero_published_or_staged_artifacts(&opts.output_dir);
     }
 
     #[cfg(unix)]
@@ -1630,7 +1719,10 @@ mod tests {
             let decoy_path = tmp.path().join("decoy.bin");
             fs::write(&decoy_path, b"substituted-evil-payload").unwrap();
 
-            let err = split_model_internal(&opts, MAX_MANIFEST_JSON_BYTES, |stage_dir| {
+            let err = split_model_internal(&opts, MAX_MANIFEST_JSON_BYTES, |phase, stage_dir| {
+                if phase != SplitPhase::BeforePublish {
+                    return Ok(());
+                }
                 // Verify private staging directory is owner-only `0o700`.
                 let mode = fs::metadata(stage_dir).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o700, "private staging dir must be 0700");
@@ -1748,8 +1840,8 @@ mod tests {
         );
 
         // Allow 1 descriptor (~120 bytes) but reject 2 cumulative descriptors across both files.
-        let err =
-            split_model_with_limits(&opts, MAX_MANIFEST_JSON_BYTES, 180, |_| Ok(())).unwrap_err();
+        let err = split_model_with_limits(&opts, MAX_MANIFEST_JSON_BYTES, 180, |_, _| Ok(()))
+            .unwrap_err();
         assert!(
             matches!(err, ShardError::FileTooLarge { max: 180, .. }),
             "expected FileTooLarge on cumulative descriptor budget, got: {err}"

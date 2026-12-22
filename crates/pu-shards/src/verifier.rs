@@ -532,8 +532,7 @@ impl<R: Read> Read for HeaderRecheckReader<R> {
 /// Streams `chunks.idx` in 8 KiB blocks and `shard_file` in 64 KiB blocks using O(log N) Merkle
 /// stack memory (~1 KiB), stream-parses and authenticates the safetensors header directly against
 /// `shard.expected_tensors` and `pass_a_header_digest` without buffering raw header bytes (rejecting
-/// on the first unknown/excess tensor before reading the remainder), and when `collect_tensor_digests`
-/// is true authenticates every tensor's BLAKE3 digest against `expected_root` in Pass B (`INV-2`, `INV-7`, `S2`, `R07`).
+/// on the first unknown/excess tensor before reading the remainder). Split needs no reassembly pass.
 pub(crate) fn verify_open_shard_files(
     shard_file: &mut File,
     shard_path: &Path,
@@ -541,7 +540,7 @@ pub(crate) fn verify_open_shard_files(
     idx_path: &Path,
     shard: &ShardEntry,
     chunk_size: u32,
-    collect_tensor_digests: bool,
+    after_read: impl FnOnce() -> Result<()>,
 ) -> Result<(VerifiedExpectedHeader, Vec<[u8; 32]>)> {
     verify_open_shard_files_with_hooks(
         shard_file,
@@ -550,10 +549,10 @@ pub(crate) fn verify_open_shard_files(
         idx_path,
         shard,
         chunk_size,
-        collect_tensor_digests,
+        false,
         false,
         || Ok(()),
-        || Ok(()),
+        after_read,
     )
 }
 

@@ -257,8 +257,7 @@ pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-/// Cryptographic/OS identity snapshot pinning an open verified staged file descriptor
-/// between verification and atomic publication (`INV-2`, `INV-7`, `R14`).
+/// Kernel identity and change metadata captured before reading staged bytes.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VerifiedInode {
@@ -271,16 +270,16 @@ pub(crate) struct VerifiedInode {
     pub(crate) ctime_nsec: i64,
 }
 
-/// Exclusive staged file kept open across write -> sync -> verify -> pin -> publish (`INV-2`, `R14`).
+/// Exclusive staged file kept open across write -> sync -> pin -> verify -> publish.
 #[derive(Debug)]
 pub(crate) struct StagedFile {
     pub(crate) part_name: String,
     pub(crate) path: PathBuf,
     pub(crate) file: File,
     #[cfg(unix)]
-    pub(crate) published_mode: libc::mode_t,
+    published_mode: libc::mode_t,
     #[cfg(unix)]
-    pub(crate) pinned: Option<VerifiedInode>,
+    pinned: Option<VerifiedInode>,
 }
 
 /// Owner-isolated (`0o700` on Unix) per-run staging directory anchored inside a `CheckedDir`.
@@ -323,7 +322,7 @@ mod imp {
     use crate::error::{Result, ShardError};
     use std::sync::atomic::Ordering;
 
-    fn fstat_fd(fd: &File, path: &Path) -> Result<libc::stat> {
+    fn fstat_fd(fd: &impl AsRawFd, path: &Path) -> Result<libc::stat> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `fd` is a valid open descriptor and `st` is valid writable memory.
         let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
@@ -347,54 +346,98 @@ mod imp {
     }
 
     impl StagedFile {
-        /// Lock permissions on the verified open file descriptor (`0o400`), verify that the
-        /// staging directory entry still points to this exact regular inode, and pin its
-        /// kernel identity before publication (`INV-2`, `INV-7`, `R14`).
-        pub(crate) fn pin_verified(&mut self, stage_dir: &CheckedDir) -> Result<()> {
+        /// A writer may already have an open descriptor. Freeze new opens *and*
+        /// pin change metadata before verification, never after the last read.
+        pub(crate) fn freeze(&mut self, stage_dir: &CheckedDir) -> Result<()> {
+            if self.pinned.is_some() {
+                return Err(integrity_error(
+                    &self.part_name,
+                    "attempted to repin staged file",
+                ));
+            }
+            self.file
+                .sync_all()
+                .map_err(|e| ShardError::io(&self.path, e))?;
             // SAFETY: `self.file` is a valid open descriptor owned exclusively by us.
             let rc = unsafe { libc::fchmod(self.file.as_raw_fd(), 0o400) };
             if rc < 0 {
                 return Err(ShardError::io(&self.path, std::io::Error::last_os_error()));
             }
-            let fd_stat = fstat_fd(&self.file, &self.path)?;
-            if (fd_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                return Err(ShardError::NotARegularFile(self.path.clone()));
-            }
-            if fd_stat.st_nlink != 1 {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: self.part_name.clone(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: "nlink=1".to_string(),
-                    actual: format!("nlink={}", fd_stat.st_nlink),
-                });
-            }
-            let pinned = stat_to_verified_inode(&fd_stat);
-
-            let c_part = os_str_to_cstring(OsStr::new(&self.part_name), &self.path)?;
-            let Some(path_stat) = fstatat_nofollow(&stage_dir.fd, &c_part, &self.path)? else {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: self.part_name.clone(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: "present staged entry".to_string(),
-                    actual: "missing staged entry".to_string(),
-                });
-            };
-            if is_symlink_stat(&path_stat) {
-                return Err(ShardError::SymlinkNotAllowed(self.path.clone()));
-            }
-            if (path_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
-                || stat_to_verified_inode(&path_stat) != pinned
-            {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: self.part_name.clone(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: format!("dev={} ino={}", pinned.dev, pinned.ino),
-                    actual: format!("dev={} ino={}", path_stat.st_dev, path_stat.st_ino),
-                });
-            }
-
+            let pinned = stat_to_verified_inode(&fstat_fd(&self.file, &self.path)?);
+            stage_dir.check_entry(&self.part_name, pinned, 0o400)?;
             self.pinned = Some(pinned);
             Ok(())
+        }
+
+        pub(crate) fn check_frozen(&self) -> Result<()> {
+            let pinned = self.snapshot()?;
+            let st = fstat_fd(&self.file, &self.path)?;
+            if !pinned.matches(&st, 0o400) {
+                return Err(integrity_error(
+                    &self.part_name,
+                    "staged file changed during verification",
+                ));
+            }
+            Ok(())
+        }
+
+        fn snapshot(&self) -> Result<VerifiedInode> {
+            self.pinned
+                .ok_or_else(|| integrity_error(&self.part_name, "unpinned staged file"))
+        }
+    }
+
+    fn integrity_error(name: &str, reason: &str) -> ShardError {
+        ShardError::PayloadIntegrityMismatch {
+            shard_id: name.into(),
+            tensor: "<publication>".into(),
+            expected: "unchanged pinned entry".into(),
+            actual: reason.into(),
+        }
+    }
+
+    impl VerifiedInode {
+        fn matches(self, st: &libc::stat, mode: libc::mode_t) -> bool {
+            st.st_mode & libc::S_IFMT == libc::S_IFREG
+                && st.st_mode & 0o7777 == mode
+                && st.st_nlink == 1
+                && stat_to_verified_inode(st) == self
+        }
+    }
+
+    /// Keep the original descriptor alive until the whole publication commits.
+    /// Dropping an uncommitted link rolls back only our own inode.
+    #[must_use]
+    pub(crate) struct PublishedFile<'a> {
+        dir: &'a CheckedDir,
+        name: &'a str,
+        staged: &'a StagedFile,
+        expected: VerifiedInode,
+        committed: bool,
+    }
+
+    impl PublishedFile<'_> {
+        pub(crate) fn check(&self) -> Result<()> {
+            self.dir
+                .check_entry(self.name, self.expected, self.staged.published_mode)
+        }
+
+        pub(crate) fn commit(mut self) {
+            self.committed = true;
+        }
+    }
+
+    impl Drop for PublishedFile<'_> {
+        fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
+            if let Ok(current) = self.dir.entry_stat(self.name) {
+                let id = stat_to_verified_inode(&current);
+                if (id.dev, id.ino) == (self.expected.dev, self.expected.ino) {
+                    let _ = self.dir.unlink_name(self.name);
+                }
+            }
         }
     }
 
@@ -661,6 +704,46 @@ mod imp {
                 path: cur_path,
                 fd: cur_fd,
             })
+        }
+
+        /// Compare open directory identities, not path strings or mutable directory timestamps.
+        pub(crate) fn require_same_dir(&self, current: &Self) -> Result<()> {
+            let pinned = fstat_fd(&self.fd, &self.path)?;
+            let actual = fstat_fd(&current.fd, &current.path)?;
+            if (pinned.st_dev, pinned.st_ino) != (actual.st_dev, actual.st_ino) {
+                return Err(integrity_error(
+                    "<directory>",
+                    "publication directory replaced",
+                ));
+            }
+            Ok(())
+        }
+
+        fn entry_stat(&self, name: &str) -> Result<libc::stat> {
+            let path = self.path.join(name);
+            validate_single_component_name(name, &path)?;
+            let c = os_str_to_cstring(OsStr::new(name), &path)?;
+            let st = fstatat_nofollow(&self.fd, &c, &path)?
+                .ok_or_else(|| integrity_error(name, "entry missing"))?;
+            if is_symlink_stat(&st) {
+                return Err(ShardError::SymlinkNotAllowed(path));
+            }
+            Ok(st)
+        }
+
+        fn check_entry(
+            &self,
+            name: &str,
+            expected: VerifiedInode,
+            mode: libc::mode_t,
+        ) -> Result<()> {
+            if !expected.matches(&self.entry_stat(name)?, mode) {
+                return Err(integrity_error(
+                    name,
+                    "entry identity or change metadata mismatch",
+                ));
+            }
+            Ok(())
         }
 
         /// Open an existing immediate child subdirectory without following symlinks.
@@ -946,24 +1029,17 @@ mod imp {
 
         /// Atomically publish a verified, pinned `StagedFile` from `stage_dir` into `self/final_name`
         /// with strict NO-CLOBBER semantics, bound directly to the verified open file descriptor (`INV-2`, `INV-7`, `R14`).
-        pub(crate) fn publish_staged_noclobber(
-            &self,
+        pub(crate) fn publish_staged_noclobber<'a>(
+            &'a self,
             stage_dir: &CheckedDir,
-            staged: &StagedFile,
-            final_name: &str,
-        ) -> Result<()> {
+            staged: &'a StagedFile,
+            final_name: &'a str,
+        ) -> Result<PublishedFile<'a>> {
             let target = self.path.join(final_name);
             validate_single_component_name(&staged.part_name, &staged.path)?;
             validate_single_component_name(final_name, &target)?;
 
-            let pinned = staged
-                .pinned
-                .ok_or_else(|| ShardError::PayloadIntegrityMismatch {
-                    shard_id: staged.part_name.clone(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: "pinned verified staged file".to_string(),
-                    actual: "unpinned staged file".to_string(),
-                })?;
+            let pinned = staged.snapshot()?;
 
             // 1. Verify destination does not already exist (no-clobber, symlink-rejecting).
             if self.exists_no_follow(final_name)?.is_some() {
@@ -972,61 +1048,9 @@ mod imp {
 
             // 2. Verify BOTH the open descriptor and the staging directory entry still match
             //    the exact verified inode, mode (0o400), link count, size, and timestamps.
-            let fd_stat = fstat_fd(&staged.file, &staged.path)?;
-            if (fd_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
-                || (fd_stat.st_mode & 0o777) != 0o400
-                || fd_stat.st_nlink != 1
-                || stat_to_verified_inode(&fd_stat) != pinned
-            {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: final_name.to_string(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: format!(
-                        "dev={} ino={} size={} mode=0400 nlink=1",
-                        pinned.dev, pinned.ino, pinned.size
-                    ),
-                    actual: format!(
-                        "dev={} ino={} size={} mode={:04o} nlink={}",
-                        fd_stat.st_dev,
-                        fd_stat.st_ino,
-                        fd_stat.st_size,
-                        fd_stat.st_mode & 0o777,
-                        fd_stat.st_nlink
-                    ),
-                });
-            }
-
+            staged.check_frozen()?;
+            stage_dir.check_entry(&staged.part_name, pinned, 0o400)?;
             let c_part = os_str_to_cstring(OsStr::new(&staged.part_name), &staged.path)?;
-            let Some(path_stat) = fstatat_nofollow(&stage_dir.fd, &c_part, &staged.path)? else {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: final_name.to_string(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: "intact staged entry".to_string(),
-                    actual: "staged entry removed before publication".to_string(),
-                });
-            };
-            if is_symlink_stat(&path_stat) {
-                return Err(ShardError::SymlinkNotAllowed(staged.path.clone()));
-            }
-            if (path_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
-                || (path_stat.st_mode & 0o777) != 0o400
-                || path_stat.st_nlink != 1
-                || stat_to_verified_inode(&path_stat) != pinned
-            {
-                return Err(ShardError::PayloadIntegrityMismatch {
-                    shard_id: final_name.to_string(),
-                    tensor: "<staged-file>".to_string(),
-                    expected: format!("dev={} ino={} size={}", pinned.dev, pinned.ino, pinned.size),
-                    actual: format!(
-                        "dev={} ino={} size={} mode={:04o} nlink={}",
-                        path_stat.st_dev,
-                        path_stat.st_ino,
-                        path_stat.st_size,
-                        path_stat.st_mode & 0o777,
-                        path_stat.st_nlink
-                    ),
-                });
-            }
 
             let c_final = os_str_to_cstring(OsStr::new(final_name), &target)?;
 
@@ -1103,46 +1127,32 @@ mod imp {
                     }
                     return Err(ShardError::io(&target, err));
                 }
-
-                // Post-link identity check: confirm published entry matches the exact verified inode.
-                let Some(pub_stat) = fstatat_nofollow(&self.fd, &c_final, &target)? else {
-                    return Err(ShardError::PayloadIntegrityMismatch {
-                        shard_id: final_name.to_string(),
-                        tensor: "<published-file>".to_string(),
-                        expected: "published entry".to_string(),
-                        actual: "missing".to_string(),
-                    });
-                };
-                let pub_id = stat_to_verified_inode(&pub_stat);
-                if is_symlink_stat(&pub_stat)
-                    || (pub_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
-                    || pub_id.dev != pinned.dev
-                    || pub_id.ino != pinned.ino
-                {
-                    let _ = self.unlink_name(final_name);
-                    return Err(ShardError::PayloadIntegrityMismatch {
-                        shard_id: final_name.to_string(),
-                        tensor: "<published-file>".to_string(),
-                        expected: format!("dev={} ino={}", pinned.dev, pinned.ino),
-                        actual: format!("dev={} ino={}", pub_stat.st_dev, pub_stat.st_ino),
-                    });
-                }
             }
 
+            let mut published = PublishedFile {
+                dir: self,
+                name: final_name,
+                staged,
+                expected: pinned,
+                committed: false,
+            };
             // 4. Apply the process umask-respecting target mode (`0o444 & !umask` for immutable
             //    store artifacts, or `0o644 & !umask` for writable outputs) on the published inode
             //    and unlink the staging name. Never widen permissions past the process umask.
             // SAFETY: `staged.file` is a valid open descriptor to the exact published inode.
             let chmod_rc = unsafe { libc::fchmod(staged.file.as_raw_fd(), staged.published_mode) };
             if chmod_rc < 0 {
-                let err = std::io::Error::last_os_error();
-                let _ = self.unlink_name(final_name);
-                return Err(ShardError::io(&target, err));
+                return Err(ShardError::io(&target, std::io::Error::last_os_error()));
             }
-
-            let _ = stage_dir.unlink_name(&staged.part_name);
+            stage_dir.unlink_name(&staged.part_name)?;
+            // linkat, fchmod and unlinkat necessarily change ctime. Carry forward
+            // the original identity, size and mtime, and track the new ctime too.
+            let linked = stat_to_verified_inode(&fstat_fd(&staged.file, &target)?);
+            published.expected.ctime_sec = linked.ctime_sec;
+            published.expected.ctime_nsec = linked.ctime_nsec;
             self.sync_dir();
-            Ok(())
+            published.check()?;
+            Ok(published)
         }
 
         /// Best-effort fsync of this directory descriptor for crash durability.
@@ -1174,7 +1184,13 @@ mod imp {
     }
 
     impl StagedFile {
-        pub(crate) fn pin_verified(&mut self, _stage_dir: &CheckedDir) -> Result<()> {
+        pub(crate) fn check_frozen(&self) -> Result<()> {
+            Err(ShardError::UnsupportedPlatform(
+                "Unix file identity required".into(),
+            ))
+        }
+
+        pub(crate) fn freeze(&mut self, _stage_dir: &CheckedDir) -> Result<()> {
             Err(ShardError::UnsupportedPlatform(
                 "handle-bound atomic staged publication requires Unix fd-anchored inode verification"
                     .to_string(),
@@ -1182,7 +1198,24 @@ mod imp {
         }
     }
 
+    pub(crate) enum PublishedFile {}
+
+    impl PublishedFile {
+        pub(crate) fn check(&self) -> Result<()> {
+            match *self {}
+        }
+        pub(crate) fn commit(self) {
+            match self {}
+        }
+    }
+
     impl CheckedDir {
+        pub(crate) fn require_same_dir(&self, _current: &Self) -> Result<()> {
+            Err(ShardError::UnsupportedPlatform(
+                "Unix directory identity required".into(),
+            ))
+        }
+
         pub fn open_existing(path: &Path) -> Result<Self> {
             if path.as_os_str().is_empty() {
                 return Err(ShardError::UnsafePath {
@@ -1405,7 +1438,7 @@ mod imp {
             _stage_dir: &CheckedDir,
             _staged: &StagedFile,
             _final_name: &str,
-        ) -> Result<()> {
+        ) -> Result<PublishedFile> {
             Err(ShardError::UnsupportedPlatform(
                 "handle-bound atomic staged publication requires Unix fd-anchored inode verification"
                     .to_string(),
@@ -1506,7 +1539,7 @@ pub(crate) fn open_standalone_regular_file_anchored(
 
 /// Atomically write a file inside an anchored `CheckedDir` using an owner-isolated private
 /// staging directory, an exclusive `O_RDWR` staged file descriptor kept open across write,
-/// `sync_all()`, verification, inode pinning, and atomic NO-CLOBBER descriptor-bound publication.
+/// `sync_all()`, inode pinning, verification, and atomic NO-CLOBBER descriptor-bound publication.
 /// Always cleans up the staged file and private staging directory on both success and failure (`INV-2`, `INV-7`, `R14`).
 pub(crate) fn atomic_write_staged_noclobber<T, W, V, H>(
     dir: &CheckedDir,
@@ -1536,14 +1569,13 @@ where
 
     let res = (|| -> Result<T> {
         let out = writer(&mut staged.file, &staged.path)?;
-        staged
-            .file
-            .sync_all()
-            .map_err(|e| ShardError::io(&staged.path, e))?;
+        staged.freeze(&stage.dir)?;
         post_write_verify(&mut staged.file, &staged.path, &out)?;
-        staged.pin_verified(&stage.dir)?;
+        staged.check_frozen()?;
         before_publish_hook(&staged.path)?;
-        dir.publish_staged_noclobber(&stage.dir, &staged, file_name)?;
+        dir.require_same_dir(&CheckedDir::open_existing(dir.path())?)?;
+        dir.publish_staged_noclobber(&stage.dir, &staged, file_name)?
+            .commit();
         Ok(out)
     })();
 
@@ -1554,4 +1586,45 @@ where
     let _ = dir.remove_empty_subdir(&stage.dir_name);
 
     res
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Seek, Write};
+    use std::os::unix::fs::{FileExt, MetadataExt};
+
+    #[test]
+    fn atomic_output_rejects_same_inode_write_during_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CheckedDir::open_existing(tmp.path()).unwrap();
+        let result = atomic_write_staged_noclobber(
+            &dir,
+            "output.safetensors",
+            |file, _| {
+                file.write_all(b"abcdefgh").unwrap();
+                Ok(file.try_clone().unwrap())
+            },
+            |file, path, writer| {
+                let before = file.metadata().unwrap();
+                assert_eq!(before.mode() & 0o777, 0o400);
+                file.rewind().unwrap();
+                let mut bytes = [0; 8];
+                file.read_exact(&mut bytes[..4]).unwrap();
+                writer.write_all_at(b"A", 0).unwrap();
+                writer.set_modified(std::time::UNIX_EPOCH).unwrap();
+                file.read_exact(&mut bytes[4..]).unwrap();
+                assert_eq!(&bytes, b"abcdefgh");
+                let after = std::fs::metadata(path).unwrap();
+                assert_eq!((after.ino(), after.len()), (before.ino(), before.len()));
+                Ok(())
+            },
+            |_| panic!("changed output reached publication"),
+        );
+        assert!(matches!(
+            result,
+            Err(ShardError::PayloadIntegrityMismatch { .. })
+        ));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
 }

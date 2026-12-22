@@ -427,18 +427,20 @@ impl KvLayout {
         ) {
             return Ok(());
         }
-        // Match only separate decoder K/V linear maps. Fused QKV, recurrent
-        // projections and MLA do not encode the GQA width on this axis.
-        if self.rank.is_none()
-            && name
-                .strip_suffix(".k_proj.weight")
-                .or_else(|| name.strip_suffix(".v_proj.weight"))
-                .is_some_and(|module| {
-                    module.ends_with(".self_attn")
-                        || module.ends_with(".attn")
-                        || module.ends_with(".attention")
-                })
+        // Identify separate decoder K/V maps from the weights, not the
+        // declared cache layout. V1 cannot encode both GQA and MLA widths.
+        if name
+            .strip_suffix(".k_proj.weight")
+            .or_else(|| name.strip_suffix(".v_proj.weight"))
+            .is_some_and(|module| {
+                module.ends_with(".self_attn")
+                    || module.ends_with(".attn")
+                    || module.ends_with(".attention")
+            })
         {
+            if self.rank.is_some() {
+                return Err("separate K/V projections contradict the V1 MLA cache layout");
+            }
             let [rows, cols] = shape else {
                 return Err("K/V projection must be a matrix");
             };
@@ -845,7 +847,16 @@ mod tests {
         }
         assert_eq!(layout.gqa_width, None);
         let mut mla = KvLayout::new(16, Some(8), Some(2));
-        mla.observe(key, TensorDtype::F16, &[24, 16]).unwrap();
+        mla.observe(key, TensorDtype::U8, &[24, 8]).unwrap();
+        mla.observe(
+            "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
+            TensorDtype::F16,
+            &[10, 16],
+        )
+        .unwrap();
+        for name in [key, value] {
+            assert!(mla.observe(name, TensorDtype::F16, &[24, 16]).is_err());
+        }
         assert_eq!(mla.gqa_width, None);
         for shape in [&[8][..], &[0, 16], &[8, 12], &[8, 16, 2]] {
             assert!(layout.observe(key, TensorDtype::F16, shape).is_err());
