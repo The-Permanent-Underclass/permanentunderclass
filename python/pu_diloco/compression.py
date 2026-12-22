@@ -16,6 +16,7 @@ import struct
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -71,6 +72,83 @@ _CODEC_ID_TO_NAME = {
 }
 
 
+def validate_wire_buffer(
+    raw: Any,
+    *,
+    max_wire_bytes: int = MAX_WIRE_BYTES,
+    min_wire_bytes: int = 0,
+) -> tuple[bytes | bytearray | memoryview, int]:
+    """Validate an untrusted wire buffer's layout and true byte length BEFORE copying.
+
+    Accepts ``bytes``, ``bytearray``, or a 1D C-contiguous single-byte (``format == 'B'``,
+    ``itemsize == 1``) ``memoryview``. Rejects multidimensional, strided/non-contiguous,
+    multi-byte, or released views without copying any payload bytes (INV-7, S2).
+    """
+    if isinstance(max_wire_bytes, bool) or not isinstance(max_wire_bytes, int) or max_wire_bytes < 0:
+        raise ValidationError(
+            f"max_wire_bytes must be a non-negative integer, got {max_wire_bytes!r}"
+        )
+    if isinstance(min_wire_bytes, bool) or not isinstance(min_wire_bytes, int) or min_wire_bytes < 0:
+        raise ValidationError(
+            f"min_wire_bytes must be a non-negative integer, got {min_wire_bytes!r}"
+        )
+
+    if isinstance(raw, bytes):
+        nbytes = len(raw)
+        buf: bytes | bytearray | memoryview = raw
+    elif isinstance(raw, bytearray):
+        nbytes = len(raw)
+        buf = raw
+    elif isinstance(raw, memoryview):
+        try:
+            ndim = raw.ndim
+            itemsize = raw.itemsize
+            fmt = raw.format
+            c_contig = raw.c_contiguous
+            nbytes = raw.nbytes
+        except ValueError as exc:
+            raise MalformedDeltaError(f"Invalid or released memoryview: {exc}") from exc
+        if ndim != 1 or itemsize != 1 or fmt != "B" or not c_contig:
+            raise MalformedDeltaError(
+                f"unsupported_memoryview_layout:ndim={ndim},format={fmt!r},"
+                f"itemsize={itemsize},c_contiguous={c_contig},nbytes={nbytes}"
+            )
+        buf = raw
+    else:
+        raise MalformedDeltaError("wire_bytes must be a bytes-like object")
+
+    limit = min(MAX_WIRE_BYTES, max_wire_bytes)
+    if nbytes > limit:
+        raise MalformedDeltaError(f"wire_size_exceeded:{nbytes}>{limit}")
+    if nbytes < min_wire_bytes:
+        raise MalformedDeltaError(
+            f"Truncated CompressedDelta header: {nbytes} < {min_wire_bytes} bytes"
+        )
+    return buf, nbytes
+
+
+def copy_bounded_wire_bytes(
+    raw: Any,
+    *,
+    max_wire_bytes: int = MAX_WIRE_BYTES,
+    min_wire_bytes: int = HEADER_SIZE,
+) -> bytes:
+    """Bound-check layout and ``nbytes`` BEFORE copying into an immutable ``bytes`` snapshot."""
+    buf, expected_nbytes = validate_wire_buffer(
+        raw,
+        max_wire_bytes=max_wire_bytes,
+        min_wire_bytes=min_wire_bytes,
+    )
+    snapshot = buf if type(buf) is bytes else bytes(buf)
+    limit = min(MAX_WIRE_BYTES, max_wire_bytes)
+    actual_len = len(snapshot)
+    if actual_len != expected_nbytes or actual_len > limit or actual_len < min_wire_bytes:
+        raise MalformedDeltaError(
+            f"wire_size_exceeded:snapshot_len={actual_len},expected={expected_nbytes},limit={limit}"
+        )
+    return snapshot
+
+
 @dataclass(frozen=True)
 class PreflightInfo:
     """Bounded header and schema metadata verified before any tensor allocation."""
@@ -93,18 +171,11 @@ class CompressedDelta:
     num_tensors: int
 
     def __post_init__(self) -> None:
-        if not isinstance(self.wire_bytes, (bytes, bytearray, memoryview)):
-            raise MalformedDeltaError("wire_bytes must be a bytes-like object")
-        total_len = len(self.wire_bytes)
-        if total_len < HEADER_SIZE:
-            raise MalformedDeltaError(
-                f"Truncated CompressedDelta header: {total_len} < {HEADER_SIZE} bytes"
-            )
-        if total_len > MAX_WIRE_BYTES:
-            raise MalformedDeltaError(
-                f"CompressedDelta exceeds MAX_WIRE_BYTES ({total_len} > {MAX_WIRE_BYTES})"
-            )
-        snapshot = bytes(self.wire_bytes)
+        snapshot = copy_bounded_wire_bytes(
+            self.wire_bytes,
+            max_wire_bytes=MAX_WIRE_BYTES,
+            min_wire_bytes=HEADER_SIZE,
+        )
         object.__setattr__(self, "wire_bytes", snapshot)
         codec_id, _block_size, header_num_tensors, _payload_len = _parse_and_validate_header(snapshot)
         wire_codec = _CODEC_ID_TO_NAME[codec_id]
@@ -134,13 +205,11 @@ class CompressedDelta:
         max_wire_bytes: int = MAX_WIRE_BYTES,
     ) -> CompressedDelta:
         """Validate header/bounds on untrusted wire bytes and wrap as immutable CompressedDelta."""
-        if not isinstance(wire_bytes, (bytes, bytearray, memoryview)):
-            raise MalformedDeltaError("wire_bytes must be a bytes-like object")
-        if len(wire_bytes) > max_wire_bytes:
-            raise MalformedDeltaError(
-                f"CompressedDelta exceeds max_wire_bytes ({len(wire_bytes)} > {max_wire_bytes})"
-            )
-        snapshot = bytes(wire_bytes)
+        snapshot = copy_bounded_wire_bytes(
+            wire_bytes,
+            max_wire_bytes=max_wire_bytes,
+            min_wire_bytes=HEADER_SIZE,
+        )
         codec_id, _block_size, num_tensors, _payload_len = _parse_and_validate_header(
             snapshot, max_wire_bytes=max_wire_bytes
         )
@@ -157,20 +226,13 @@ def _parse_and_validate_header(
     *,
     max_wire_bytes: int = MAX_WIRE_BYTES,
 ) -> tuple[int, int, int, int]:
-    if not isinstance(wire_bytes, (bytes, bytearray, memoryview)):
-        raise MalformedDeltaError("wire_bytes must be a bytes-like object")
-    total_len = len(wire_bytes)
-    if total_len < HEADER_SIZE:
-        raise MalformedDeltaError(
-            f"Truncated CompressedDelta header: {total_len} < {HEADER_SIZE} bytes"
-        )
-    limit = min(MAX_WIRE_BYTES, max_wire_bytes)
-    if total_len > limit:
-        raise MalformedDeltaError(
-            f"CompressedDelta exceeds wire limit ({total_len} > {limit})"
-        )
+    buf, total_len = validate_wire_buffer(
+        wire_bytes,
+        max_wire_bytes=max_wire_bytes,
+        min_wire_bytes=HEADER_SIZE,
+    )
     magic, version, codec_id, block_size, num_tensors, payload_len = struct.unpack_from(
-        HEADER_FMT, wire_bytes, 0
+        HEADER_FMT, buf, 0
     )
     if magic != WIRE_MAGIC:
         raise MalformedDeltaError(f"Invalid CompressedDelta magic: {magic!r}")
@@ -229,7 +291,12 @@ def preflight_delta(
     max_decoded_bytes: int | None = None,
 ) -> PreflightInfo:
     """Validate complete header, schema, shapes, and encoded/decoded byte bounds with zero tensor allocation."""
-    raw = wire_bytes.wire_bytes if isinstance(wire_bytes, CompressedDelta) else wire_bytes
+    raw_in = wire_bytes.wire_bytes if isinstance(wire_bytes, CompressedDelta) else wire_bytes
+    raw, total_len = validate_wire_buffer(
+        raw_in,
+        max_wire_bytes=max_wire_bytes,
+        min_wire_bytes=HEADER_SIZE,
+    )
     codec_id, block_size, num_tensors, _payload_len = _parse_and_validate_header(
         raw, max_wire_bytes=max_wire_bytes
     )
@@ -250,7 +317,6 @@ def preflight_delta(
             f"parameter_key_mismatch: expected {len(expected_shapes)} tensors, got {num_tensors}"
         )
 
-    total_len = len(raw)
     offset = HEADER_SIZE
     seen_names: set[str] = set()
     tensor_shapes: list[tuple[str, tuple[int, ...]]] = []
@@ -470,14 +536,11 @@ def decompress_delta(
             max_decoded_bytes=max_decoded_bytes,
         )
     else:
-        if not isinstance(compressed, (bytes, bytearray, memoryview)):
-            raise MalformedDeltaError("compressed must be CompressedDelta or bytes-like object")
-        limit = min(MAX_WIRE_BYTES, max_wire_bytes)
-        if len(compressed) > limit:
-            raise MalformedDeltaError(
-                f"CompressedDelta exceeds wire limit ({len(compressed)} > {limit})"
-            )
-        wire_bytes = bytes(compressed)
+        wire_bytes = copy_bounded_wire_bytes(
+            compressed,
+            max_wire_bytes=max_wire_bytes,
+            min_wire_bytes=HEADER_SIZE,
+        )
         preflight_delta(
             wire_bytes,
             expected_codec=expected_codec,

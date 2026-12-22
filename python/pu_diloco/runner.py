@@ -18,6 +18,7 @@ from pu_diloco.hash_utils import blake3_digest
 from pu_diloco.model import ModelConfig, create_model, evaluate_loss
 from pu_diloco.spec import (
     Commitment,
+    InsufficientQuorumError,
     RoundResult,
     RoundSpec,
     default_inner_optimizer_config,
@@ -100,9 +101,17 @@ def run_diloco_training(
     specs: list[RoundSpec] = []
     results: list[RoundResult] = []
 
-    pinned_roster = tuple(sorted(worker_ids))
+    candidate_roster = tuple(sorted(set(worker_ids)))
+    min_quorum = int(outer_cfg.get("min_quorum", 3))
 
     for round_id in range(1, num_rounds + 1):
+        pinned_roster = aggregator.active_roster_for_run(run_id, candidate_roster)
+        if len(pinned_roster) < min_quorum:
+            raise InsufficientQuorumError(
+                f"Run {run_id!r} lost quorum before round {round_id}: "
+                f"{len(pinned_roster)} eligible workers < min_quorum={min_quorum}; "
+                f"evicted={aggregator.evicted_workers_for_run(run_id)}"
+            )
         shard_seed = blake3_digest(f"{run_id}:seed:{round_id}".encode("utf-8"))
         round_spec = RoundSpec(
             run_id=run_id,
@@ -127,7 +136,7 @@ def run_diloco_training(
         # Open Phase 1 (commit window)
         aggregator.open_round(round_spec)
         staged: dict[str, tuple[Commitment, CompressedDelta]] = {}
-        for wid in worker_ids:
+        for wid in pinned_roster:
             prepared = workers[wid].compute_round_update(round_spec, slices[wid])
             if wid in injectors:
                 commit, comp_delta = injectors[wid](round_spec, wid, prepared)
@@ -138,7 +147,7 @@ def run_diloco_training(
 
         # Close commit window -> Phase 2 (reveal window)
         aggregator.close_commit_window(round_id)
-        for wid in worker_ids:
+        for wid in pinned_roster:
             _, comp_delta = staged[wid]
             aggregator.submit_reveal(round_id, wid, comp_delta)
 

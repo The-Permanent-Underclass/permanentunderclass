@@ -21,10 +21,10 @@ import json
 import math
 import os
 import secrets
-import shutil
+import stat
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,10 @@ from pu_diloco.checkpoint import (
     CheckpointStore,
     LineageEdge,
     _fsync_dir,
+    _open_store_dir_fd,
+    read_store_file_bounded,
+    safe_rmtree_direct_child,
+    safe_unlink_direct_child,
 )
 from pu_diloco.compression import (
     HEADER_SIZE,
@@ -45,8 +49,10 @@ from pu_diloco.compression import (
     _parse_and_validate_header,
     compress_delta,
     compute_expected_wire_bytes,
+    copy_bounded_wire_bytes,
     decompress_delta,
     preflight_delta,
+    validate_wire_buffer,
 )
 from pu_diloco.corpus import PublicCorpus
 from pu_diloco.hash_utils import (
@@ -56,6 +62,7 @@ from pu_diloco.hash_utils import (
     blake3_hex,
     canonical_json_bytes,
     compute_commit_digest,
+    validate_hex_digest,
 )
 from pu_diloco.model import (
     ModelConfig,
@@ -166,6 +173,9 @@ def _cosine_similarity_1d(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
+    os.close(_open_store_dir_fd(path.parent))
+    if path.is_symlink():
+        raise CheckpointIntegrityError(f"Refused to overwrite symlinked store file {path.name!r}")
     tmp_path = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
     raw = canonical_json_bytes(data)
     try:
@@ -221,6 +231,7 @@ def _extract_rejection_tag(exc: MalformedDeltaError) -> str:
         "shape_mismatch",
         "round_byte_budget_exceeded",
         "wire_size_exceeded",
+        "unsupported_memoryview_layout",
     ):
         if msg.startswith(prefix):
             return prefix if not prefix.endswith(":") else msg
@@ -233,21 +244,17 @@ def _snapshot_untrusted_delta(
     max_wire_bytes: int,
     raw_override: bytes | bytearray | memoryview | None = None,
 ) -> tuple[bytes, str, int, str]:
-    """Bound-check, copy into an immutable ``bytes`` snapshot, and verify wire header & metadata."""
+    """Bound-check layout & ``nbytes``, copy into an immutable ``bytes`` snapshot, and verify header."""
     is_wrapped = isinstance(delta_obj, CompressedDelta)
     raw = raw_override if raw_override is not None else (
         delta_obj.wire_bytes if is_wrapped else delta_obj
     )
-    if not isinstance(raw, (bytes, bytearray, memoryview)):
-        raise MalformedDeltaError("compressed_delta must be CompressedDelta or bytes-like")
-    total_len = len(raw)
-    if total_len < HEADER_SIZE:
-        raise MalformedDeltaError(f"Truncated CompressedDelta header: {total_len} < {HEADER_SIZE}")
     limit = min(MAX_WIRE_BYTES, max_wire_bytes)
-    if total_len > limit:
-        raise MalformedDeltaError(f"wire_size_exceeded:{total_len}>{limit}")
-
-    snapshot = bytes(raw)
+    snapshot = copy_bounded_wire_bytes(
+        raw,
+        max_wire_bytes=limit,
+        min_wire_bytes=HEADER_SIZE,
+    )
     codec_id, _block_size, header_num_tensors, _payload_len = _parse_and_validate_header(
         snapshot, max_wire_bytes=limit
     )
@@ -279,12 +286,27 @@ class _ActiveRoundState:
     expected_decoded_bytes: int
     max_participants: int
     max_round_bytes: int
+    evicted_workers: frozenset[str] = frozenset()
     phase: str = "commit"  # "commit" | "reveal"
     commitments: dict[str, Commitment] = field(default_factory=dict)
     reveals: dict[str, CompressedDelta] = field(default_factory=dict)
     rejected_workers: dict[str, str] = field(default_factory=dict)
     audit_order: tuple[str, ...] = ()
     retained_reveal_bytes: int = 0
+
+
+_PENDING_REQUIRED_KEYS = frozenset(
+    {
+        "version",
+        "parent_checkpoint_digest",
+        "round_id",
+        "child_checkpoint_digest",
+        "lineage_hash",
+        "staging_name",
+        "ckpt_existed_before",
+        "edge_existed_before",
+    }
+)
 
 
 class ByzantineResilientAggregator:
@@ -317,6 +339,7 @@ class ByzantineResilientAggregator:
         self.max_round_bytes = max_round_bytes
 
         self._ledger_path = self.checkpoint_store.root_dir / "applied_rounds.json"
+        self._evictions_path = self.checkpoint_store.root_dir / "evicted_workers.json"
         self._lock_path = self.checkpoint_store.root_dir / ".commit.lock"
         self._pending_path = self.checkpoint_store.root_dir / ".pending_commit.json"
         self._active: _ActiveRoundState | None = None
@@ -344,16 +367,36 @@ class ByzantineResilientAggregator:
                         _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
 
     def _read_ledger_file_locked(self) -> dict[tuple[str, int], str]:
-        if not self._ledger_path.is_file():
+        raw = read_store_file_bounded(
+            self.checkpoint_store.root_dir,
+            (),
+            self._ledger_path.name,
+            max_bytes=self.checkpoint_store.max_metadata_bytes,
+            missing_ok=True,
+        )
+        if raw is None:
             return {}
         try:
-            data = json.loads(self._ledger_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointIntegrityError(f"Corrupted applied_rounds.json ledger: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("applied"), list):
+            raise CheckpointIntegrityError("Corrupted applied_rounds.json ledger schema")
         ledger: dict[tuple[str, int], str] = {}
-        for entry in data.get("applied", []):
-            key = (str(entry["parent_checkpoint_digest"]), int(entry["round_id"]))
-            ledger[key] = str(entry["child_checkpoint_digest"])
+        for entry in data["applied"]:
+            if not isinstance(entry, dict):
+                raise CheckpointIntegrityError("Malformed entry in applied_rounds.json")
+            parent = entry.get("parent_checkpoint_digest")
+            rid = entry.get("round_id")
+            child = entry.get("child_checkpoint_digest")
+            if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1:
+                raise CheckpointIntegrityError(f"Invalid round_id in applied_rounds.json: {rid!r}")
+            try:
+                validate_hex_digest(str(parent), "parent_checkpoint_digest")
+                validate_hex_digest(str(child), "child_checkpoint_digest")
+            except ValueError as exc:
+                raise CheckpointIntegrityError(f"Invalid digest in applied_rounds.json: {exc}") from exc
+            ledger[(str(parent), rid)] = str(child)
         return ledger
 
     def _write_ledger_locked(self, ledger: dict[tuple[str, int], str]) -> None:
@@ -367,49 +410,235 @@ class ByzantineResilientAggregator:
         ]
         _atomic_write_json(self._ledger_path, {"version": 1, "applied": entries})
 
+    def _read_evictions_locked(self) -> dict[str, dict[str, dict[str, Any]]]:
+        raw = read_store_file_bounded(
+            self.checkpoint_store.root_dir,
+            (),
+            self._evictions_path.name,
+            max_bytes=self.checkpoint_store.max_metadata_bytes,
+            missing_ok=True,
+        )
+        if raw is None:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CheckpointIntegrityError(f"Corrupted evicted_workers.json: {exc}") from exc
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("runs"), dict):
+            raise CheckpointIntegrityError("Malformed evicted_workers.json schema")
+        runs_out: dict[str, dict[str, dict[str, Any]]] = {}
+        for run_id, workers_map in data["runs"].items():
+            if not isinstance(run_id, str) or not run_id or not isinstance(workers_map, dict):
+                raise CheckpointIntegrityError(f"Malformed run entry in evicted_workers.json: {run_id!r}")
+            w_out: dict[str, dict[str, Any]] = {}
+            for wid, info in workers_map.items():
+                if not isinstance(wid, str) or not wid or not isinstance(info, dict):
+                    raise CheckpointIntegrityError(f"Malformed worker eviction entry for {wid!r}")
+                rid = info.get("round_id")
+                reason = info.get("reason")
+                if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1 or not isinstance(reason, str):
+                    raise CheckpointIntegrityError(f"Malformed eviction metadata for {wid!r}")
+                w_out[wid] = {"round_id": rid, "reason": reason}
+            runs_out[run_id] = w_out
+        return runs_out
+
+    def _write_evictions_locked(self, runs: dict[str, dict[str, dict[str, Any]]]) -> None:
+        _atomic_write_json(self._evictions_path, {"version": 1, "runs": runs})
+
+    def _record_run_evictions(
+        self,
+        run_id: str,
+        round_id: int,
+        failures: Mapping[str, str],
+    ) -> None:
+        if not failures:
+            return
+        with self._store_lock():
+            runs = self._read_evictions_locked()
+            run_map = runs.setdefault(run_id, {})
+            changed = False
+            for wid, reason in sorted(failures.items()):
+                if wid not in run_map:
+                    run_map[wid] = {"round_id": int(round_id), "reason": str(reason)}
+                    changed = True
+            if changed:
+                self._write_evictions_locked(runs)
+
+    def evicted_workers_for_run(self, run_id: str) -> dict[str, str]:
+        """Return persisted ``{worker_id: reason}`` of workers evicted for ``run_id``."""
+        with self._store_lock():
+            runs = self._read_evictions_locked()
+            run_map = runs.get(run_id, {})
+            return {wid: str(info["reason"]) for wid, info in sorted(run_map.items())}
+
+    def active_roster_for_run(
+        self,
+        run_id: str,
+        candidate_roster: Iterable[str],
+    ) -> tuple[str, ...]:
+        """Derive the next sorted pinned worker roster for ``run_id`` excluding evicted workers."""
+        evicted = self.evicted_workers_for_run(run_id)
+        eligible = sorted({wid for wid in candidate_roster if wid not in evicted})
+        return tuple(eligible)
+
+    def _validate_pending_record(self, pending: Any) -> tuple[str, int, str, str, str | None, bool, bool]:
+        if not isinstance(pending, dict):
+            raise CheckpointIntegrityError("Malformed .pending_commit.json: expected JSON object")
+        keys = set(pending.keys())
+        if keys != _PENDING_REQUIRED_KEYS:
+            missing = sorted(_PENDING_REQUIRED_KEYS - keys)
+            extra = sorted(keys - _PENDING_REQUIRED_KEYS)
+            raise CheckpointIntegrityError(
+                f"Malformed .pending_commit.json keys: missing={missing}, extra={extra}"
+            )
+
+        version = pending["version"]
+        if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+            raise CheckpointIntegrityError(f"Unsupported .pending_commit.json version: {version!r}")
+
+        round_id = pending["round_id"]
+        if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 1:
+            raise CheckpointIntegrityError(f"Invalid .pending_commit.json round_id: {round_id!r}")
+
+        parent = pending["parent_checkpoint_digest"]
+        child_digest = pending["child_checkpoint_digest"]
+        lineage_hash = pending["lineage_hash"]
+        if not isinstance(parent, str) or not isinstance(child_digest, str) or not isinstance(lineage_hash, str):
+            raise CheckpointIntegrityError("Non-string digest in .pending_commit.json")
+        try:
+            validate_hex_digest(parent, "parent_checkpoint_digest")
+            validate_hex_digest(child_digest, "child_checkpoint_digest")
+            validate_hex_digest(lineage_hash, "lineage_hash")
+        except ValueError as exc:
+            raise CheckpointIntegrityError(f"Invalid digest in .pending_commit.json: {exc}") from exc
+        if child_digest == parent:
+            raise CheckpointIntegrityError("Self-referential child digest in .pending_commit.json")
+
+        ckpt_existed_before = pending["ckpt_existed_before"]
+        edge_existed_before = pending["edge_existed_before"]
+        if not isinstance(ckpt_existed_before, bool) or not isinstance(edge_existed_before, bool):
+            raise CheckpointIntegrityError(
+                "Ownership flags ckpt_existed_before and edge_existed_before must be strict booleans"
+            )
+
+        staging_name = pending["staging_name"]
+        if staging_name is not None:
+            if not isinstance(staging_name, str):
+                raise CheckpointIntegrityError(
+                    f"staging_name must be a staging basename string or null, got {staging_name!r}"
+                )
+            self.checkpoint_store.resolve_staging_dir(
+                staging_name, expected_child_digest=child_digest
+            )
+
+        return (
+            parent,
+            round_id,
+            child_digest,
+            lineage_hash,
+            staging_name,
+            ckpt_existed_before,
+            edge_existed_before,
+        )
+
     def _recover_interrupted_commits_locked(self) -> None:
-        """Reconcile any interrupted publication left behind by a crash between rename and ledger commit."""
-        if not self._pending_path.is_file():
+        """Fail-closed reconciliation of any interrupted publication constrained strictly to this store."""
+        raw = read_store_file_bounded(
+            self.checkpoint_store.root_dir,
+            (),
+            self._pending_path.name,
+            max_bytes=self.checkpoint_store.max_metadata_bytes,
+            missing_ok=True,
+        )
+        if raw is None:
             return
         try:
-            pending = json.loads(self._pending_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            self._pending_path.unlink(missing_ok=True)
-            return
+            pending = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CheckpointIntegrityError(
+                f"Corrupted .pending_commit.json; refusing automatic cleanup: {exc}"
+            ) from exc
 
-        parent = str(pending.get("parent_checkpoint_digest", ""))
-        round_id = int(pending.get("round_id", 0))
-        child_digest = str(pending.get("child_checkpoint_digest", ""))
-        tmp_dir_str = pending.get("tmp_dir")
-        ckpt_existed_before = bool(pending.get("ckpt_existed_before", False))
-        edge_existed_before = bool(pending.get("edge_existed_before", False))
+        (
+            parent,
+            round_id,
+            child_digest,
+            _lineage_hash,
+            staging_name,
+            ckpt_existed_before,
+            edge_existed_before,
+        ) = self._validate_pending_record(pending)
 
         ledger = self._read_ledger_file_locked()
         key = (parent, round_id)
-        if key in ledger and ledger[key] == child_digest:
-            # Ledger commit succeeded before crash; just clean up staging & intent file.
-            if tmp_dir_str:
-                shutil.rmtree(Path(tmp_dir_str), ignore_errors=True)
-            self._pending_path.unlink(missing_ok=True)
+        if key in ledger:
+            if ledger[key] != child_digest:
+                raise CheckpointIntegrityError(
+                    f"Conflicting .pending_commit.json for {key}: ledger has "
+                    f"{ledger[key]}, pending has {child_digest}"
+                )
+            # Ledger commit succeeded before crash: remove only validated store-local staging & journal.
+            if staging_name is not None:
+                safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, staging_name)
+            safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
+            _fsync_dir(self.checkpoint_store.checkpoints_dir)
             _fsync_dir(self.checkpoint_store.root_dir)
             return
 
-        # Ledger commit did NOT complete: roll back any unrecorded edge/checkpoint created by this attempt.
-        if not edge_existed_before and parent and round_id >= 1:
+        # Ledger commit did NOT complete: validate target paths and ownership before any deletion.
+        edge_name = self.checkpoint_store.edge_path(parent, round_id).name
+        if not edge_existed_before:
+            edges_fd = _open_store_dir_fd(self.checkpoint_store.root_dir, ("edges",))
             try:
-                self.checkpoint_store.edge_path(parent, round_id).unlink(missing_ok=True)
-            except CheckpointIntegrityError:
-                pass
-        if not ckpt_existed_before and child_digest:
+                try:
+                    st = os.stat(edge_name, dir_fd=edges_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    edge_present = False
+                else:
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        raise CheckpointIntegrityError(
+                            f"Refused rollback: edge {edge_name!r} is a symlink or non-regular file"
+                        )
+                    edge_present = True
+            finally:
+                os.close(edges_fd)
+            if edge_present:
+                existing_edge = self.checkpoint_store.load_lineage_edge(parent, round_id)
+                if existing_edge.child_checkpoint_digest != child_digest:
+                    raise CheckpointIntegrityError(
+                        f"Refused rollback: persisted edge {edge_name!r} belongs to "
+                        f"{existing_edge.child_checkpoint_digest}, not {child_digest}"
+                    )
+
+        if not ckpt_existed_before:
+            if child_digest in ledger.values():
+                raise CheckpointIntegrityError(
+                    f"Refused rollback: checkpoint {child_digest} is referenced in applied_rounds.json"
+                )
+            ckpts_fd = _open_store_dir_fd(self.checkpoint_store.root_dir, ("checkpoints",))
             try:
-                target_dir = self.checkpoint_store.checkpoint_path(child_digest)
-                if target_dir.exists():
-                    shutil.rmtree(target_dir, ignore_errors=True)
-            except CheckpointIntegrityError:
-                pass
-        if tmp_dir_str:
-            shutil.rmtree(Path(tmp_dir_str), ignore_errors=True)
-        self._pending_path.unlink(missing_ok=True)
+                try:
+                    st = os.stat(child_digest, dir_fd=ckpts_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        raise CheckpointIntegrityError(
+                            f"Refused rollback: checkpoint {child_digest} is a symlink or non-directory"
+                        )
+            finally:
+                os.close(ckpts_fd)
+
+        # Perform validated, store-local rollback cleanup.
+        if not edge_existed_before:
+            safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_name)
+        if not ckpt_existed_before:
+            safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, child_digest)
+        if staging_name is not None:
+            safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, staging_name)
+        safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
+        _fsync_dir(self.checkpoint_store.edges_dir)
+        _fsync_dir(self.checkpoint_store.checkpoints_dir)
         _fsync_dir(self.checkpoint_store.root_dir)
 
     def _load_ledger_locked(self) -> dict[tuple[str, int], str]:
@@ -474,7 +703,7 @@ class ByzantineResilientAggregator:
                 f"max_participants ({effective_max_participants})"
             )
         if len(pinned_spec.worker_roster) < min_quorum:
-            raise ValidationError(
+            raise InsufficientQuorumError(
                 f"Pinned worker_roster size ({len(pinned_spec.worker_roster)}) < min_quorum ({min_quorum})"
             )
 
@@ -492,6 +721,20 @@ class ByzantineResilientAggregator:
                     f"Round ({pinned_spec.parent_checkpoint_digest[:12]}..., round_id={pinned_spec.round_id}) "
                     f"was already committed as {ledger[key][:12]}..."
                 )
+            evicted_for_run = self._read_evictions_locked().get(pinned_spec.run_id, {})
+
+        evicted_in_roster = sorted(wid for wid in pinned_spec.worker_roster if wid in evicted_for_run)
+        if evicted_in_roster:
+            eligible_count = len(pinned_spec.worker_roster) - len(evicted_in_roster)
+            if eligible_count < min_quorum:
+                raise InsufficientQuorumError(
+                    f"Run {pinned_spec.run_id!r} lost quorum: only {eligible_count} non-evicted "
+                    f"workers remain (< min_quorum={min_quorum}); evicted={evicted_in_roster}"
+                )
+            raise ValidationError(
+                f"Pinned worker_roster for run {pinned_spec.run_id!r} contains evicted "
+                f"worker(s): {evicted_in_roster}"
+            )
 
         parent_ckpt = self.checkpoint_store.load_checkpoint(pinned_spec.parent_checkpoint_digest)
         parent_model_cfg = ModelConfig.from_dict(parent_ckpt.manifest.model_config)
@@ -533,6 +776,7 @@ class ByzantineResilientAggregator:
             expected_decoded_bytes=expected_decoded_bytes,
             max_participants=effective_max_participants,
             max_round_bytes=effective_max_round_bytes,
+            evicted_workers=frozenset(evicted_for_run.keys()),
             phase="commit",
         )
 
@@ -547,6 +791,12 @@ class ByzantineResilientAggregator:
             raise ValidationError(
                 f"Commitment round_id ({round_id}/{commitment.round_id}) "
                 f"does not match active round {self._active.spec.round_id}"
+            )
+        persisted_evicted = self.evicted_workers_for_run(self._active.spec.run_id)
+        if commitment.worker_id in self._active.evicted_workers or commitment.worker_id in persisted_evicted:
+            reason = persisted_evicted.get(commitment.worker_id, "replay_audit_failed")
+            raise ValidationError(
+                f"Worker {commitment.worker_id!r} is evicted from run {self._active.spec.run_id!r}: {reason}"
             )
         if commitment.worker_id not in self._active.spec.worker_roster:
             raise ValidationError(
@@ -585,6 +835,10 @@ class ByzantineResilientAggregator:
         self._check_deadline(self._active.spec)
         if self._active.phase != "reveal":
             raise ValidationError("Cannot reveal before commit window closes")
+        if worker_id in self._active.evicted_workers:
+            raise ValidationError(
+                f"Worker {worker_id!r} is evicted from run {self._active.spec.run_id!r}"
+            )
         if worker_id not in self._active.commitments:
             raise UncommittedWorkerError(
                 f"Worker {worker_id!r} did not submit a commitment for round {round_id}"
@@ -601,26 +855,33 @@ class ByzantineResilientAggregator:
 
         active = self._active
         raw = compressed_delta.wire_bytes if isinstance(compressed_delta, CompressedDelta) else compressed_delta
-        if not isinstance(raw, (bytes, bytearray, memoryview)):
-            active.rejected_workers[worker_id] = "malformed_delta:not_bytes"
-            raise MalformedDeltaError("compressed_delta must be CompressedDelta or bytes-like")
 
-        raw_len = len(raw)
-        if active.retained_reveal_bytes + raw_len > active.max_round_bytes:
+        # Validate buffer layout & true byte count (nbytes) BEFORE any copy or budget math
+        try:
+            _buf, raw_nbytes = validate_wire_buffer(
+                raw,
+                max_wire_bytes=MAX_WIRE_BYTES,
+                min_wire_bytes=0,
+            )
+        except MalformedDeltaError as exc:
+            active.rejected_workers[worker_id] = _extract_rejection_tag(exc)
+            raise
+
+        remaining_budget = active.max_round_bytes - active.retained_reveal_bytes
+        if raw_nbytes > remaining_budget:
             active.rejected_workers[worker_id] = "round_byte_budget_exceeded"
             raise MalformedDeltaError(
                 f"round_byte_budget_exceeded: retained={active.retained_reveal_bytes} + "
-                f"incoming={raw_len} > max_round_bytes={active.max_round_bytes}"
+                f"incoming={raw_nbytes} > max_round_bytes={active.max_round_bytes}"
             )
 
         # Single-frame pre-copy wire ceiling: no valid frame can exceed expected_wire_bytes
-        # for the pinned model + codec (still allow smaller frames to reach commitment/preflight
-        # for precise rejection tags, while strictly bounding memory before copying).
-        max_single_copy = min(MAX_WIRE_BYTES, active.max_round_bytes, active.expected_wire_bytes)
-        if raw_len > max_single_copy:
-            active.rejected_workers[worker_id] = f"wire_size_exceeded:{raw_len}>{max_single_copy}"
+        # for the pinned model + codec or the remaining round budget.
+        max_single_copy = min(MAX_WIRE_BYTES, remaining_budget, active.expected_wire_bytes)
+        if raw_nbytes > max_single_copy:
+            active.rejected_workers[worker_id] = f"wire_size_exceeded:{raw_nbytes}>{max_single_copy}"
             raise MalformedDeltaError(
-                f"wire_size_exceeded:{raw_len}>{max_single_copy}"
+                f"wire_size_exceeded:{raw_nbytes}>{max_single_copy}"
             )
 
         try:
@@ -652,7 +913,7 @@ class ByzantineResilientAggregator:
                 snapshot,
                 expected_codec=active.expected_codec,
                 expected_shapes=active.expected_shapes,
-                max_wire_bytes=active.expected_wire_bytes,
+                max_wire_bytes=max_single_copy,
                 max_decoded_bytes=active.expected_decoded_bytes,
             )
         except MalformedDeltaError as exc:
@@ -660,8 +921,17 @@ class ByzantineResilientAggregator:
             raise
 
         immutable_delta = CompressedDelta.from_wire_bytes(
-            snapshot, max_wire_bytes=active.expected_wire_bytes
+            snapshot, max_wire_bytes=max_single_copy
         )
+        # Re-verify immutable snapshot byte size against caps before retention
+        if (
+            immutable_delta.byte_size > max_single_copy
+            or active.retained_reveal_bytes + immutable_delta.byte_size > active.max_round_bytes
+        ):
+            active.rejected_workers[worker_id] = "round_byte_budget_exceeded"
+            raise MalformedDeltaError(
+                f"round_byte_budget_exceeded: snapshot_bytes={immutable_delta.byte_size}"
+            )
         active.reveals[worker_id] = immutable_delta
         active.retained_reveal_bytes += immutable_delta.byte_size
 
@@ -808,6 +1078,7 @@ class ByzantineResilientAggregator:
         spec: RoundSpec,
         candidate_weights: dict[str, torch.Tensor],
         new_outer_state: dict[str, torch.Tensor],
+        parent_val_loss: float,
         child_val_loss: float,
     ) -> str:
         """Atomically persist checkpoint, verified lineage edge, and conditional ledger entry."""
@@ -824,7 +1095,7 @@ class ByzantineResilientAggregator:
                 )
 
             edge_path = self.checkpoint_store.edge_path(spec.parent_checkpoint_digest, spec.round_id)
-            if edge_path.exists():
+            if edge_path.exists() or edge_path.is_symlink():
                 raise DuplicateRoundError(
                     f"Lineage edge already exists for ({spec.parent_checkpoint_digest[:12]}..., "
                     f"round_id={spec.round_id})"
@@ -850,7 +1121,7 @@ class ByzantineResilientAggregator:
                 "round_id": spec.round_id,
                 "child_checkpoint_digest": child_digest,
                 "lineage_hash": lineage_hash,
-                "tmp_dir": str(tmp_dir),
+                "staging_name": tmp_dir.name,
                 "ckpt_existed_before": ckpt_existed_before,
                 "edge_existed_before": edge_existed_before,
             }
@@ -869,17 +1140,19 @@ class ByzantineResilientAggregator:
                 )
                 self.checkpoint_store.save_lineage_edge(edge)
 
-                # Reload and validate persisted parent, child, and lineage edge BEFORE updating ledger
+                # Reload and validate persisted parent, child, lineage edge, and gate loss BEFORE ledger commit
                 self.checkpoint_store.verify_persisted_edge(
                     spec.parent_checkpoint_digest,
                     spec.round_id,
                     child_digest,
                     spec,
+                    expected_parent_val_loss=parent_val_loss,
+                    expected_child_val_loss=child_val_loss,
                 )
 
                 ledger[key] = child_digest
                 self._write_ledger_locked(ledger)
-                self._pending_path.unlink(missing_ok=True)
+                safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
                 _fsync_dir(self.checkpoint_store.root_dir)
                 return child_digest
             except Exception:
@@ -887,11 +1160,25 @@ class ByzantineResilientAggregator:
                 current_ledger = self._read_ledger_file_locked()
                 if key not in current_ledger or current_ledger[key] != child_digest:
                     if not edge_existed_before:
-                        edge_path.unlink(missing_ok=True)
-                    if not ckpt_existed_before and target_dir.exists():
-                        shutil.rmtree(target_dir, ignore_errors=True)
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                    self._pending_path.unlink(missing_ok=True)
+                        try:
+                            safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_path.name)
+                        except CheckpointIntegrityError:
+                            pass
+                    if not ckpt_existed_before and child_digest not in current_ledger.values():
+                        try:
+                            safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, child_digest)
+                        except CheckpointIntegrityError:
+                            pass
+                    try:
+                        safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
+                    except CheckpointIntegrityError:
+                        pass
+                    try:
+                        safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
+                    except CheckpointIntegrityError:
+                        pass
+                    _fsync_dir(self.checkpoint_store.edges_dir)
+                    _fsync_dir(self.checkpoint_store.checkpoints_dir)
                     _fsync_dir(self.checkpoint_store.root_dir)
                 raise
 
@@ -997,35 +1284,54 @@ class ByzantineResilientAggregator:
                 f"(need min_quorum={min_quorum}); rejected={rejected}"
             )
 
-        # 2. Adaptive L2 norm & coordinate-median cosine pre-filter (all-gather matrix)
-        surviving_ids, surviving_vecs, filter_rejected, median_norm = self._filter_and_clip_vectors(
-            valid_vectors,
-            norm_low_mult=norm_low_mult,
-            norm_high_mult=norm_high_mult,
-            norm_clip_mult=norm_clip_mult,
-            min_cosine=min_cosine,
-        )
-        m = len(surviving_vecs)
-        trim_k = math.floor(trim_beta * m)
-        if m < min_quorum or m <= 2 * trim_k:
-            rejected.update(filter_rejected)
-            self._active = None
-            raise InsufficientQuorumError(
-                f"Insufficient surviving workers after Byzantine filter: m={m}, "
-                f"min_quorum={min_quorum}, trim_k={trim_k}; rejected={rejected}"
-            )
-
-        # 3. Pre-commit deterministic replay audit gate on post-commitment selected contributors
+        # 2 & 3. Fixed-point Byzantine filtering + pre-commit deterministic replay audit gate.
+        # Filter exclusions are terminal (never re-admitted on median shift), and after any
+        # replay-audit eviction we re-filter the remaining unclipped survivors, re-check
+        # quorum, and ensure the final contributor set satisfies the configured audit coverage.
+        pool: list[tuple[str, torch.Tensor]] = list(valid_vectors)
         audited_workers: list[str] = []
-        audit_failed_ids: set[str] = set()
+        audited_passed: set[str] = set()
+        audit_corpus: PublicCorpus | None = None
         if audit_sample_count > 0:
             audit_corpus = self._resolve_audit_corpus(spec, corpus)
+
+        while True:
+            surviving_ids, surviving_vecs, filter_rejected, median_norm = (
+                self._filter_and_clip_vectors(
+                    pool,
+                    norm_low_mult=norm_low_mult,
+                    norm_high_mult=norm_high_mult,
+                    norm_clip_mult=norm_clip_mult,
+                    min_cosine=min_cosine,
+                )
+            )
+            # Filter exclusions are terminal for this round
+            rejected.update(filter_rejected)
             surviving_set = set(surviving_ids)
-            selected_for_audit = [
+            pool = [(wid, vec) for wid, vec in pool if wid in surviving_set]
+
+            m = len(surviving_vecs)
+            trim_k = math.floor(trim_beta * m)
+            if m < min_quorum or m <= 2 * trim_k:
+                self._active = None
+                raise InsufficientQuorumError(
+                    f"Insufficient surviving workers after Byzantine filter: m={m}, "
+                    f"min_quorum={min_quorum}, trim_k={trim_k}; rejected={rejected}"
+                )
+
+            if audit_sample_count <= 0:
+                break
+
+            assert audit_corpus is not None
+            target_audits = [
                 wid for wid in active.audit_order if wid in surviving_set
             ][: min(audit_sample_count, len(surviving_ids))]
+            pending_audits = [wid for wid in target_audits if wid not in audited_passed]
+            if not pending_audits:
+                break
 
-            for wid in selected_for_audit:
+            round_audit_failures: dict[str, str] = {}
+            for wid in pending_audits:
                 audited_workers.append(wid)
                 assignment = audit_corpus.derive_worker_assignment(spec, wid)
                 audit_res = audit_worker_update(
@@ -1040,41 +1346,27 @@ class ByzantineResilientAggregator:
                     min_cosine=audit_min_cosine,
                     device=self.device,
                 )
-                if not audit_res.passed:
-                    rejected[wid] = f"replay_audit_failed:{audit_res.reason}"
-                    audit_failed_ids.add(wid)
+                if audit_res.passed:
+                    audited_passed.add(wid)
+                else:
+                    reason = f"replay_audit_failed:{audit_res.reason}"
+                    rejected[wid] = reason
+                    round_audit_failures[wid] = reason
 
-            if audit_failed_ids:
-                # Evict audited failures and recompute Byzantine filtering & quorum cleanly
-                remaining_valid = [
-                    (wid, vec) for wid, vec in valid_vectors if wid not in audit_failed_ids
-                ]
-                if len(remaining_valid) < min_quorum:
+            if round_audit_failures:
+                # Durably evict replay-audit failures for this run before continuing or failing quorum
+                self._record_run_evictions(spec.run_id, spec.round_id, round_audit_failures)
+                pool = [(wid, vec) for wid, vec in pool if wid not in round_audit_failures]
+                if len(pool) < min_quorum:
                     self._active = None
                     raise InsufficientQuorumError(
                         f"Insufficient valid workers after replay audit evictions "
-                        f"({len(remaining_valid)} < min_quorum={min_quorum}); rejected={rejected}"
+                        f"({len(pool)} < min_quorum={min_quorum}); rejected={rejected}"
                     )
-                surviving_ids, surviving_vecs, filter_rejected, median_norm = (
-                    self._filter_and_clip_vectors(
-                        remaining_valid,
-                        norm_low_mult=norm_low_mult,
-                        norm_high_mult=norm_high_mult,
-                        norm_clip_mult=norm_clip_mult,
-                        min_cosine=min_cosine,
-                    )
-                )
-                m = len(surviving_vecs)
-                trim_k = math.floor(trim_beta * m)
-                if m < min_quorum or m <= 2 * trim_k:
-                    rejected.update(filter_rejected)
-                    self._active = None
-                    raise InsufficientQuorumError(
-                        f"Insufficient surviving workers after replay audit & Byzantine filter: "
-                        f"m={m}, min_quorum={min_quorum}, trim_k={trim_k}; rejected={rejected}"
-                    )
+                continue
 
-        rejected.update(filter_rejected)
+            break
+
         assert set(surviving_ids).isdisjoint(set(rejected.keys()))
 
         # 4. Coordinate-wise trimmed mean over all-gathered surviving vectors
@@ -1127,6 +1419,7 @@ class ByzantineResilientAggregator:
                 spec=spec,
                 candidate_weights=candidate_weights,
                 new_outer_state=new_outer_state,
+                parent_val_loss=parent_val_loss,
                 child_val_loss=child_val_loss,
             )
         finally:

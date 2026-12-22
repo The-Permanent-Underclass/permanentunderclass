@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import secrets
 import shutil
+import stat
 import struct
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -41,10 +43,192 @@ CHECKPOINT_DOMAIN = b"pu-checkpoint-v1"
 FALLBACK_MAGIC = b"PUTS"
 FALLBACK_VERSION = 1
 
+DEFAULT_MAX_METADATA_BYTES = 1 * 1024 * 1024  # 1 MiB cap for manifest/edge/ledger JSON
+DEFAULT_MAX_TENSOR_BYTES = 256 * 1024 * 1024  # 256 MiB cap for checkpoint tensor payloads
+
+_VALID_WEIGHT_FORMATS = ("safetensors", "pu-tensors-v1")
+_VALID_OUTER_FORMATS = ("empty", "safetensors", "pu-tensors-v1")
+_STAGING_NAME_RE = re.compile(r"^\.tmp-([0-9a-f]{16})-[0-9]+-[0-9a-f]{12}$")
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _validate_single_component(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise CheckpointIntegrityError(f"Invalid store path component: {name!r}")
+    return name
+
+
+def _open_store_dir_fd(base_dir: Path, rel_dirs: tuple[str, ...] = ()) -> int:
+    """Open ``base_dir / rel_dirs...`` component-by-component with O_NOFOLLOW | O_DIRECTORY."""
+    try:
+        cur_fd = os.open(
+            str(base_dir),
+            os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+        )
+    except OSError as exc:
+        raise CheckpointIntegrityError(
+            f"Store directory {base_dir} is missing, not a directory, or a symlink: {exc}"
+        ) from exc
+
+    try:
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise CheckpointIntegrityError(f"Store path {base_dir} is not a directory")
+        for comp in rel_dirs:
+            _validate_single_component(comp)
+            try:
+                next_fd = os.open(
+                    comp,
+                    os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                    dir_fd=cur_fd,
+                )
+            except OSError as exc:
+                raise CheckpointIntegrityError(
+                    f"Store subdirectory {comp!r} is missing, not a directory, or a symlink: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise CheckpointIntegrityError(f"Store component {comp!r} is not a directory")
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def read_store_file_bounded(
+    base_dir: Path,
+    rel_dirs: tuple[str, ...],
+    filename: str,
+    *,
+    max_bytes: int,
+    missing_ok: bool = False,
+) -> bytes | None:
+    """Read a regular store-relative file without following symlinks and within ``max_bytes``.
+
+    Traverses every directory component with ``O_DIRECTORY | O_NOFOLLOW``, opens the
+    target file with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK``, verifies ``S_ISREG`` via
+    ``fstat``, enforces ``st_size <= max_bytes`` before reading, and reads in bounded
+    chunks so neither symlinks nor oversized files can bypass integrity or memory caps (S2).
+    """
+    _validate_single_component(filename)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValidationError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+
+    dir_fd = _open_store_dir_fd(base_dir, rel_dirs)
+    file_fd = -1
+    rel_display = "/".join((*rel_dirs, filename))
+    try:
+        try:
+            file_fd = os.open(
+                filename,
+                os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise CheckpointIntegrityError(f"Required store file {rel_display!r} not found")
+        except OSError as exc:
+            raise CheckpointIntegrityError(
+                f"Refused to open store file {rel_display!r} (symlink or unreadable): {exc}"
+            ) from exc
+
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CheckpointIntegrityError(f"Store entry {rel_display!r} is not a regular file")
+        if st.st_size > max_bytes:
+            raise CheckpointIntegrityError(
+                f"Store file {rel_display!r} size ({st.st_size} bytes) exceeds limit ({max_bytes} bytes)"
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        chunk_size = min(65536, max_bytes + 1)
+        while True:
+            remaining_plus_one = (max_bytes - total) + 1
+            to_read = min(chunk_size, remaining_plus_one)
+            data = os.read(file_fd, to_read)
+            if not data:
+                break
+            total += len(data)
+            if total > max_bytes:
+                raise CheckpointIntegrityError(
+                    f"Store file {rel_display!r} exceeded limit ({max_bytes} bytes) during read"
+                )
+            chunks.append(data)
+        return b"".join(chunks)
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+        os.close(dir_fd)
+
+
+def safe_rmtree_direct_child(parent_dir: Path, child_name: str) -> None:
+    """Recursively remove a direct, non-symlink child directory inside ``parent_dir`` only."""
+    _validate_single_component(child_name)
+    dir_fd = _open_store_dir_fd(parent_dir)
+    try:
+        try:
+            st = os.stat(child_name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise CheckpointIntegrityError(
+                f"Refused to delete symlinked store directory {child_name!r} in {parent_dir}"
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise CheckpointIntegrityError(
+                f"Refused to rmtree non-directory {child_name!r} in {parent_dir}"
+            )
+    finally:
+        os.close(dir_fd)
+
+    target = parent_dir / child_name
+    if target.resolve().parent != parent_dir.resolve():
+        raise CheckpointIntegrityError(
+            f"Refused to delete {child_name!r}: resolved path escapes {parent_dir}"
+        )
+    shutil.rmtree(target)
+
+
+def safe_unlink_direct_child(parent_dir: Path, child_name: str) -> None:
+    """Unlink a direct, non-symlink regular file inside ``parent_dir`` only."""
+    _validate_single_component(child_name)
+    dir_fd = _open_store_dir_fd(parent_dir)
+    try:
+        try:
+            st = os.stat(child_name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise CheckpointIntegrityError(
+                f"Refused to unlink symlinked store file {child_name!r} in {parent_dir}"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise CheckpointIntegrityError(
+                f"Refused to unlink non-regular file {child_name!r} in {parent_dir}"
+            )
+        os.unlink(child_name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
 
 def _fsync_dir(path: Path) -> None:
     try:
-        fd = os.open(str(path), os.O_RDONLY)
+        fd = os.open(str(path), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
     except OSError:
         return
     try:
@@ -148,6 +332,15 @@ def deserialize_tensors(raw: bytes, fmt: str) -> dict[str, torch.Tensor]:
     raise CheckpointIntegrityError(f"Unsupported tensor format {fmt!r}")
 
 
+def _normalize_finite_loss(val_loss: Any, label: str = "val_loss") -> float:
+    if isinstance(val_loss, bool) or not isinstance(val_loss, (int, float)):
+        raise ValidationError(f"{label} must be a finite number, got {val_loss!r}")
+    fval = float(val_loss)
+    if not math.isfinite(fval):
+        raise ValidationError(f"{label} must be finite, got {val_loss!r}")
+    return 0.0 if fval == 0.0 else fval
+
+
 def compute_checkpoint_digest(
     weights_bytes: bytes,
     outer_state_bytes: bytes,
@@ -156,8 +349,9 @@ def compute_checkpoint_digest(
     round_id: int = 0,
     parent_checkpoint_digest: str = GENESIS_DIGEST,
     lineage_hash: str = GENESIS_DIGEST,
+    val_loss: float = 0.0,
 ) -> str:
-    """Compute content-addressed 32-byte BLAKE3 checkpoint digest bound to lineage identity."""
+    """Compute content-addressed 32-byte BLAKE3 checkpoint digest bound to lineage & val_loss."""
     if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
         raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
     try:
@@ -165,6 +359,7 @@ def compute_checkpoint_digest(
         lineage_bytes = validate_hex_digest(lineage_hash, "lineage_hash")
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
+    val_f = _normalize_finite_loss(val_loss, "val_loss")
     w_hash = blake3_digest(weights_bytes)
     o_hash = blake3_digest(outer_state_bytes)
     cfg_hash = blake3_digest(canonical_json_bytes(model_config.to_dict()))
@@ -173,7 +368,7 @@ def compute_checkpoint_digest(
         + w_hash
         + o_hash
         + cfg_hash
-        + struct.pack("<Q", round_id)
+        + struct.pack("<Qd", round_id, val_f)
         + parent_bytes
         + lineage_bytes
     )
@@ -200,20 +395,52 @@ class CheckpointManifest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CheckpointManifest:
+        if not isinstance(data, dict):
+            raise CheckpointIntegrityError("Malformed checkpoint manifest: expected JSON object")
         try:
-            return cls(
-                format_version=int(data["format_version"]),
-                weights_format=str(data["weights_format"]),
-                outer_state_format=str(data["outer_state_format"]),
-                round_id=int(data["round_id"]),
+            raw_ver = data["format_version"]
+            if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 1:
+                raise ValueError(f"Unsupported manifest format_version: {raw_ver!r}")
+            raw_round_id = data["round_id"]
+            if isinstance(raw_round_id, bool) or not isinstance(raw_round_id, int) or raw_round_id < 0:
+                raise ValueError(f"Invalid manifest round_id: {raw_round_id!r}")
+            weights_fmt = data["weights_format"]
+            if not isinstance(weights_fmt, str) or weights_fmt not in _VALID_WEIGHT_FORMATS:
+                raise ValueError(f"Invalid manifest weights_format: {weights_fmt!r}")
+            outer_fmt = data["outer_state_format"]
+            if not isinstance(outer_fmt, str) or outer_fmt not in _VALID_OUTER_FORMATS:
+                raise ValueError(f"Invalid manifest outer_state_format: {outer_fmt!r}")
+            raw_loss = data["val_loss"]
+            if isinstance(raw_loss, bool) or not isinstance(raw_loss, (int, float)):
+                raise ValueError(f"Invalid manifest val_loss: {raw_loss!r}")
+            val_loss = float(raw_loss)
+            if not math.isfinite(val_loss):
+                raise ValueError(f"Non-finite manifest val_loss: {raw_loss!r}")
+            if val_loss == 0.0:
+                val_loss = 0.0
+            raw_cfg = data["model_config"]
+            if not isinstance(raw_cfg, dict):
+                raise ValueError("Invalid manifest model_config: expected object")
+
+            manifest = cls(
+                format_version=raw_ver,
+                weights_format=weights_fmt,
+                outer_state_format=outer_fmt,
+                round_id=raw_round_id,
                 parent_checkpoint_digest=str(data["parent_checkpoint_digest"]),
                 child_checkpoint_digest=str(data["child_checkpoint_digest"]),
                 lineage_hash=str(data["lineage_hash"]),
                 weights_digest=str(data["weights_digest"]),
                 outer_state_digest=str(data["outer_state_digest"]),
-                model_config=dict(data["model_config"]),
-                val_loss=float(data["val_loss"]),
+                model_config=dict(raw_cfg),
+                val_loss=val_loss,
             )
+            validate_hex_digest(manifest.parent_checkpoint_digest, "parent_checkpoint_digest")
+            validate_hex_digest(manifest.child_checkpoint_digest, "child_checkpoint_digest")
+            validate_hex_digest(manifest.lineage_hash, "lineage_hash")
+            validate_hex_digest(manifest.weights_digest, "weights_digest")
+            validate_hex_digest(manifest.outer_state_digest, "outer_state_digest")
+            return manifest
         except (KeyError, TypeError, ValueError) as exc:
             raise CheckpointIntegrityError(f"Malformed checkpoint manifest: {exc}") from exc
 
@@ -235,22 +462,37 @@ class LineageEdge:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LineageEdge:
+        if not isinstance(data, dict):
+            raise CheckpointIntegrityError("Malformed lineage edge: expected JSON object")
         try:
+            raw_ver = data["format_version"]
+            if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != 1:
+                raise ValueError(f"Unsupported LineageEdge format_version: {raw_ver!r}")
+            raw_round_id = data["round_id"]
+            if isinstance(raw_round_id, bool) or not isinstance(raw_round_id, int) or raw_round_id < 1:
+                raise ValueError(f"Invalid round_id in LineageEdge: {raw_round_id!r}")
+            raw_loss = data["val_loss"]
+            if isinstance(raw_loss, bool) or not isinstance(raw_loss, (int, float)):
+                raise ValueError(f"Invalid val_loss in LineageEdge: {raw_loss!r}")
+            val_loss = float(raw_loss)
+            if not math.isfinite(val_loss):
+                raise ValueError("Non-finite val_loss in LineageEdge")
+            if val_loss == 0.0:
+                val_loss = 0.0
+
             edge = cls(
-                format_version=int(data["format_version"]),
+                format_version=raw_ver,
                 parent_checkpoint_digest=str(data["parent_checkpoint_digest"]),
-                round_id=int(data["round_id"]),
+                round_id=raw_round_id,
                 child_checkpoint_digest=str(data["child_checkpoint_digest"]),
                 lineage_hash=str(data["lineage_hash"]),
                 spec_digest=str(data["spec_digest"]),
-                val_loss=float(data["val_loss"]),
+                val_loss=val_loss,
             )
             validate_hex_digest(edge.parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(edge.child_checkpoint_digest, "child_checkpoint_digest")
             validate_hex_digest(edge.lineage_hash, "lineage_hash")
             validate_hex_digest(edge.spec_digest, "spec_digest")
-            if edge.round_id < 1 or not math.isfinite(edge.val_loss):
-                raise ValueError("Invalid round_id or non-finite val_loss in LineageEdge")
             return edge
         except (KeyError, TypeError, ValueError) as exc:
             raise CheckpointIntegrityError(f"Malformed lineage edge: {exc}") from exc
@@ -275,12 +517,31 @@ def _write_and_fsync(path: Path, data: bytes) -> None:
 class CheckpointStore:
     """Immutable, atomic, BLAKE3 content-addressed checkpoint and lineage edge store."""
 
-    def __init__(self, root_dir: str | Path) -> None:
+    def __init__(
+        self,
+        root_dir: str | Path,
+        *,
+        max_metadata_bytes: int = DEFAULT_MAX_METADATA_BYTES,
+        max_tensor_bytes: int = DEFAULT_MAX_TENSOR_BYTES,
+    ) -> None:
+        if isinstance(max_metadata_bytes, bool) or not isinstance(max_metadata_bytes, int) or max_metadata_bytes < 1:
+            raise ValidationError(
+                f"max_metadata_bytes must be a positive integer, got {max_metadata_bytes!r}"
+            )
+        if isinstance(max_tensor_bytes, bool) or not isinstance(max_tensor_bytes, int) or max_tensor_bytes < 1:
+            raise ValidationError(
+                f"max_tensor_bytes must be a positive integer, got {max_tensor_bytes!r}"
+            )
         self.root_dir = Path(root_dir).resolve()
+        self.max_metadata_bytes = max_metadata_bytes
+        self.max_tensor_bytes = max_tensor_bytes
         self.checkpoints_dir = self.root_dir / "checkpoints"
         self.edges_dir = self.root_dir / "edges"
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
         self.edges_dir.mkdir(parents=True, exist_ok=True)
+        # Verify store directories themselves are real directories (not symlinks)
+        os.close(_open_store_dir_fd(self.root_dir, ("checkpoints",)))
+        os.close(_open_store_dir_fd(self.root_dir, ("edges",)))
 
     def checkpoint_path(self, digest: str) -> Path:
         try:
@@ -298,8 +559,72 @@ class CheckpointStore:
             raise CheckpointIntegrityError(f"Invalid round_id for lineage edge: {round_id!r}")
         return self.edges_dir / f"{parent_checkpoint_digest}_r{round_id}.json"
 
+    def resolve_staging_dir(
+        self,
+        staging_name: str,
+        *,
+        expected_child_digest: str | None = None,
+    ) -> Path:
+        """Validate that ``staging_name`` is a generated non-symlink child directly inside checkpoints_dir."""
+        _validate_single_component(staging_name)
+        match = _STAGING_NAME_RE.fullmatch(staging_name)
+        if match is None:
+            raise CheckpointIntegrityError(
+                f"Invalid staging directory basename {staging_name!r}: does not match generated staging format"
+            )
+        if expected_child_digest is not None:
+            try:
+                validate_hex_digest(expected_child_digest, "expected_child_digest")
+            except ValueError as exc:
+                raise CheckpointIntegrityError(str(exc)) from exc
+            if match.group(1) != expected_child_digest[:16]:
+                raise CheckpointIntegrityError(
+                    f"Staging directory {staging_name!r} prefix does not match child digest "
+                    f"{expected_child_digest[:16]!r}"
+                )
+
+        dir_fd = _open_store_dir_fd(self.root_dir, ("checkpoints",))
+        try:
+            try:
+                st = os.stat(staging_name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    raise CheckpointIntegrityError(
+                        f"Staging path {staging_name!r} is a symlink; refusing access"
+                    )
+                if not stat.S_ISDIR(st.st_mode):
+                    raise CheckpointIntegrityError(
+                        f"Staging path {staging_name!r} is not a directory"
+                    )
+        finally:
+            os.close(dir_fd)
+
+        candidate = self.checkpoints_dir / staging_name
+        if candidate.parent != self.checkpoints_dir:
+            raise CheckpointIntegrityError(
+                f"Staging path {staging_name!r} escapes checkpoints_dir"
+            )
+        return candidate
+
     def exists(self, digest: str) -> bool:
-        return (self.checkpoint_path(digest) / "manifest.json").is_file()
+        try:
+            validate_hex_digest(digest, "checkpoint_digest")
+        except ValueError as exc:
+            raise CheckpointIntegrityError(str(exc)) from exc
+        try:
+            dir_fd = _open_store_dir_fd(self.root_dir, ("checkpoints", digest))
+        except CheckpointIntegrityError:
+            return False
+        try:
+            try:
+                st = os.stat("manifest.json", dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                return False
+            return stat.S_ISREG(st.st_mode)
+        finally:
+            os.close(dir_fd)
 
     def stage_checkpoint(
         self,
@@ -317,8 +642,7 @@ class CheckpointStore:
             raise ValidationError("weights state dict cannot be empty")
         if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
             raise ValidationError(f"round_id must be a non-negative integer, got {round_id!r}")
-        if isinstance(val_loss, bool) or not isinstance(val_loss, (int, float)) or not math.isfinite(float(val_loss)):
-            raise ValidationError(f"val_loss must be finite, got {val_loss!r}")
+        val_f = _normalize_finite_loss(val_loss, "val_loss")
         try:
             validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
             validate_hex_digest(lineage_hash, "lineage_hash")
@@ -334,6 +658,7 @@ class CheckpointStore:
             round_id=round_id,
             parent_checkpoint_digest=parent_checkpoint_digest,
             lineage_hash=lineage_hash,
+            val_loss=val_f,
         )
         if round_id >= 1 and child_digest == parent_checkpoint_digest:
             raise CheckpointIntegrityError(
@@ -351,11 +676,14 @@ class CheckpointStore:
             weights_digest=blake3_hex(weights_bytes),
             outer_state_digest=blake3_hex(outer_bytes),
             model_config=model_config.to_dict(),
-            val_loss=float(val_loss),
+            val_loss=val_f,
         )
 
-        tmp_dir = self.checkpoints_dir / f".tmp-{child_digest[:16]}-{os.getpid()}-{secrets.token_hex(6)}"
-        tmp_dir.mkdir(parents=True, exist_ok=False)
+        # Ensure store checkpoints directory is a real directory before staging
+        os.close(_open_store_dir_fd(self.root_dir, ("checkpoints",)))
+        staging_name = f".tmp-{child_digest[:16]}-{os.getpid()}-{secrets.token_hex(6)}"
+        tmp_dir = self.checkpoints_dir / staging_name
+        tmp_dir.mkdir(parents=False, exist_ok=False)
         try:
             w_filename = "weights.safetensors" if weights_fmt == "safetensors" else "weights.bin"
             _write_and_fsync(tmp_dir / w_filename, weights_bytes)
@@ -367,7 +695,7 @@ class CheckpointStore:
             _write_and_fsync(tmp_dir / "manifest.json", canonical_json_bytes(manifest.to_dict()))
             _fsync_dir(tmp_dir)
         except Exception:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            safe_rmtree_direct_child(self.checkpoints_dir, staging_name)
             raise
         return manifest, tmp_dir
 
@@ -382,8 +710,30 @@ class CheckpointStore:
         checkpoint already existed.
         """
         target_dir = self.checkpoint_path(manifest.child_checkpoint_digest)
+        validated_tmp = self.resolve_staging_dir(
+            tmp_dir.name, expected_child_digest=manifest.child_checkpoint_digest
+        )
+        if tmp_dir.parent != self.checkpoints_dir or validated_tmp != tmp_dir:
+            raise CheckpointIntegrityError(
+                f"Staged checkpoint path {tmp_dir} is not a valid direct staging child of {self.checkpoints_dir}"
+            )
         try:
-            if target_dir.exists():
+            ckpts_fd = _open_store_dir_fd(self.root_dir, ("checkpoints",))
+            try:
+                try:
+                    st = os.stat(manifest.child_checkpoint_digest, dir_fd=ckpts_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    target_exists = False
+                else:
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                        raise CheckpointIntegrityError(
+                            f"Target checkpoint entry {manifest.child_checkpoint_digest} is a symlink or non-directory"
+                        )
+                    target_exists = True
+            finally:
+                os.close(ckpts_fd)
+
+            if target_exists:
                 existing = self.load_checkpoint(manifest.child_checkpoint_digest)
                 if existing.manifest != manifest:
                     raise CheckpointIntegrityError(
@@ -396,13 +746,16 @@ class CheckpointStore:
                         f"parent={manifest.parent_checkpoint_digest}, "
                         f"lineage={manifest.lineage_hash})"
                     )
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)
                 return False
-            os.rename(tmp_dir, target_dir)
+            os.rename(validated_tmp, target_dir)
             _fsync_dir(self.checkpoints_dir)
             return True
         except Exception:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            try:
+                safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)
+            except CheckpointIntegrityError:
+                pass
             raise
 
     def save_checkpoint(
@@ -435,7 +788,22 @@ class CheckpointStore:
         Returns True if a new edge file was created, False if an identical edge existed.
         """
         target = self.edge_path(edge.parent_checkpoint_digest, edge.round_id)
-        if target.exists():
+        edges_fd = _open_store_dir_fd(self.root_dir, ("edges",))
+        try:
+            try:
+                st = os.stat(target.name, dir_fd=edges_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                target_exists = False
+            else:
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise CheckpointIntegrityError(
+                        f"Lineage edge path {target.name!r} is a symlink or non-regular file"
+                    )
+                target_exists = True
+        finally:
+            os.close(edges_fd)
+
+        if target_exists:
             existing = self.load_lineage_edge(edge.parent_checkpoint_digest, edge.round_id)
             if existing != edge:
                 raise CheckpointIntegrityError(
@@ -468,13 +836,17 @@ class CheckpointStore:
 
     def load_lineage_edge(self, parent_checkpoint_digest: str, round_id: int) -> LineageEdge:
         path = self.edge_path(parent_checkpoint_digest, round_id)
-        if not path.is_file():
-            raise CheckpointIntegrityError(
-                f"Lineage edge ({parent_checkpoint_digest}, round_id={round_id}) not found"
-            )
+        raw = read_store_file_bounded(
+            self.root_dir,
+            ("edges",),
+            path.name,
+            max_bytes=self.max_metadata_bytes,
+            missing_ok=False,
+        )
+        assert raw is not None
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointIntegrityError(f"Corrupted lineage edge {path.name}: {exc}") from exc
         edge = LineageEdge.from_dict(data)
         if edge.parent_checkpoint_digest != parent_checkpoint_digest or edge.round_id != round_id:
@@ -489,6 +861,9 @@ class CheckpointStore:
         round_id: int,
         child_checkpoint_digest: str,
         round_spec: RoundSpec,
+        *,
+        expected_parent_val_loss: float | None = None,
+        expected_child_val_loss: float | None = None,
     ) -> LineageEdge:
         """Reload and strictly verify persisted parent, child, and lineage edge from disk."""
         if round_spec.parent_checkpoint_digest != parent_checkpoint_digest:
@@ -534,6 +909,41 @@ class CheckpointStore:
             )
         if child.manifest.model_config != parent.manifest.model_config:
             raise CheckpointIntegrityError("Persisted child model_config differs from parent")
+
+        # Validate finite and consistent validation loss across parent, child manifest, edge, and gate result
+        if (
+            not math.isfinite(parent.manifest.val_loss)
+            or not math.isfinite(child.manifest.val_loss)
+            or not math.isfinite(edge.val_loss)
+        ):
+            raise CheckpointIntegrityError("Non-finite val_loss in persisted checkpoint or lineage edge")
+        if child.manifest.val_loss != edge.val_loss:
+            raise CheckpointIntegrityError(
+                f"Persisted child manifest val_loss ({child.manifest.val_loss}) != "
+                f"lineage edge val_loss ({edge.val_loss})"
+            )
+
+        max_val_regression = float(round_spec.outer_optimizer_config.get("max_val_regression", 0.05))
+        if expected_child_val_loss is not None:
+            exp_child = _normalize_finite_loss(expected_child_val_loss, "expected_child_val_loss")
+            if child.manifest.val_loss != exp_child or edge.val_loss != exp_child:
+                raise CheckpointIntegrityError(
+                    f"Persisted val_loss (manifest={child.manifest.val_loss}, edge={edge.val_loss}) "
+                    f"does not match validation gate result ({exp_child})"
+                )
+        if expected_parent_val_loss is not None:
+            exp_parent = _normalize_finite_loss(expected_parent_val_loss, "expected_parent_val_loss")
+            if child.manifest.val_loss > exp_parent + max_val_regression:
+                raise CheckpointIntegrityError(
+                    f"Persisted child val_loss ({child.manifest.val_loss}) exceeds gate bound "
+                    f"({exp_parent} + {max_val_regression})"
+                )
+        elif child.manifest.val_loss > parent.manifest.val_loss + max_val_regression:
+            raise CheckpointIntegrityError(
+                f"Persisted child val_loss ({child.manifest.val_loss}) exceeds parent val_loss "
+                f"({parent.manifest.val_loss}) + max_val_regression ({max_val_regression})"
+            )
+
         return edge
 
     def save_genesis(
@@ -555,15 +965,23 @@ class CheckpointStore:
         )
 
     def load_checkpoint(self, digest: str) -> CheckpointRecord:
-        """Load and strictly verify BLAKE3 integrity of a stored checkpoint."""
-        ckpt_dir = self.checkpoint_path(digest)
-        manifest_path = ckpt_dir / "manifest.json"
-        if not manifest_path.is_file():
-            raise CheckpointIntegrityError(f"Checkpoint {digest} not found in store")
-
+        """Load and strictly verify BLAKE3 integrity of a stored checkpoint without following symlinks."""
         try:
-            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            validate_hex_digest(digest, "checkpoint_digest")
+        except ValueError as exc:
+            raise CheckpointIntegrityError(str(exc)) from exc
+
+        manifest_raw = read_store_file_bounded(
+            self.root_dir,
+            ("checkpoints", digest),
+            "manifest.json",
+            max_bytes=self.max_metadata_bytes,
+            missing_ok=False,
+        )
+        assert manifest_raw is not None
+        try:
+            manifest_data = json.loads(manifest_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointIntegrityError(f"Corrupted manifest.json for {digest}: {exc}") from exc
 
         manifest = CheckpointManifest.from_dict(manifest_data)
@@ -573,10 +991,14 @@ class CheckpointStore:
             )
 
         w_filename = "weights.safetensors" if manifest.weights_format == "safetensors" else "weights.bin"
-        w_path = ckpt_dir / w_filename
-        if not w_path.is_file():
-            raise CheckpointIntegrityError(f"Missing {w_filename} in checkpoint {digest}")
-        weights_bytes = w_path.read_bytes()
+        weights_bytes = read_store_file_bounded(
+            self.root_dir,
+            ("checkpoints", digest),
+            w_filename,
+            max_bytes=self.max_tensor_bytes,
+            missing_ok=False,
+        )
+        assert weights_bytes is not None
         if blake3_hex(weights_bytes) != manifest.weights_digest:
             raise CheckpointIntegrityError(
                 f"BLAKE3 mismatch for {w_filename} in checkpoint {digest}"
@@ -590,10 +1012,15 @@ class CheckpointStore:
                 if manifest.outer_state_format == "safetensors"
                 else "outer_state.bin"
             )
-            o_path = ckpt_dir / o_filename
-            if not o_path.is_file():
-                raise CheckpointIntegrityError(f"Missing {o_filename} in checkpoint {digest}")
-            outer_bytes = o_path.read_bytes()
+            loaded_outer = read_store_file_bounded(
+                self.root_dir,
+                ("checkpoints", digest),
+                o_filename,
+                max_bytes=self.max_tensor_bytes,
+                missing_ok=False,
+            )
+            assert loaded_outer is not None
+            outer_bytes = loaded_outer
         if blake3_hex(outer_bytes) != manifest.outer_state_digest:
             raise CheckpointIntegrityError(
                 f"BLAKE3 mismatch for outer_state in checkpoint {digest}"
@@ -607,6 +1034,7 @@ class CheckpointStore:
             round_id=manifest.round_id,
             parent_checkpoint_digest=manifest.parent_checkpoint_digest,
             lineage_hash=manifest.lineage_hash,
+            val_loss=manifest.val_loss,
         )
         if recomputed != digest:
             raise CheckpointIntegrityError(
@@ -622,7 +1050,7 @@ class CheckpointStore:
         checkpoint_digests: list[str] | tuple[str, ...],
         round_specs: list[RoundSpec] | tuple[RoundSpec, ...],
     ) -> bool:
-        """Verify an entire genesis -> ... -> tip BLAKE3 checkpoint lineage chain."""
+        """Verify an entire genesis -> ... -> tip BLAKE3 checkpoint lineage chain (fail-closed)."""
         if len(checkpoint_digests) != len(round_specs) + 1:
             raise CheckpointIntegrityError(
                 f"Expected {len(round_specs) + 1} checkpoints for {len(round_specs)} rounds, "
@@ -665,7 +1093,7 @@ class CheckpointStore:
                     f"Checkpoint {child_digest} lineage_hash mismatch: "
                     f"{child.manifest.lineage_hash} != {expected_lineage}"
                 )
-            if self.edge_path(parent_digest, spec.round_id).is_file():
-                self.verify_persisted_edge(parent_digest, spec.round_id, child_digest, spec)
+            # Committed lineage edge is mandatory for every non-genesis step (fail closed)
+            self.verify_persisted_edge(parent_digest, spec.round_id, child_digest, spec)
             prev_round_id = child.manifest.round_id
         return True
