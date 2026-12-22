@@ -293,6 +293,7 @@ Paths are relative to the repository root. **New** marks files added by Issue #2
 | [crates/pu-sandbox/src/linux/monitor.rs](../../crates/pu-sandbox/src/linux/monitor.rs) | Pass worker/probe selection through the monitored launch and teardown path. |
 | [crates/pu-sandbox/src/linux/gpu_tests.rs](../../crates/pu-sandbox/src/linux/gpu_tests.rs) **New** | CPU-host policy, native refusal, device and live Landlock/seccomp tests. |
 | [crates/pu-sandbox/tests/redteam_issue_26.rs](../../crates/pu-sandbox/tests/redteam_issue_26.rs) **New** | Permanent node spoofing, pre-launch refusal, filter emulator and live syscall regressions. |
+| [crates/pu-sandbox/tests/gpu_portability.rs](../../crates/pu-sandbox/tests/gpu_portability.rs) **New** | Check the [shared fixture](../../crates/pu-sandbox/tests/support/gpu.rs) against the native seccomp guard and all eight optional-device combinations. |
 | [crates/pu-supervisor/Cargo.toml](../../crates/pu-supervisor/Cargo.toml) | Offline verifier development dependencies, not production verification. |
 | [crates/pu-supervisor/src/launcher/execution.rs](../../crates/pu-supervisor/src/launcher/execution.rs) **New** | `StageLaunchPlan`, strict options, class-bound replies and negative unit tests. |
 | [crates/pu-supervisor/src/launcher/mod.rs](../../crates/pu-supervisor/src/launcher/mod.rs) | Probe-before-pair sequencing, readiness and failed-probe reaping tests. |
@@ -320,15 +321,15 @@ python3 check.py
 git diff --check
 ```
 
-To isolate Issue #27 after building the binaries:
+To run the GitHub Issue #27 tests after building the binaries, use the original `issue_26` regression filenames:
 
 ```sh
-cargo test -p pu-sandbox --test redteam_issue_26
+cargo test -p pu-sandbox --test gpu_portability --test redteam_issue_26
 pytest -q -rs python/pu_worker/tests/test_redteam_issue_26.py
 pytest -q -rs python/pu_worker/tests/test_gpu_and_dtype.py
 ```
 
-Run the Rust red-team suite on an x86-64 CPU test host: its emulator uses the x86-64 audit identifier, and its device-spoof test asserts that the optional NVIDIA nodes are absent. Use the [delegated shell](#delegate-the-memory-controller) for the separate ignored cgroup test and real GPU runs. Do not remove live device nodes to satisfy a fixture.
+The Rust emulator selects the Linux audit ID for the compilation target (`x86_64`, `aarch64` or `riscv64`). The device-spoof matrix supplies synthetic NVIDIA metadata, so it needs no changes to host devices. Only `NotFound` permits an optional node to be omitted. A regular file or a permission error fails admission. The live syscall test installs the native filter in a child; it does not run CUDA. Use the [delegated shell](#delegate-the-memory-controller) for the separate ignored cgroup test and real GPU runs.
 
 When `torch.cuda.is_available()` is false, four Python cases skip with `requires an NVIDIA CUDA device`. On a configured host they run BF16 and FP16 two-process splits against a CUDA FP32 reference, check both masks and cgroup cleanup, measure a 12,288-position decode peak against preflight, and check allocator recovery after warm-up, free and cancellation. A 257 MiB allocation must fail under the 256 MiB allocator cap.
 

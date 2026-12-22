@@ -21,7 +21,9 @@ const ALLOW: u32 = 0x7fff_0000;
 const EPERM: u32 = 0x0005_0001;
 const ENOSYS: u32 = 0x0005_0026;
 const USER_NOTIF: u32 = 0x7fc0_0000;
-const AUDIT_X86_64: u32 = 0xc000_003e;
+
+#[path = "support/gpu.rs"]
+mod gpu;
 
 #[derive(Default)]
 struct Emu {
@@ -32,7 +34,8 @@ impl Emu {
     fn run(&mut self, code: &[libc::sock_filter], nr: i64, args: [u64; 6]) -> u32 {
         let mut data = [0u8; 64];
         data[..4].copy_from_slice(&(nr as u32).to_le_bytes());
-        data[4..8].copy_from_slice(&AUDIT_X86_64.to_le_bytes());
+        let arch = gpu::audit_arch(std::env::consts::ARCH);
+        data[4..8].copy_from_slice(&arch.to_le_bytes());
         for (i, arg) in args.iter().enumerate() {
             data[16 + i * 8..24 + i * 8].copy_from_slice(&arg.to_le_bytes());
         }
@@ -268,7 +271,19 @@ fn rt_gpu_device_node_spoof_matrix() {
         Path::new("/dev/nvidia-uvm-tools"),
         Path::new("/dev/nvidia-modeset"),
     ];
-    assert!(optional.iter().all(|p| !p.exists()));
+    for present in [&[][..], &optional[..]] {
+        let mut nodes = required.to_vec();
+        nodes.extend_from_slice(present);
+        let inspect = gpu::character_nodes(&nodes);
+        for path in optional {
+            if present.contains(&path) {
+                assert!(inspect(path).unwrap().is_char_device());
+            } else {
+                assert_eq!(inspect(path).unwrap_err().kind(), io::ErrorKind::NotFound);
+            }
+        }
+        assert_eq!(validate_gpu_policy_and_paths(GPU, inspect).unwrap(), nodes);
+    }
 
     // Disabled never inspects a path.
     let touched = AtomicBool::new(false);
