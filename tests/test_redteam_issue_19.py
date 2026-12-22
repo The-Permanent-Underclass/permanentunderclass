@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -302,6 +303,37 @@ class RedTeamTests(unittest.TestCase):
         out = json.loads(run.stdout)
         self.assertEqual(out["stage_count"], 15)
         self.assertTrue(all(s["headroom_bytes"] >= 0 for s in out["stages"]))
+
+    # --- N=1000 histogram x count >= L must stay bounded for BOTH strategies ---
+    def test_thousand_class_inflated_histogram_bounded_time(self):
+        layers = 80
+        config = {"num_hidden_layers": layers, "hidden_size": 2, "vocab_size": 4,
+                  "num_attention_heads": 1, "intermediate_size": 4,
+                  "torch_dtype": "bfloat16"}
+        weights = {f"model.layers.{i}.mlp.up_proj.weight": "m.safetensors"
+                   for i in range(layers)}
+        # 1000 distinct classes x 80 copies each (~130 KB JSON). Largest-remainder
+        # expands min(L,count) per class into 80,000 slots and runs the prefix DP
+        # over all of them; spec requires N=1000 histograms in milliseconds.
+        classes = [{"class_name": f"GPU_{i}", "count": layers, "memory_bytes": 10**12,
+                    "usable_memory_bytes": 100_000 + i, "mem_bw_gbps": 100 + i,
+                    "compute_tflops": 50} for i in range(1000)]
+        self.write(config=config, index={"weight_map": weights},
+                   fleet={"classes": classes})
+        for strategy in ("dp", "largest-remainder"):
+            with self.subTest(strategy=strategy):
+                started = time.monotonic()
+                try:
+                    run = self.run_cli("--ctx-len", "1", "--strategy", strategy, timeout=4)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{strategy} exceeded 4s on a 1000-class histogram")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertLess(time.monotonic() - started, 4)
+                out = json.loads(run.stdout)
+                self.assertEqual(out["stages"][0]["layer_start"], 0)
+                self.assertEqual(out["stages"][-1]["layer_end"], layers)
+                self.assertTrue(all(stage["headroom_bytes"] >= 0 for stage in out["stages"]))
+                self.assertLessEqual(out["stage_count"], layers)
 
 
 if __name__ == "__main__":
