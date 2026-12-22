@@ -6,6 +6,8 @@ import os
 import struct
 from pathlib import Path
 
+_MAX_JSON_BYTES = 100_000_000
+
 
 def integer(value, field, minimum=0):
     if type(value) is not int or value < minimum:
@@ -41,7 +43,15 @@ def _decode(data):
 
 
 def read_json(path):
-    return _decode(Path(path).read_bytes())
+    with Path(path).open("rb") as stream:
+        length = os.fstat(stream.fileno()).st_size
+        if length > _MAX_JSON_BYTES:
+            raise ValueError("JSON exceeds metadata size limit")
+        # Bound the read even if the file grows after fstat.
+        data = stream.read(length)
+        if len(data) != length or stream.read(1):
+            raise ValueError("JSON size changed during read")
+    return _decode(data)
 
 
 def elements(shape):
@@ -65,7 +75,7 @@ def _header(path):
             raise ValueError("truncated safetensors prefix")
         length, = struct.unpack("<Q", prefix)
         payload = os.fstat(stream.fileno()).st_size - 8 - length
-        if length > 100_000_000 or payload < 0:
+        if length > _MAX_JSON_BYTES or payload < 0:
             raise ValueError("invalid safetensors header length")
         header = mapping(_decode(stream.read(length)), "safetensors header")
 

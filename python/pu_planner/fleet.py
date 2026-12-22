@@ -1,9 +1,9 @@
 """Aggregate capacity input. No routes, peer records or per-peer speed rankings."""
 
-import math
 import re
 from collections import Counter
 from dataclasses import dataclass
+from sys import float_info
 
 from ._inputs import integer, mapping, read_json
 
@@ -28,12 +28,12 @@ class Slot:
     def available(self):
         return self.usable_bytes - self.pending_bytes
 
-
-def _rate(bucket, field, default):
-    value = bucket.get(field, default)
-    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"expected positive finite {field}")
-    return value
+    def validate_rates(self):
+        # Reject subnormal denominators and overflow in decimal unit conversions.
+        for field, scale in (("uplink_mbps", 1e6), ("mem_bw_gbps", 1e9), ("compute_tflops", 1e12)):
+            value = getattr(self, field)
+            if type(value) not in (int, float) or not float_info.min <= value < float_info.max / scale:
+                raise ValueError(f"invalid hardware rate: {field}")
 
 
 def load_fleet(path):
@@ -73,8 +73,10 @@ def load_fleet(path):
             reservations = Counter(integer(p, "pending_bytes") for p in pending)
         else:
             reservations = {integer(pending, "pending_bytes"): count}
-        rates = (_rate(bucket, "uplink_mbps", 4.0), _rate(bucket, "mem_bw_gbps", 500.0),
-                 _rate(bucket, "compute_tflops", 50.0))
+        rates = (bucket.get("uplink_mbps", 4.0), bucket.get("mem_bw_gbps", 500.0),
+                 bucket.get("compute_tflops", 50.0))
         for pending_bytes, copies in reservations.items():
-            fleet[Slot(name, usable, workspace, pending_bytes, *rates)] += copies
+            slot = Slot(name, usable, workspace, pending_bytes, *rates)
+            slot.validate_rates()
+            fleet[slot] += copies
     return fleet

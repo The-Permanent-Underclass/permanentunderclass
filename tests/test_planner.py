@@ -5,6 +5,7 @@ import struct
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -78,12 +79,12 @@ class PlannerTests(unittest.TestCase):
     def hardware(self, *classes):
         self.fleet.write_text(json.dumps({"classes": classes}))
 
-    def cli(self, *flags, command="plan", code=0):
+    def cli(self, *flags, command="plan", code=0, timeout=15):
         args = [sys.executable, "-m", "pu_planner", command, "--config", self.config,
                 "--index", self.index, "--json", *flags]
         if command == "plan":
             args.extend(["--fleet", self.fleet])
-        run = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=15)
+        run = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(run.returncode, code, run.stderr)
         self.assertNotIn("Traceback", run.stderr)
         if code:
@@ -246,6 +247,24 @@ class PlannerTests(unittest.TestCase):
         self.manifest(config, {"weight_map": dict.fromkeys(sizes, "m.safetensors"), "tensor_bytes": sizes})
         self.hardware(dict(GPU, count=2, usable_memory_bytes=96))
 
+    def test_json_size_limit_before_decode(self):
+        for path in (self.config, self.index, self.fleet, self.root / "tensor_bytes.json",
+                     self.root / "tensor_shapes.json"):
+            with self.subTest(path=path.name):
+                self.small()
+                index = json.loads(self.index.read_text())
+                del index["tensor_bytes"]
+                self.index.write_text(json.dumps(index))
+                with path.open("wb") as stream:
+                    stream.truncate(100_000_001)
+                with self.assertRaisesRegex(ValueError, "metadata size limit"):
+                    if path == self.fleet:
+                        load_fleet(path)
+                    else:
+                        load_model(self.config, self.index)
+                self.cli(code=2)
+                path.unlink()
+
     def test_single_stage_boundary_charge_and_custom_reserve(self):
         self.small((40,))
         index = json.loads(self.index.read_text())
@@ -363,6 +382,48 @@ class PlannerTests(unittest.TestCase):
             self.hardware(*large, dict(small, pending_bytes=[2] * 5 + [3]))
             self.cli(*args, code=1)
 
+    def test_capacity_shortfall_at_spikes_and_remote_boundaries(self):
+        # Aggregate bytes suffice, but two blocks compete for one eligible slot.
+        weights = [350 + i * 47 % 180 for i in range(118)]
+        fast = [dict(GPU, class_name=f"fast_{i}", count=1, usable_memory_bytes=3600,
+                     mem_bw_gbps=5000 + i) for i in range(13)]
+        medium = [dict(GPU, class_name=f"medium_{i}", count=1, usable_memory_bytes=400 + i * 160,
+                       mem_bw_gbps=100 + i) for i in range(30)]
+        for remote in (False, True):
+            self.small(weights if remote else weights + [8000, 8000])
+            flags = ["--ctx-len", "1"]
+            if remote:
+                index = json.loads(self.index.read_text())
+                for name in ("model.embed_tokens.weight", "lm_head.weight"):
+                    index["weight_map"][name] = "m.safetensors"
+                    index["tensor_bytes"][name] = 7500
+                self.index.write_text(json.dumps(index))
+                flags.append("--remote-boundary")
+            large = dict(GPU, class_name="big", count=1, mem_bw_gbps=50,
+                         usable_memory_bytes=8200 if remote else 8008)
+            self.hardware(large, *fast, *medium)
+            for strategy in ("dp", "largest-remainder"):
+                with self.subTest(remote=remote, strategy=strategy):
+                    self.cli(*flags, "--strategy", strategy, code=1, timeout=0.8)
+            # Restore the second eligible slot. Even after timing refinement
+            # exhausts its budget, both heavy blocks must be placed exactly once.
+            self.hardware(dict(large, count=2), *fast, *medium)
+            output = self.cli(*flags, timeout=3)
+            self.assert_plan(output)
+            self.assertEqual(sum(s["class_name"] == "big" for s in output["stages"]), 2)
+
+    def test_bounded_capacity_frontier_without_spikes(self):
+        # Slot k fits at most k layers: even 25 * 1030 < 26 * 1000.
+        # Every capacity is a real span. The byte and maximum-block bounds
+        # pass, but no ordering can fit the 326th layer on these 25 slots.
+        fleet = [dict(GPU, class_name=f"GPU_{k}", count=1, usable_memory_bytes=1030 * k,
+                      mem_bw_gbps=100 + k) for k in range(1, 26)]
+        self.small([1022] * 25 + [992] * 301)
+        self.hardware(*fleet)
+        self.cli("--ctx-len", "1", code=1, timeout=1)
+        self.hardware(*fleet, dict(GPU, count=1, usable_memory_bytes=1000))
+        self.assert_plan(self.cli("--ctx-len", "1"))
+
     def test_thousand_performance_buckets_reserve_interior_capacity(self):
         self.small((40,) * 39 + (80,) + (40,) * 40)
         self.hardware(dict(GPU, count=1, class_name="large", usable_memory_bytes=88),
@@ -379,6 +440,16 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(stage["pending_bytes"], pending)
                 self.assertEqual(stage["available_bytes"], 80 - pending)
 
+    def test_bandwidth_order_only_for_read_bound_classes(self):
+        self.small()
+        model = load_model(self.config, self.index)
+        for flops, expected in ((50, "fast_memory"), (0.01, "balanced")):
+            self.hardware(dict(GPU, class_name="balanced", count=1, usable_memory_bytes=192),
+                          dict(GPU, class_name="fast_memory", count=1, usable_memory_bytes=192,
+                               mem_bw_gbps=1000, compute_tflops=flops))
+            output = plan(model, load_fleet(self.fleet), ctx_len=1)
+            self.assertEqual([s["class_name"] for s in output["stages"]], [expected])
+
     def test_dp_chooses_more_stages_if_one_slow_hop_costs_more(self):
         self.small()
         self.hardware(dict(GPU, count=1, usable_memory_bytes=192, uplink_mbps=0.00001),
@@ -386,6 +457,32 @@ class PlannerTests(unittest.TestCase):
         result = self.cli("--ctx-len", "1")
         self.assert_plan(result)
         self.assertEqual([s["class_name"] for s in result["stages"]], [APPLE["class_name"]] * 2)
+
+    def test_extreme_rates_rejected_by_loader_api_and_cli(self):
+        self.small((40,))
+        model = load_model(self.config, self.index)
+        slot = next(iter(load_fleet(self.fleet)))
+        for field in ("uplink_mbps", "mem_bw_gbps", "compute_tflops"):
+            for value in (1e-320, 1e308):
+                with self.subTest(field=field, value=value):
+                    rates = {field: value}
+                    self.hardware(dict(GPU, **rates))
+                    with self.assertRaises(ValueError):
+                        load_fleet(self.fleet)
+                    with self.assertRaises(ValueError):
+                        plan(model, {replace(slot, **rates): 1}, ctx_len=1)
+                    self.cli("--ctx-len", "1", code=2)
+
+    def test_normal_rate_overflow_in_stage_or_final_milliseconds(self):
+        for weight in (6_000_000_000, 40_000_000):
+            self.small((weight,))
+            self.hardware(dict(GPU, count=1, mem_bw_gbps=3e-308))
+            model, fleet = load_model(self.config, self.index), load_fleet(self.fleet)
+            for strategy in ("dp", "largest-remainder"):
+                with self.subTest(weight=weight, strategy=strategy):
+                    with self.assertRaisesRegex(ValueError, "timing"):
+                        plan(model, fleet, ctx_len=1, strategy=strategy)
+                    self.cli("--ctx-len", "1", "--strategy", strategy, code=2)
 
     def test_malformed_fleet_and_identity_rejected(self):
         self.small()

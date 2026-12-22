@@ -10,7 +10,7 @@ python3 -m pu_planner plan --config config.json --index model.safetensors.index.
   --weight-dtype int4_g128 --forbidden-cuts 1,2 --strategy dp --json
 ```
 
-`size` reports bytes in layer order, starting at layer 0. The default context is 4,096 tokens, batch 1, BF16 KV. `auto` infers the weight rate from quantization metadata or the configured dtype (default BF16). Tensor bytes from local safetensors headers or `tensor_bytes` take precedence over inferred sizes, even with an explicit weight dtype. The planner checks matching byte counts when both are present. It reads headers, not payloads.
+`size` reports bytes in layer order, starting at layer 0. The default context is 4,096 tokens, batch 1, BF16 KV. `auto` infers the weight rate from quantization metadata or the configured dtype (default BF16). Tensor bytes from local safetensors headers or `tensor_bytes` take precedence over inferred sizes, even with an explicit weight dtype. The planner checks matching byte counts when both are present. It reads headers, not payloads. Each JSON input, sidecar and safetensors header is limited to 100,000,000 bytes before decoding.
 
 For absent shards, supply `tensor_bytes` or `tensor_shapes` as a tensor-name map in the index, its `metadata` object, or sibling `tensor_bytes.json` / `tensor_shapes.json` files. Otherwise the planner derives individual tensor shapes from names and architecture dimensions. It rounds inferred bytes up per tensor. `metadata.total_size` never supplies missing layers.
 
@@ -36,10 +36,14 @@ Use hardware labels, not hostnames. The planner accepts only aggregate fields. I
 
 ## Strategies and results
 
-`dp` minimizes estimated decode time over legal cuts and shortlisted buckets. Stage time is the larger of resident weight-plus-KV read time and matrix compute time (two FLOPs per parameter per batch row). Defaults: 500 GB/s and 50 TFLOP/s. Each stage pays one outgoing hop; the client adds one ingress hop. The link model uses BF16 hidden rows, 200 ms RTT and the minimum of class uplink, 4 MB/s circuit, 10 MB/s guard and 500 × 498 bytes per RTT of SENDME credit. `uplink_mbps` uses decimal MB/s.
+`dp` minimizes estimated decode time over legal cuts and shortlisted buckets. Stage time is the larger of resident weight-plus-KV read time and matrix compute time (two FLOPs per parameter per batch row). Defaults: 500 GB/s and 50 TFLOP/s. Each stage pays one outgoing hop; the client adds one ingress hop. The link model uses BF16 hidden rows, 200 ms RTT and the minimum of class uplink, 4 MB/s circuit, 10 MB/s guard and 500 × 498 bytes per RTT of SENDME credit. `uplink_mbps` uses decimal MB/s. Rates must be positive, normal floating-point values that stay finite after unit conversion. Non-finite timings are invalid input.
 
-The timing DP adds counters only for overdrawn hardware buckets. If the shortlist lacks capacity or needs more than 4,096 inventory states, the planner compares three orders: largest spans assigned first to their fastest fitting classes, ascending capacity, and descending capacity. Each order allows skips and new cuts. If none fits, a separate capacity DP tracks the furthest legal prefix for each remaining set of capacities. It can reserve large slots for interior blocks or both remote boundaries regardless of class speed.
+Both strategies first check indivisible blocks between legal cuts. For each block size, the combined demand of all blocks at least that large must fit in slots of at least that capacity. Multiple blocks may share a slot.
+
+The timing DP adds counters only for overdrawn hardware buckets. If the shortlist lacks capacity, needs more than 4,096 inventory states per cut or exceeds 300,000 transitions in a refinement, the planner compares three orders. It assigns the largest spans first to their fastest fitting classes and also tries the largest available slots in ascending and descending capacity order. Each order allows skips and new cuts.
+
+If none fits, a capacity DP tries alternative orders. It drops inventories that cannot cover the remaining bytes or the heaviest remaining block. For identical inventories it keeps the furthest legal cut. It expands at most 128 inventories per stage, preferring the most remaining slack, then the furthest cut. This bounded search can miss an order outside the shortlist; every returned plan still satisfies the exact byte, inventory and cut constraints.
 
 `largest-remainder` apportions layers by net capacity, then minimizes deviations from those quotas under byte and cut constraints. If that order cannot fit, it retries with the ring planner.
 
-Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no byte-feasible legal split, `2` invalid input.
+Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no byte-feasible legal split found, `2` invalid input.
