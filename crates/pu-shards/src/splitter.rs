@@ -278,7 +278,7 @@ fn merge_metadata_budgeted(
     manifest_path: &Path,
 ) -> Result<()> {
     // Share the exact same expanded-memory accounting rule (`MAP_ENTRY_OVERHEAD_BYTES + k.len() + v.len()`)
-    // used by `deserialize_bounded_metadata_map` and `ModelManifest::validate` (`INV-2`, `INV-7`, `S2`).
+    // used by `deserialize_bounded_metadata_map_mode` and `ModelManifest::validate` (`INV-2`, `INV-7`, `S2`).
     let max_expanded = max_manifest_bytes.min(MAX_METADATA_EXPANDED_BYTES as u64);
     for (k, v) in src {
         if dst.contains_key(&k) {
@@ -417,6 +417,19 @@ fn load_hf_model_sources(
                 ));
             }
 
+            // Reject the complete set of index paths before opening any source.
+            for path in &index.weight_map.files {
+                validate_safe_rel_path(path)?;
+                if Path::new(path)
+                    .extension()
+                    .is_none_or(|ext| ext != "safetensors")
+                {
+                    return Err(ShardError::InvalidConfig(
+                        "weight_map must reference .safetensors files".into(),
+                    ));
+                }
+            }
+
             tensors
                 .try_reserve_exact(index.weight_map.tensor_to_file.len())
                 .map_err(|_| ShardError::MemoryLimitExceeded {
@@ -440,7 +453,6 @@ fn load_hf_model_sources(
                 })?;
             for rel_file in &index.weight_map.files {
                 probe_alloc_headroom(METADATA_ENTRY_HEADROOM_BYTES, "source header reader")?;
-                validate_safe_rel_path(rel_file)?;
                 let (full_path, mut file, _) = input_dir.open_regular_rel(rel_file)?;
                 let header =
                     parse_safetensors_header_for_source(&mut file, &full_path, &mut desc_budget)?;
@@ -1432,6 +1444,7 @@ where
         state_width_multiplier: loaded.config.state_width_multiplier(),
         attn_res_blocks: loaded.config.attn_res_blocks,
         recurrent_state_bytes_per_layer: loaded.config.recurrent_state_bytes_per_layer.unwrap_or(0),
+        layer_types: loaded.config.layer_types,
         csa_window_size: loaded.config.csa_window_size,
         storage_total_bytes: Some(storage_total_bytes),
         active_vram_weight_bytes: Some(storage_total_bytes),

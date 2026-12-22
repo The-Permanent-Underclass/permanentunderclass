@@ -14,6 +14,7 @@ use crate::classify::{
     classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
     TensorPlacement,
 };
+use crate::config::{validate_layer_types, BoundedLayerTypesVec, LayerState};
 use crate::error::{Result, ShardError};
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
@@ -46,6 +47,19 @@ const HEAP_ALLOC_OVERHEAD_BYTES: usize = 32;
 
 const MAX_MODEL_LAYERS_USIZE: usize = MAX_MODEL_LAYERS as usize;
 const MAX_LEGAL_CUT_INDICES: usize = MAX_MODEL_LAYERS_USIZE + 1;
+
+// Cover the 16-element initial allocation, both sides of a 1.5x vector
+// reallocation, and all owned strings. Charge the same amount on split and load.
+fn layer_types_cost(types: &[String]) -> usize {
+    let slots = types.len().saturating_mul(3).max(16);
+    types.iter().fold(
+        slots.saturating_mul(std::mem::size_of::<String>()),
+        |cost, name| {
+            cost.saturating_add(HEAP_ALLOC_OVERHEAD_BYTES)
+                .saturating_add(name.len())
+        },
+    )
+}
 
 fn deserialize_bounded_tensor_name<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
@@ -822,6 +836,7 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
             StateWidthMultiplier,
             AttnResBlocks,
             RecurrentStateBytesPerLayer,
+            LayerTypes,
             CsaWindowSize,
             StorageTotalBytes,
             ActiveVramWeightBytes,
@@ -859,6 +874,7 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
         let mut state_width_multiplier: Option<u32> = None;
         let mut attn_res_blocks: Option<Option<u32>> = None;
         let mut recurrent_state_bytes_per_layer: Option<u64> = None;
+        let mut layer_types = None;
         let mut csa_window_size: Option<Option<u32>> = None;
         let mut storage_total_bytes: Option<Option<u64>> = None;
         let mut active_vram_weight_bytes: Option<Option<u64>> = None;
@@ -1006,6 +1022,15 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
                     }
                     recurrent_state_bytes_per_layer = Some(map.next_value()?);
                 }
+                Field::LayerTypes => {
+                    if layer_types.is_some() {
+                        return Err(de::Error::duplicate_field("layer_types"));
+                    }
+                    let BoundedLayerTypesVec(types) = map.next_value()?;
+                    self.budget
+                        .charge_bytes(layer_types_cost(&types), &mut self.deferred_error)?;
+                    layer_types = Some(types);
+                }
                 Field::CsaWindowSize => {
                     if csa_window_size.is_some() {
                         return Err(de::Error::duplicate_field("csa_window_size"));
@@ -1148,6 +1173,7 @@ impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
             state_width_multiplier: state_width_multiplier.unwrap_or(1),
             attn_res_blocks: attn_res_blocks.unwrap_or(None),
             recurrent_state_bytes_per_layer: recurrent_state_bytes_per_layer.unwrap_or(0),
+            layer_types,
             csa_window_size: csa_window_size.unwrap_or(None),
             storage_total_bytes: storage_total_bytes.unwrap_or(None),
             active_vram_weight_bytes: active_vram_weight_bytes.unwrap_or(None),
@@ -1311,6 +1337,31 @@ impl ShardEntry {
     /// Parse `chunk_root` hex string into a 32-byte digest.
     pub fn chunk_root_bytes(&self) -> Result<[u8; 32]> {
         decode_hex_32(&self.chunk_root, "chunk_root")
+    }
+
+    /// Check a fetched chunk against this pinned entry and the requested index.
+    /// Use the validated model's chunk size. The proof alone cannot authenticate
+    /// the tree width: different widths can have the same path at a given leaf.
+    pub fn verify_chunk(
+        &self,
+        chunk_size: u32,
+        requested: u32,
+        bytes: &[u8],
+        proof: &crate::ChunkMerkleProof,
+    ) -> Result<()> {
+        let size = u64::from(validate_chunk_size(chunk_size)?);
+        if self.total_bytes.div_ceil(size) != u64::from(self.n_chunks)
+            || requested >= self.n_chunks
+            || proof.chunk_index != requested
+            || proof.total_chunks != self.n_chunks
+            || bytes.len() as u64 != (self.total_bytes - u64::from(requested) * size).min(size)
+        {
+            return Err(ShardError::InvalidMerkleProof {
+                chunk_index: requested,
+                reason: "chunk index, count or length differs from the requested shard".into(),
+            });
+        }
+        crate::verify_chunk_proof(bytes, proof, &self.chunk_root_bytes()?)
     }
 
     /// Compute deterministic BLAKE3 digest over the canonical sorted `expected_tensors` list.
@@ -1542,6 +1593,9 @@ pub struct ModelManifest {
     pub attn_res_blocks: Option<u32>,
     /// Fixed per-sequence recurrent state bytes per layer for hybrid KDA/GatedDeltaNet/SSM models.
     pub recurrent_state_bytes_per_layer: u64,
+    /// Ordered HF attention schedule. Omitted by uniform and base V1 models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer_types: Option<Vec<String>>,
     /// Optional CSA2 / sliding sparse attention window size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub csa_window_size: Option<u32>,
@@ -1588,6 +1642,54 @@ pub struct WeightResidency {
 }
 
 impl ModelManifest {
+    /// Per-sequence cache reservation for a stage at `tokens` positions. The
+    /// V1 KV scalar applies to KV-bearing layers, not pure recurrent layers.
+    /// Without a schedule, reserve both global components on every layer.
+    pub fn stage_state_bytes(&self, range: LayerRange, tokens: u64) -> Result<u64> {
+        self.validate()?;
+        if range.is_empty() || range.end > self.num_layers {
+            return Err(ShardError::StageRangeNotFound {
+                start: range.start,
+                end: range.end,
+            });
+        }
+        let mut total = 0u64;
+        for i in range.start..range.end {
+            let kind = match &self.layer_types {
+                Some(types) => LayerState::parse(&types[i as usize]).ok_or_else(|| {
+                    ShardError::ManifestValidation(format!("unknown state layout at layer {i}"))
+                })?,
+                None if self.recurrent_state_bytes_per_layer > 0 => LayerState::Hybrid,
+                None => LayerState::Kv,
+            };
+            let positions = match kind {
+                LayerState::Recurrent => 0,
+                LayerState::WindowedKv => self
+                    .csa_window_size
+                    .map_or(tokens, |w| tokens.min(u64::from(w))),
+                LayerState::Kv | LayerState::Hybrid => tokens,
+            };
+            let fixed = match kind {
+                LayerState::Hybrid | LayerState::Recurrent
+                    if self.recurrent_state_bytes_per_layer == 0 =>
+                {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "missing recurrent state size at layer {i}"
+                    )));
+                }
+                LayerState::Hybrid | LayerState::Recurrent => self.recurrent_state_bytes_per_layer,
+                _ => 0,
+            };
+            total = self
+                .kv_bytes_per_token_per_layer
+                .checked_mul(positions)
+                .and_then(|kv| kv.checked_add(fixed))
+                .and_then(|layer| total.checked_add(layer))
+                .ok_or(ShardError::ArithmeticOverflow("stage state bytes"))?;
+        }
+        Ok(total)
+    }
+
     /// Apply an explicit local list of host-resident Engram tensors. Neither a
     /// filename nor an untrusted manifest can authorize a VRAM discount.
     pub fn weight_residency(&self, offloaded: &BTreeSet<&str>) -> Result<WeightResidency> {
@@ -1695,6 +1797,9 @@ impl ModelManifest {
             "config_digest",
         )?;
 
+        if let Some(types) = &self.layer_types {
+            check_add(&mut expanded_bytes, layer_types_cost(types), 0)?;
+        }
         let (cap_b, peak_b) =
             simulated_vec_growth_bytes::<u64>(self.per_layer_bytes.len(), MAX_MODEL_LAYERS_USIZE);
         check_add(&mut expanded_bytes, cap_b, peak_b)?;
@@ -1854,6 +1959,9 @@ impl ModelManifest {
             return Err(ShardError::ManifestValidation(
                 "attn_res_blocks must be >= 1 when specified".to_string(),
             ));
+        }
+        if let Some(types) = &self.layer_types {
+            validate_layer_types(types, self.num_layers).map_err(ShardError::ManifestValidation)?;
         }
         if self.csa_window_size == Some(0) {
             return Err(ShardError::ManifestValidation(

@@ -84,9 +84,7 @@ fn run(cli: Cli) -> pu_shards::Result<()> {
             let manifest = split_model(&opts)?;
             let total_bytes: u64 = manifest.shards.iter().map(|s| s.total_bytes).sum();
             println!(
-                "split ok: model_id={} arch={} layers={} shards={} chunk_size={} total_bytes={}",
-                manifest.model_id,
-                manifest.architecture,
+                "split ok: layers={} shards={} chunk_size={} total_bytes={}",
                 manifest.num_layers,
                 manifest.shards.len(),
                 manifest.chunk_size,
@@ -106,8 +104,7 @@ fn run(cli: Cli) -> pu_shards::Result<()> {
                 verify_manifest_file(&manifest)?
             };
             println!(
-                "verify ok: model_id={} shards={} chunks={} tensors={} total_bytes={}",
-                report.model_id,
+                "verify ok: shards={} chunks={} tensors={} total_bytes={}",
                 report.verified_shards,
                 report.verified_chunks,
                 report.verified_tensors,
@@ -119,8 +116,8 @@ fn run(cli: Cli) -> pu_shards::Result<()> {
         Commands::Reassemble { manifest, output } => {
             let report = reassemble_model(&manifest, &output)?;
             println!(
-                "reassemble ok: model_id={} tensors={} total_bytes={} blake3={}",
-                report.model_id, report.tensor_count, report.total_bytes, report.blake3_hex
+                "reassemble ok: tensors={} total_bytes={} blake3={}",
+                report.tensor_count, report.total_bytes, report.blake3_hex
             );
             Ok(())
         }
@@ -132,7 +129,9 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("pu-shards error: {err}");
+            // Untrusted paths and JSON strings cannot inject terminal commands
+            // or additional diagnostic lines.
+            eprintln!("pu-shards error: {}", err.to_string().escape_debug());
             ExitCode::FAILURE
         }
     }

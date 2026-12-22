@@ -23,10 +23,6 @@ const VERIFY_READ_BUF_BYTES: usize = 64 * 1024;
 /// Fixed streaming buffer for `chunks.idx` reads (`8 KiB`).
 const IDX_READ_BUF_BYTES: usize = 8 * 1024;
 
-/// Maximum extra tensor names rendered in a single diagnostic error message (`INV-7`, `S2`).
-#[allow(dead_code)]
-const MAX_DIAGNOSTIC_EXTRA_TENSORS: usize = 8;
-
 /// Summary returned upon successful fail-closed shard verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationReport {
@@ -659,7 +655,8 @@ where
     //    header buffer driven by the 8-byte length prefix (`INV-2`, `INV-7`, `R07`, `S2`).
     //    Simultaneously compute a stack-only BLAKE3 digest of `[0..8+captured_header_len)` so
     //    the subsequent bounded header read is cryptographically bound to this root-verified stream.
-    let mut read_buf = vec![0u8; VERIFY_READ_BUF_BYTES];
+    let mut read_buf =
+        crate::try_default_vec::<u8>(VERIFY_READ_BUF_BYTES, "shard verification buffer")?;
     let mut len_buf = [0u8; 8];
     let mut header_len_known = false;
     let mut captured_header_len: u64 = 0;
@@ -926,81 +923,6 @@ where
     }
 
     Ok((header, tensor_digests))
-}
-
-#[allow(dead_code)]
-pub(crate) fn verify_expected_tensors_against_header(
-    shard: &ShardEntry,
-    header: &SafetensorsHeader,
-) -> Result<()> {
-    // Check for missing expected tensors or mismatched metadata.
-    for exp in &shard.expected_tensors {
-        let Some(actual) = header.tensors.get(&exp.name) else {
-            return Err(ShardError::TensorListMismatch {
-                shard_id: shard.shard_id.clone(),
-                details: format!("missing required tensor '{}'", exp.name),
-            });
-        };
-        if actual.dtype != exp.dtype {
-            return Err(ShardError::TensorListMismatch {
-                shard_id: shard.shard_id.clone(),
-                details: format!(
-                    "tensor '{}' dtype mismatch: expected {}, found {}",
-                    exp.name, exp.dtype, actual.dtype
-                ),
-            });
-        }
-        if actual.shape != exp.shape {
-            return Err(ShardError::TensorListMismatch {
-                shard_id: shard.shard_id.clone(),
-                details: format!(
-                    "tensor '{}' shape mismatch: expected {:?}, found {:?}",
-                    exp.name, exp.shape, actual.shape
-                ),
-            });
-        }
-        if actual.byte_len() != exp.byte_len {
-            return Err(ShardError::TensorListMismatch {
-                shard_id: shard.shard_id.clone(),
-                details: format!(
-                    "tensor '{}' byte_len mismatch: expected {}, found {}",
-                    exp.name,
-                    exp.byte_len,
-                    actual.byte_len()
-                ),
-            });
-        }
-    }
-
-    // Check for unexpected extra tensors with bounded diagnostic formatting (`INV-7`).
-    if header.tensors.len() != shard.expected_tensors.len() {
-        let expected_names: std::collections::HashSet<&str> = shard
-            .expected_tensors
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect();
-        let mut extras: Vec<&str> = Vec::with_capacity(MAX_DIAGNOSTIC_EXTRA_TENSORS);
-        let mut total_extras: usize = 0;
-        for name in header.tensors.keys() {
-            if !expected_names.contains(name.as_str()) {
-                total_extras += 1;
-                if extras.len() < MAX_DIAGNOSTIC_EXTRA_TENSORS {
-                    extras.push(name.as_str());
-                }
-            }
-        }
-        let suffix = if total_extras > extras.len() {
-            format!(" (... and {} more)", total_extras - extras.len())
-        } else {
-            String::new()
-        };
-        return Err(ShardError::TensorListMismatch {
-            shard_id: shard.shard_id.clone(),
-            details: format!("unexpected extra tensor(s): {}{suffix}", extras.join(", ")),
-        });
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -898,16 +898,6 @@ where
     })
 }
 
-#[allow(dead_code)]
-pub(crate) fn deserialize_bounded_metadata_map<'de, D>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    deserialize_bounded_metadata_map_mode(deserializer, true, None)
-}
-
 /// Deserialize a tensor `shape` JSON array while enforcing `MAX_TENSOR_RANK` directly inside
 /// the streaming `SeqAccess` visitor using a fixed stack buffer and exact fallible reservation
 /// BEFORE allocating any heap storage (`INV-7`, `S2`).

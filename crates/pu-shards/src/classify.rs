@@ -27,7 +27,7 @@ impl LayerRange {
     }
 
     pub const fn len(self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub const fn is_empty(self) -> bool {
@@ -169,6 +169,11 @@ pub enum TensorPlacement {
 /// Classify a Hugging Face tensor name across Llama, Qwen, DeepSeek-V2/V3/MoE,
 /// Mistral/Mixtral, and GPT-NeoX/GPT-2 naming conventions.
 pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
+    if name.split('.').any(str::is_empty) || name.chars().any(char::is_control) {
+        return Err(ShardError::UnclassifiedTensor(
+            name.escape_debug().to_string(),
+        ));
+    }
     // 1. Shared boundary tensors
     if name.starts_with("model.embed_tokens.")
         || name == "model.embed_tokens"
@@ -218,7 +223,7 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
                         num_layers,
                     });
                 }
-                let role = classify_layer_suffix(suffix);
+                let role = classify_layer_suffix(suffix)?;
                 return Ok(TensorPlacement::Layer { layer_idx, role });
             }
         }
@@ -227,7 +232,28 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
     Err(ShardError::UnclassifiedTensor(name.to_string()))
 }
 
-fn classify_layer_suffix(suffix: &str) -> LayerTensorRole {
+fn classify_layer_suffix(suffix: &str) -> Result<LayerTensorRole> {
+    // Distinguish explicit routed IDs from named fused projections. Malformed
+    // numeric IDs must not bypass pool bounds by falling back to fused weights.
+    if let Some(experts) = suffix
+        .strip_prefix("experts.")
+        .or_else(|| suffix.split_once(".experts.").map(|(_, rest)| rest))
+    {
+        let field = experts.split('.').next().unwrap_or_default();
+        if let Some(id) = parse_strict_u32(field) {
+            return Ok(LayerTensorRole::RoutedExpert(id));
+        }
+        if !field.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            return Err(ShardError::InvalidConfig(
+                "invalid routed expert index".into(),
+            ));
+        }
+        return Ok(LayerTensorRole::FusedRoutedExperts);
+    }
+    Ok(classify_non_routed_suffix(suffix))
+}
+
+fn classify_non_routed_suffix(suffix: &str) -> LayerTensorRole {
     // Per-layer Engram lookup tables (split storage vs active VRAM).
     if suffix.starts_with("engram.")
         || suffix.starts_with("engram_table.")
@@ -237,27 +263,18 @@ fn classify_layer_suffix(suffix: &str) -> LayerTensorRole {
         return LayerTensorRole::EngramTable;
     }
 
-    // Check shared experts before generic `experts.` check so `shared_experts.` doesn't get misread.
-    if suffix.contains("shared_experts.") || suffix.contains("shared_expert.") {
+    if suffix
+        .split('.')
+        .any(|part| matches!(part, "shared_experts" | "shared_expert"))
+    {
         return LayerTensorRole::SharedExpert;
-    }
-
-    // Routed experts:
-    // - Per-expert layout: `mlp.experts.0.gate_proj.weight` or `block_sparse_moe.experts.3.w1.weight`.
-    // - Fused 3D expert layout (Qwen3.5/3.8 MoE, Kimi K3, GLM-5): `mlp.experts.gate_up_proj.weight`.
-    if let Some(after_experts) = extract_after_segment(suffix, "experts.") {
-        if let Some((expert_str, _)) = after_experts.split_once('.') {
-            if let Some(expert_id) = parse_strict_u32(expert_str) {
-                return LayerTensorRole::RoutedExpert(expert_id);
-            }
-        }
-        return LayerTensorRole::FusedRoutedExperts;
     }
 
     // MoE router / gate (not `gate_proj` or `gate_up_proj`).
     if suffix.starts_with("mlp.gate.")
         || suffix.starts_with("block_sparse_moe.gate.")
         || suffix.starts_with("moe.gate.")
+        || suffix.starts_with("router.")
         || suffix.contains(".router.")
     {
         return LayerTensorRole::MoeRouter;
@@ -270,6 +287,10 @@ fn classify_layer_suffix(suffix: &str) -> LayerTensorRole {
         || suffix.starts_with("linear_attn.")
         || suffix.starts_with("kda.")
         || suffix.starts_with("kda_attn.")
+        || suffix.starts_with("mla.")
+        || suffix.starts_with("mla_attn.")
+        || suffix.starts_with("csa2.")
+        || suffix.starts_with("csa2_attn.")
         || suffix.starts_with("csa.")
         || suffix.starts_with("csa_attn.")
         || suffix.starts_with("delta_net.")
@@ -282,14 +303,6 @@ fn classify_layer_suffix(suffix: &str) -> LayerTensorRole {
     }
 
     LayerTensorRole::Dense
-}
-
-fn extract_after_segment<'a>(s: &'a str, marker: &str) -> Option<&'a str> {
-    if let Some(rest) = s.strip_prefix(marker) {
-        return Some(rest);
-    }
-    let dot_marker = format!(".{marker}");
-    s.find(&dot_marker).map(|pos| &s[pos + dot_marker.len()..])
 }
 
 /// Strictly parse an unsigned base-10 integer (digits only, no sign, no leading zeros unless `"0"`).
@@ -372,6 +385,28 @@ mod tests {
                 role: LayerTensorRole::Attention
             }
         );
+    }
+
+    #[test]
+    fn malformed_expert_ids_never_become_fused_projections() {
+        for invalid in ["-1", "+1", "01", "", "4294967296", "3x", "٠"] {
+            let name = format!("model.layers.0.mlp.experts.{invalid}.up_proj.weight");
+            assert!(classify_tensor(&name, 1).is_err(), "{name}");
+        }
+        for (suffix, role) in [
+            (
+                "mlp.experts.gate_up_proj.weight",
+                LayerTensorRole::FusedRoutedExperts,
+            ),
+            ("mlp.experts.25.weight", LayerTensorRole::RoutedExpert(25)),
+            ("csa2.indexer.weight", LayerTensorRole::Attention),
+            ("mla.kv_proj.weight", LayerTensorRole::Attention),
+        ] {
+            assert_eq!(
+                classify_tensor(&format!("model.layers.0.{suffix}"), 1).unwrap(),
+                TensorPlacement::Layer { layer_idx: 0, role }
+            );
+        }
     }
 
     #[test]

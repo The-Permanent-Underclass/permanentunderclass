@@ -115,7 +115,7 @@ where
 /// Maximum cumulative string bytes across `config.json` `layer_types` entries (`INV-7`, `S2`).
 pub const MAX_CONFIG_LAYER_TYPES_BYTES: usize = 2 * 1024 * 1024;
 
-struct BoundedLayerTypesVec(Vec<String>);
+pub(crate) struct BoundedLayerTypesVec(pub(crate) Vec<String>);
 
 impl<'de> Deserialize<'de> for BoundedLayerTypesVec {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -215,13 +215,14 @@ pub struct HfModelConfig {
     pub head_dim: Option<u32>,
 
     // Optional MoE fields across DeepSeek-V2/V3/V4, Kimi K3, GLM-5, Qwen3.5/3.8 MoE, Mixtral
-    #[serde(default)]
+    #[serde(default, alias = "num_experts")]
     pub num_routed_experts: Option<u32>,
     #[serde(default)]
     pub n_routed_experts: Option<u32>,
     #[serde(default)]
     pub num_local_experts: Option<u32>,
-    #[serde(default)]
+    // Bare `top_k` in HF configs can be a generation (sampling) parameter.
+    #[serde(default, alias = "moe_top_k", alias = "router_top_k")]
     pub num_experts_per_tok: Option<u32>,
     #[serde(default)]
     pub first_k_dense_replace: Option<u32>,
@@ -233,7 +234,11 @@ pub struct HfModelConfig {
     pub qk_rope_head_dim: Option<u32>,
 
     // Optional 2026+ wide-state boundary fields (mHC hyper-connections / AttnRes)
-    #[serde(default, alias = "hyper_connection_streams")]
+    #[serde(
+        default,
+        alias = "hyper_connection_streams",
+        alias = "state_width_multiplier"
+    )]
     pub mhc_expansion_rate: Option<u32>,
     #[serde(default)]
     pub attn_res_blocks: Option<u32>,
@@ -343,6 +348,20 @@ impl HfModelConfig {
                 crate::MAX_TOP_K
             )));
         }
+        let mut pools = [
+            self.num_routed_experts,
+            self.n_routed_experts,
+            self.num_local_experts,
+        ]
+        .into_iter()
+        .flatten();
+        if let Some(first) = pools.next() {
+            if pools.any(|n| n != first) {
+                return Err(ShardError::InvalidConfig(
+                    "conflicting routed expert counts".into(),
+                ));
+            }
+        }
         if let Some(pool) = self.routed_experts() {
             if let Some(top_k) = self.num_experts_per_tok {
                 if top_k > pool {
@@ -376,26 +395,8 @@ impl HfModelConfig {
             ));
         }
         if let Some(layer_types) = &self.layer_types {
-            if layer_types.len() != self.num_hidden_layers as usize {
-                return Err(ShardError::InvalidConfig(format!(
-                    "layer_types length ({}) must match num_hidden_layers ({})",
-                    layer_types.len(),
-                    self.num_hidden_layers
-                )));
-            }
-            for (idx, lt) in layer_types.iter().enumerate() {
-                if lt.trim().is_empty() {
-                    return Err(ShardError::InvalidConfig(format!(
-                        "layer_types[{idx}] must not be empty"
-                    )));
-                }
-                if lt.len() > MAX_CONFIG_STRING_BYTES {
-                    return Err(ShardError::InvalidConfig(format!(
-                        "layer_types[{idx}] length ({} bytes) exceeds maximum allowed {MAX_CONFIG_STRING_BYTES} bytes",
-                        lt.len()
-                    )));
-                }
-            }
+            validate_layer_types(layer_types, self.num_hidden_layers)
+                .map_err(ShardError::InvalidConfig)?;
         }
         if !self.has_mla() {
             if self.num_attention_heads == Some(0) {
@@ -556,14 +557,62 @@ impl HfModelConfig {
         self.recurrent_state_bytes_per_layer.is_some_and(|b| b > 0)
             || self.layer_types.as_ref().is_some_and(|types| {
                 types.iter().any(|t| {
-                    let lower = t.to_ascii_lowercase();
-                    lower.contains("linear")
-                        || lower.contains("kda")
-                        || lower.contains("delta")
-                        || lower.contains("recurrent")
-                        || lower.contains("ssm")
-                        || lower.contains("mamba")
+                    matches!(
+                        LayerState::parse(t),
+                        Some(LayerState::Recurrent | LayerState::Hybrid)
+                    )
                 })
             })
+    }
+}
+
+pub(crate) fn validate_layer_types(
+    types: &[String],
+    layers: u32,
+) -> std::result::Result<(), String> {
+    if types.len() != layers as usize {
+        return Err(format!(
+            "layer_types length ({}) must match layer count ({layers})",
+            types.len()
+        ));
+    }
+    let mut total = 0usize;
+    for (i, name) in types.iter().enumerate() {
+        if name.trim().is_empty()
+            || name.len() > MAX_CONFIG_STRING_BYTES
+            || name.chars().any(char::is_control)
+        {
+            return Err(format!("invalid layer_types[{i}]"));
+        }
+        total = total.saturating_add(name.len());
+        if total > MAX_CONFIG_LAYER_TYPES_BYTES {
+            return Err("layer_types exceeds cumulative string budget".into());
+        }
+    }
+    Ok(())
+}
+
+/// Interpret only explicit layer kinds. Unknown names survive sharding, but do
+/// not authorize dropping a cache or recurrent reservation during sizing.
+#[derive(Clone, Copy)]
+pub(crate) enum LayerState {
+    Kv,
+    WindowedKv,
+    Recurrent,
+    Hybrid,
+}
+
+impl LayerState {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "full_attention" | "attention" | "mla" | "mla_attention" | "gqa" | "mha" => Self::Kv,
+            "csa" | "csa2" | "csa_attention" | "csa2_attention" | "sliding_attention" => {
+                Self::WindowedKv
+            }
+            "kda" | "kda_attention" | "kda_recurrent" | "linear_attention" | "gated_delta_net"
+            | "gated_deltanet" | "delta_net" | "recurrent" | "ssm" | "mamba" => Self::Recurrent,
+            "hybrid" | "hybrid_attention" => Self::Hybrid,
+            _ => return None,
+        })
     }
 }

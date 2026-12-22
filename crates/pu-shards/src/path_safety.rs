@@ -19,7 +19,8 @@ pub const MAX_REL_PATH_DEPTH: usize = 64;
 /// Windows reserved device names (case-insensitive stem check).
 const WINDOWS_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹", "COM²",
+    "COM³", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
 ];
 
 fn truncate_path_for_error(path: &str) -> String {
@@ -222,11 +223,16 @@ pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
         }
 
         let stem = segment.split('.').next().unwrap_or(segment);
-        let upper = stem.to_ascii_uppercase();
-        if WINDOWS_RESERVED.contains(&upper.as_str()) {
+        // Win32 recognizes device names even before a space-padded extension
+        // and treats ISO-8859-1 superscript digits as COM/LPT suffixes.
+        let stem = stem.trim_end_matches(' ');
+        if WINDOWS_RESERVED
+            .iter()
+            .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        {
             return Err(ShardError::UnsafePath {
                 path: truncate_path_for_error(rel),
-                reason: format!("component '{segment}' uses reserved device name '{upper}'"),
+                reason: "component uses a reserved device name".into(),
             });
         }
     }

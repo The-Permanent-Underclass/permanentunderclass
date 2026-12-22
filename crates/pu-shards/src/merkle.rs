@@ -153,32 +153,18 @@ pub fn proof_for_chunk(leaves: &[[u8; 32]], chunk_index: u32) -> Result<ChunkMer
         });
     }
 
-    let mut siblings = Vec::new();
-    let mut level = leaves.to_vec();
-    let mut idx = chunk_index as usize;
-
-    while level.len() > 1 {
-        if idx.is_multiple_of(2) {
-            if idx + 1 < level.len() {
-                siblings.push(level[idx + 1]);
-            }
-            // If unpaired rightmost, promoted without sibling.
-        } else {
-            siblings.push(level[idx - 1]);
+    // The sibling subtrees partition every leaf except the requested one.
+    // Fold each disjoint slice in place of cloning entire levels. Promotion
+    // makes the root of a short rightmost subtree independent of its height.
+    let mut siblings = Vec::with_capacity(total_chunks.ilog2() as usize + 1);
+    let mut width = 1usize;
+    while width < leaves.len() {
+        let sibling_start = ((chunk_index as usize / width) ^ 1) * width;
+        if sibling_start < leaves.len() {
+            let end = (sibling_start + width).min(leaves.len());
+            siblings.push(compute_merkle_root(&leaves[sibling_start..end])?);
         }
-
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0;
-        while i < level.len() {
-            if i + 1 < level.len() {
-                next.push(hash_internal_node(&level[i], &level[i + 1]));
-            } else {
-                next.push(level[i]);
-            }
-            i += 2;
-        }
-        level = next;
-        idx /= 2;
+        width *= 2;
     }
 
     Ok(ChunkMerkleProof {
@@ -189,6 +175,8 @@ pub fn proof_for_chunk(leaves: &[[u8; 32]], chunk_index: u32) -> Result<ChunkMer
 }
 
 /// Verify a Merkle inclusion proof for `chunk_bytes` at `proof.chunk_index` against `expected_root`.
+/// For untrusted fetch responses use [`crate::ShardEntry::verify_chunk`] to
+/// additionally bind the requested index, tree width and exact byte count.
 pub fn verify_chunk_proof(
     chunk_bytes: &[u8],
     proof: &ChunkMerkleProof,
