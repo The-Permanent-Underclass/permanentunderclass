@@ -1,0 +1,37 @@
+/* The office: the floor fills the screen under the header, the people list sits beside it. */
+.office { --side:22rem; display:grid; grid-template-columns:minmax(0,1fr) var(--side); height:calc(100svh - var(--mast)); min-height:32rem; }
+.floor { position:relative; min-width:0; background:#0f62fe; overflow:hidden; } [data-theme=dark] .floor { background:#000f3d; }
+.floor canvas { position:absolute; inset:0; touch-action:none; cursor:grab; } .floor canvas.over { cursor:pointer; } .floor canvas.drag { cursor:grabbing; }
+.floor canvas:focus-visible { outline:3px solid #fff; outline-offset:-6px; }
+
+.feed { position:absolute; left:0; top:0; display:flex; align-items:center; gap:.6rem; max-width:calc(100% - 2rem); padding:.7rem 1.1rem; background:#001d6c; color:#fff; font-size:1rem; line-height:1.3; pointer-events:none; }
+.feed i { flex:none; width:.7rem; height:.7rem; background:#a6c8ff; } .feed.live i { background:#42be65; } .feed.offline i { background:#ff8389; }
+
+.rooms { position:absolute; inset:auto 0 0; display:flex; justify-content:space-between; background:#0043ce; overflow-x:auto; scrollbar-width:none; } [data-theme=dark] .rooms { background:#00154f; }
+.rooms div { display:flex; } .rooms button { flex:none; font:600 1rem/1.25 "IBM Plex Sans",Arial,sans-serif; color:#fff; background:none; border:0; padding:1.1rem; cursor:pointer; white-space:nowrap; }
+.rooms button:hover { background:#001d6c; } .rooms button[aria-pressed=true] { background:#fff; color:#0043ce; }
+.rooms button:focus-visible { outline:3px solid #fff; outline-offset:-6px; } .rooms button[aria-pressed=true]:focus-visible { outline-color:#0043ce; }
+.rooms svg { width:1.25rem; fill:currentColor; }
+
+.office aside { overflow-y:auto; scrollbar-width:thin; background:var(--bg); border-left:1px solid var(--rule); padding-bottom:2rem; font-size:1rem; line-height:1.45; }
+.about { padding:1.5rem 1.5rem 1.25rem; } .about h1 { font-size:2.25rem; line-height:1.1; letter-spacing:-.025em; } .about p { margin-top:.6rem; }
+.office aside h2 { font-size:1rem; font-weight:600; letter-spacing:0; line-height:1.4; padding:1.25rem 1.5rem .5rem; }
+.roster button { display:grid; grid-template-columns:.75rem 1fr; gap:0 .8rem; width:100%; text-align:left; font:inherit; color:var(--body); background:none; border:0; padding:.55rem 1.5rem; cursor:pointer; }
+.roster button:hover { background:var(--panel); } .roster button[aria-pressed=true] { background:var(--rule); }
+.roster button:focus-visible,.card :is(a,button):focus-visible { outline:3px solid var(--ink); outline-offset:-3px; box-shadow:none; }
+.roster i { width:.75rem; height:.75rem; margin-top:.4rem; } .roster b { color:var(--ink); font-weight:600; } .roster span { grid-column:2; color:var(--muted); }
+.roster .rest i { opacity:.45; }
+.log li { display:flex; justify-content:space-between; gap:1rem; padding:.4rem 1.5rem; } .log time { flex:none; color:var(--muted); } .log .none,.roster .none { color:var(--muted); padding:.4rem 1.5rem; }
+
+.card { position:relative; background:var(--main); color:var(--on-main); padding:1.25rem 1.5rem 1.5rem; } [data-theme=dark] .card { --main:#0043ce; --on-main:#fff; }
+.card h2 { padding:0 2.5rem 0 0 !important; font-size:1.5rem !important; font-weight:400 !important; line-height:1.2 !important; color:inherit; letter-spacing:-.01em !important; } .card p { margin-top:.4rem; } .card .role { opacity:.85; margin-top:.15rem; overflow-wrap:anywhere; }
+.card a { font-weight:600; } .card .task { margin-top:1rem; }
+.card button { font:600 1rem/1 "IBM Plex Sans",Arial,sans-serif; cursor:pointer; background:var(--on-main); color:var(--main); border:0; padding:.8rem 1rem; margin-top:1.1rem; }
+.card .shut { position:absolute; top:0; right:0; margin:0; background:none; color:inherit; padding:1.1rem; } .card .shut svg { width:1.25rem; fill:currentColor; }
+.stages { display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); gap:3px; margin-top:1rem; } .stages li { border-top:6px solid color-mix(in oklab,var(--on-main) 35%,var(--main)); padding-top:.35rem; font-size:.8125rem; line-height:1.25; opacity:.85; }
+.stages .done { border-color:var(--on-main); } .stages .current { border-color:#f1c21b; font-weight:600; opacity:1; }
+
+@media (max-width:56rem) {
+  .office { grid-template-columns:minmax(0,1fr); height:auto; } .floor { height:calc(78svh - var(--mast)); min-height:24rem; }
+  .office aside { border-left:0; border-top:1px solid var(--rule); overflow:visible; } .rooms button { padding:1rem .9rem; } .zoom { position:sticky; right:0; background:inherit; }
+}

@@ -1,0 +1,31 @@
+[Unit]
+Description=Office page telemetry collector (outbound only)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# The account that owns Hermes's files. Everything below takes away what it doesn't need.
+User=hermes
+EnvironmentFile=/etc/office-collector/env
+# systemd reads the root-only builder key and shows it to this service alone, as ${CREDENTIALS_DIRECTORY}/builder-key.
+# Set its path in a drop-in: LoadCredential=builder-key:/path/to/key
+ExecStart=/usr/bin/python3 /opt/office-collector/collector.py run
+Restart=always
+RestartSec=10
+StateDirectory=office-collector
+RuntimeDirectory=office-collector
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+InaccessiblePaths=-/run/docker.sock
+CapabilityBoundingSet=
+MemoryMax=300M
+CPUQuota=30%
+
+[Install]
+WantedBy=multi-user.target

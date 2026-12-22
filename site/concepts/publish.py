@@ -30,8 +30,9 @@ def build():
     shutil.copytree(SOURCE / "fonts", OUT / "fonts")
     shutil.copyfile(HERE.parent / "assets" / "favicon.svg", OUT / "favicon.svg")
     shutil.copyfile(SOURCE / "vercel.json", OUT / "vercel.json")
+    shutil.copytree(HERE.parent / "office" / "api", OUT / "api")
     names = {}
-    for name in ("style.css", "theme.js", "art.js"):
+    for name in ("style.css", "theme.js", "art.js", "office.css", "office-feed.js", "office.js"):
         data = (SOURCE / name).read_text(encoding="utf-8").replace("url(fonts/", "url(/fonts/").encode()
         stem, ext = name.split(".")
         names[name] = f"/{stem}-{hashlib.sha256(data).hexdigest()[:12]}.{ext}"
@@ -48,7 +49,7 @@ def build():
         meta = [f'<meta name="description" content="{text}">', f'<meta property="og:title" content="{title}">', f'<meta property="og:description" content="{text}">',
                 '<meta property="og:site_name" content="permanent underclass">', '<meta property="og:type" content="website">', '<meta name="twitter:card" content="summary">',
                 '<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">', '<meta name="theme-color" content="#000c2e" media="(prefers-color-scheme: dark)">']
-        if key == "404":
+        if key in ("404", "office"):  # the office is reachable by its address only: no links, no sitemap, no search engines
             meta.append('<meta name="robots" content="noindex">')
         else:
             urls.append(url)
@@ -56,7 +57,8 @@ def build():
         meta += ['<link rel="icon" href="/favicon.svg" type="image/svg+xml">', *(f'<link rel="preload" as="font" type="font/woff2" href="/fonts/IBMPlexSans-{w}.woff2" crossorigin>' for w in ("Regular", "SemiBold"))]
         page = once(page, '<meta name="robots" content="noindex">', "\n".join(meta))
         for name, address in names.items():
-            page = once(page, f'"{name}"', f'"{address}"')
+            if key == "office" or not name.startswith("office"):
+                page = once(page, f'"{name}"', f'"{address}"')
         page = page.replace('href="index.html"', 'href="/"')
         page = re.sub(r'href="(how-it-works|privacy|architecture|contribute)\.html(#[\w-]+)?"', lambda m: f'href="/{m[1]}{m[2] or ""}"', page)
         assert not re.search(r"""<style|<script>|<[^>]+\s(style|on\w+)\s*=""", page), f"inline style or script in {key}: the live security policy blocks it"
@@ -67,7 +69,7 @@ def build():
 
 
 def serve(port):
-    headers = json.loads((OUT / "vercel.json").read_text(encoding="utf-8"))["headers"][0]["headers"]
+    rules = json.loads((OUT / "vercel.json").read_text(encoding="utf-8"))["headers"]
 
     class Preview(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -76,8 +78,10 @@ def serve(port):
             found = files.get("/index.html" if path == "/" else path) or files.get(path + ".html")
             body = (found or OUT / "404.html").read_bytes()
             self.send_response(200 if found else 404)
-            for h in headers:
-                self.send_header(h["key"], h["value"])
+            # Like Vercel: every matching rule applies, and a later one replaces the same header from an earlier one.
+            headers = {h["key"]: h["value"] for rule in rules if rule["source"] in ("/(.*)", path) for h in rule["headers"]}
+            for name, value in headers.items():
+                self.send_header(name, value)
             self.send_header("Content-Type", TYPES[(found or OUT / "404.html").suffix])
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
