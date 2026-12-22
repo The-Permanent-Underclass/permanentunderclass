@@ -650,7 +650,15 @@ class CheckpointStore:
             raise ValidationError(str(exc)) from exc
 
         weights_bytes, weights_fmt = serialize_tensors(weights)
+        if len(weights_bytes) > self.max_tensor_bytes:
+            raise CheckpointIntegrityError(
+                f"Serialized weights ({len(weights_bytes)} bytes) exceed max_tensor_bytes ({self.max_tensor_bytes})"
+            )
         outer_bytes, outer_fmt = serialize_tensors(outer_state or {})
+        if len(outer_bytes) > self.max_tensor_bytes:
+            raise CheckpointIntegrityError(
+                f"Serialized outer_state ({len(outer_bytes)} bytes) exceed max_tensor_bytes ({self.max_tensor_bytes})"
+            )
         child_digest = compute_checkpoint_digest(
             weights_bytes,
             outer_bytes,
@@ -678,6 +686,12 @@ class CheckpointStore:
             model_config=model_config.to_dict(),
             val_loss=val_f,
         )
+        manifest_raw = canonical_json_bytes(manifest.to_dict())
+        if len(manifest_raw) > self.max_metadata_bytes:
+            raise CheckpointIntegrityError(
+                f"Serialized manifest.json ({len(manifest_raw)} bytes) exceeds "
+                f"max_metadata_bytes ({self.max_metadata_bytes} bytes)"
+            )
 
         # Ensure store checkpoints directory is a real directory before staging
         os.close(_open_store_dir_fd(self.root_dir, ("checkpoints",)))
@@ -692,7 +706,7 @@ class CheckpointStore:
                     "outer_state.safetensors" if outer_fmt == "safetensors" else "outer_state.bin"
                 )
                 _write_and_fsync(tmp_dir / o_filename, outer_bytes)
-            _write_and_fsync(tmp_dir / "manifest.json", canonical_json_bytes(manifest.to_dict()))
+            _write_and_fsync(tmp_dir / "manifest.json", manifest_raw)
             _fsync_dir(tmp_dir)
         except Exception:
             safe_rmtree_direct_child(self.checkpoints_dir, staging_name)
@@ -812,9 +826,15 @@ class CheckpointStore:
                     f"new child={edge.child_checkpoint_digest}"
                 )
             return False
+        edge_raw = canonical_json_bytes(edge.to_dict())
+        if len(edge_raw) > self.max_metadata_bytes:
+            raise CheckpointIntegrityError(
+                f"Serialized lineage edge {target.name!r} ({len(edge_raw)} bytes) exceeds "
+                f"max_metadata_bytes ({self.max_metadata_bytes} bytes)"
+            )
         tmp_path = self.edges_dir / f".tmp-edge-{os.getpid()}-{secrets.token_hex(6)}.json"
         try:
-            _write_and_fsync(tmp_path, canonical_json_bytes(edge.to_dict()))
+            _write_and_fsync(tmp_path, edge_raw)
             try:
                 os.link(tmp_path, target)
             except FileExistsError:

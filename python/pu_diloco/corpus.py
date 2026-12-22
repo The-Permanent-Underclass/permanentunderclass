@@ -244,6 +244,49 @@ class WorkerAssignment:
     worker_seed: int
 
 
+_DISJOINT_WINDOW_BYTES = 64
+_DISJOINT_INDEX_STRIDE = 32
+
+
+def _validate_train_eval_disjoint(
+    chunks: tuple[DatasetChunk, ...],
+    raw_train: bytes,
+    eval_bytes: bytes,
+    eval_digest: str,
+) -> None:
+    """Enforce strict disjointness between training data/chunks and the held-out eval shard."""
+    chunk_digests = {c.digest for c in chunks}
+    if eval_digest in chunk_digests:
+        raise ValidationError("Held-out eval shard digest matches a training chunk")
+
+    train_joined = b"".join(c.data for c in chunks)
+    if eval_bytes in raw_train or eval_bytes in train_joined:
+        raise ValidationError("Held-out eval shard appears inside training corpus")
+
+    for chunk in chunks:
+        if chunk.data in eval_bytes:
+            raise ValidationError(
+                f"Training chunk {chunk.chunk_id} appears inside held-out eval shard"
+            )
+
+    window = min(_DISJOINT_WINDOW_BYTES, len(eval_bytes))
+    if window >= _DISJOINT_WINDOW_BYTES and len(raw_train) >= window:
+        # Indexing W-byte windows every W//2 bytes guarantees detection of any verbatim
+        # overlap of length >= 3*W//2 - 1 (95 bytes) across chunk boundaries.
+        stride = min(_DISJOINT_INDEX_STRIDE, window)
+        train_windows = {
+            raw_train[i : i + window]
+            for i in range(0, len(raw_train) - window + 1, stride)
+        }
+        if len(raw_train) >= window:
+            train_windows.add(raw_train[len(raw_train) - window :])
+        for offset in range(0, len(eval_bytes) - window + 1):
+            if eval_bytes[offset : offset + window] in train_windows:
+                raise ValidationError(
+                    "Held-out eval shard shares verbatim byte overlap with training corpus"
+                )
+
+
 class PublicCorpus:
     """Built-in public-domain corpus partitioned into BLAKE3-pinned train chunks & eval shard."""
 
@@ -278,9 +321,13 @@ class PublicCorpus:
             segment = raw_train[cid * chunk_size : (cid + 1) * chunk_size]
             chunks.append(DatasetChunk(chunk_id=cid, data=segment, digest=blake3_hex(segment)))
 
-        self._chunks: tuple[DatasetChunk, ...] = tuple(chunks)
+        chunks_tuple = tuple(chunks)
+        eval_digest = blake3_hex(raw_eval)
+        _validate_train_eval_disjoint(chunks_tuple, raw_train, raw_eval, eval_digest)
+
+        self._chunks: tuple[DatasetChunk, ...] = chunks_tuple
         self._eval_bytes: bytes = raw_eval
-        self._eval_shard_digest: str = blake3_hex(self._eval_bytes)
+        self._eval_shard_digest: str = eval_digest
 
         manifest_leaf_digests = [bytes.fromhex(c.digest) for c in self._chunks]
         self._dataset_manifest_digest: str = compute_merkle_root(manifest_leaf_digests).hex()
@@ -433,10 +480,21 @@ class PublicCorpus:
             worker_ids=round_spec.worker_roster,
         )
         chunk_ids = chunk_map[worker_id]
+        for cid in chunk_ids:
+            chunk = self._chunks[cid]
+            if chunk.digest == self._eval_shard_digest or chunk.data in self._eval_bytes:
+                raise ValidationError(
+                    f"Assigned training chunk {cid} overlaps with held-out eval shard"
+                )
         slice_bytes = b"".join(self._chunks[cid].data for cid in chunk_ids)
         slice_digest = blake3_hex(slice_bytes)
-        if slice_digest == self._eval_shard_digest or slice_bytes == self._eval_bytes:
-            raise ValidationError("Derived training slice collided with held-out eval shard")
+        if (
+            slice_digest == self._eval_shard_digest
+            or slice_bytes == self._eval_bytes
+            or self._eval_bytes in slice_bytes
+            or slice_bytes in self._eval_bytes
+        ):
+            raise ValidationError("Derived training slice overlaps with held-out eval shard")
 
         seed = self.derive_worker_seed(
             round_id=round_spec.round_id,
@@ -467,9 +525,14 @@ class PublicCorpus:
                 raise ValidationError("assigned_slice must be bytes")
             provided = bytes(assigned_slice)
             provided_digest = blake3_hex(provided)
-            if provided_digest == round_spec.eval_shard_digest or provided == self._eval_bytes:
+            if (
+                provided_digest == round_spec.eval_shard_digest
+                or provided == self._eval_bytes
+                or self._eval_bytes in provided
+                or provided in self._eval_bytes
+            ):
                 raise ValidationError(
-                    f"Worker {worker_id!r} was given held-out eval shard instead of training slice"
+                    f"Worker {worker_id!r} was given held-out eval shard data inside training slice"
                 )
             if provided_digest != assignment.slice_digest or provided != assignment.slice_bytes:
                 raise ValidationError(

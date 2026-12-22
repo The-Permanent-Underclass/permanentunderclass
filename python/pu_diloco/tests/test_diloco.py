@@ -7,6 +7,7 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -2616,6 +2617,600 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                     expected_parent_val_loss=0.0,
                 )
             self.assertTrue(store.verify_lineage_chain([genesis_digest, child_digest], [spec]))
+
+    def test_s9_two_live_coordinators_cannot_commit_concurrently_evicted_worker(self) -> None:
+        """Cycle-3 Blocker 1: Live second coordinator cannot commit an update from a concurrently evicted worker."""
+        workers = ["a", "b", "c", "d"]
+
+        def _find_divergent_spec(
+            store: CheckpointStore, genesis_digest: str, corpus: PublicCorpus, run_id: str
+        ) -> tuple[RoundSpec, dict[str, WorkerPreparedRound], Commitment, CompressedDelta]:
+            # Find a deterministic deadline where A's audit order (a, b, d) puts 'd' first
+            # while B's audit order (a, b, c, d) puts a non-'d' worker first.
+            base_deadline = int(time.time() * 1000) + 120_000
+            for offset in range(256):
+                spec = RoundSpec(
+                    run_id=run_id,
+                    round_id=1,
+                    parent_checkpoint_digest=genesis_digest,
+                    dataset_manifest_digest=corpus.dataset_manifest_digest,
+                    shard_assignment_seed=blake3_digest(f"{run_id}-seed".encode("utf-8")),
+                    inner_steps_H=4,
+                    inner_optimizer_config=_fast_inner_cfg(),
+                    outer_optimizer_config=default_outer_optimizer_config(
+                        compression="fp16", min_quorum=3, audit_sample_count=1
+                    ),
+                    eval_shard_digest=corpus.eval_shard_digest,
+                    deadline_epoch_ms=base_deadline + offset,
+                    worker_roster=tuple(workers),
+                )
+                if offset == 0:
+                    # Worker updates depend only on shard_assignment_seed, round_id, parent, H, inner_cfg
+                    preps = {
+                        wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec)
+                        for wid in workers
+                    }
+                    forged_d = compress_delta(
+                        {k: v * 0.75 for k, v in preps["d"].raw_delta.items()},
+                        codec="fp16",
+                    )
+                    commit_d = Commitment.create(
+                        round_id=1,
+                        worker_id="d",
+                        compressed_delta_digest=forged_d.digest,
+                        local_loss=preps["d"].local_loss,
+                    )
+                commits_a = {
+                    "a": preps["a"].commitment,
+                    "b": preps["b"].commitment,
+                    "d": commit_d,
+                }
+                commits_b = {
+                    "a": preps["a"].commitment,
+                    "b": preps["b"].commitment,
+                    "c": preps["c"].commitment,
+                    "d": commit_d,
+                }
+                order_a = select_audit_order(spec, commits_a)
+                order_b = select_audit_order(spec, commits_b)
+                if order_a[0] == "d" and order_b[0] != "d":
+                    return spec, preps, commit_d, forged_d
+            raise AssertionError("Failed to find divergent audit orders for two coordinators")
+
+        # Part A: Both coordinators complete reveal before A finalizes, evicts 'd', and loses quorum.
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            spec, preps, commit_d, forged_d = _find_divergent_spec(
+                store, genesis_digest, corpus, "two-coord-seq"
+            )
+            agg_a = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg_b = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+
+            agg_a.open_round(spec)
+            agg_b.open_round(spec)
+
+            for wid in ("a", "b"):
+                agg_a.submit_commitment(1, preps[wid].commitment)
+            agg_a.submit_commitment(1, commit_d)
+            agg_a.close_commit_window(1)
+            for wid in ("a", "b"):
+                agg_a.submit_reveal(1, wid, preps[wid].compressed_delta)
+            agg_a.submit_reveal(1, "d", forged_d)
+
+            for wid in ("a", "b", "c"):
+                agg_b.submit_commitment(1, preps[wid].commitment)
+            agg_b.submit_commitment(1, commit_d)
+            agg_b.close_commit_window(1)
+            for wid in ("a", "b", "c"):
+                agg_b.submit_reveal(1, wid, preps[wid].compressed_delta)
+            agg_b.submit_reveal(1, "d", forged_d)
+
+            # A audits 'd', persists eviction, and loses quorum (< 3).
+            with self.assertRaises(InsufficientQuorumError):
+                agg_a.finalize_round(corpus.eval_bytes)
+            self.assertIn("d", agg_b.evicted_workers_for_run(spec.run_id))
+
+            # B must NOT count 'd' when finalizing; only ('a', 'b', 'c') may contribute.
+            res_b = agg_b.finalize_round(corpus.eval_bytes)
+            self.assertNotIn("d", res_b.accepted_workers)
+            self.assertEqual(set(res_b.accepted_workers), {"a", "b", "c"})
+            self.assertIn("d", res_b.rejected_workers)
+            self.assertTrue(res_b.rejected_workers["d"].startswith("evicted:"))
+            self.assertTrue(
+                store.verify_lineage_chain([genesis_digest, res_b.child_checkpoint_digest], [spec])
+            )
+
+        # Part B: True race where A persists 'd' eviction AFTER B finishes auditing and validating
+        # its initial candidate (including 'd'), right before B acquires the final store lock.
+        with tempfile.TemporaryDirectory() as td_race, tempfile.TemporaryDirectory() as td_ref:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td_race)
+            spec, preps, commit_d, forged_d = _find_divergent_spec(
+                store, genesis_digest, corpus, "two-coord-race"
+            )
+            agg_a = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg_b = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+
+            agg_a.open_round(spec)
+            agg_b.open_round(spec)
+
+            for wid in ("a", "b"):
+                agg_a.submit_commitment(1, preps[wid].commitment)
+            agg_a.submit_commitment(1, commit_d)
+            agg_a.close_commit_window(1)
+            for wid in ("a", "b"):
+                agg_a.submit_reveal(1, wid, preps[wid].compressed_delta)
+            agg_a.submit_reveal(1, "d", forged_d)
+
+            for wid in ("a", "b", "c"):
+                agg_b.submit_commitment(1, preps[wid].commitment)
+            agg_b.submit_commitment(1, commit_d)
+            agg_b.close_commit_window(1)
+            for wid in ("a", "b", "c"):
+                agg_b.submit_reveal(1, wid, preps[wid].compressed_delta)
+            agg_b.submit_reveal(1, "d", forged_d)
+
+            real_eval_gate = agg_b.evaluate_validation_gate
+            eval_calls = 0
+
+            def _evict_before_commit(*args, **kwargs):
+                nonlocal eval_calls
+                eval_calls += 1
+                result = real_eval_gate(*args, **kwargs)
+                if eval_calls == 1:
+                    # Inject A's replay-audit eviction right after B validates candidate with 'd'
+                    with self.assertRaises(InsufficientQuorumError):
+                        agg_a.finalize_round(corpus.eval_bytes)
+                return result
+
+            with mock.patch.object(agg_b, "evaluate_validation_gate", side_effect=_evict_before_commit):
+                res_race = agg_b.finalize_round(corpus.eval_bytes)
+
+            # B must have detected the concurrent eviction under _store_lock and recomputed cleanly
+            self.assertEqual(eval_calls, 2)
+            self.assertNotIn("d", res_race.accepted_workers)
+            self.assertEqual(set(res_race.accepted_workers), {"a", "b", "c"})
+            self.assertIn("d", res_race.rejected_workers)
+            self.assertTrue(res_race.rejected_workers["d"].startswith("evicted:"))
+
+            # Verify child checkpoint matches an independent clean run with only ('a', 'b', 'c')
+            store_ref, _, _, gen_ref = self._setup_genesis(td_ref)
+            self.assertEqual(gen_ref, genesis_digest)
+            agg_ref = ByzantineResilientAggregator(store_ref, cfg, corpus=corpus)
+            agg_ref.open_round(spec)
+            for wid in ("a", "b", "c"):
+                agg_ref.submit_commitment(1, preps[wid].commitment)
+            agg_ref.close_commit_window(1)
+            for wid in ("a", "b", "c"):
+                agg_ref.submit_reveal(1, wid, preps[wid].compressed_delta)
+            res_ref = agg_ref.finalize_round(corpus.eval_bytes)
+            self.assertEqual(res_race.child_checkpoint_digest, res_ref.child_checkpoint_digest)
+
+    def test_s2_recovery_protects_genesis_ledger_parents_and_mismatched_checkpoints(self) -> None:
+        """Cycle-3 Blocker 2: Recovery refuses hostile journals naming genesis, ledger parents, or foreign ckpts."""
+        workers = ["a", "b", "c", "d"]
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            spec1 = self._make_spec(genesis_digest, corpus, workers, round_id=1, seed_label=b"prot-g")
+            preps1 = {
+                wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec1)
+                for wid in workers
+            }
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec1)
+            for wid in workers:
+                agg.submit_commitment(1, preps1[wid].commitment)
+            agg.close_commit_window(1)
+            for wid in workers:
+                agg.submit_reveal(1, wid, preps1[wid].compressed_delta)
+            res1 = agg.finalize_round(corpus.eval_bytes)
+            child_digest = res1.child_checkpoint_digest
+            self.assertTrue(store.verify_lineage_chain([genesis_digest, child_digest], [spec1]))
+
+            pending_path = store.root_dir / ".pending_commit.json"
+
+            # 1. Hostile pending record for (C, 2) naming genesis G as child with ckpt_existed_before=False
+            hostile_genesis_pending = {
+                "version": 1,
+                "parent_checkpoint_digest": child_digest,
+                "round_id": 2,
+                "child_checkpoint_digest": genesis_digest,
+                "lineage_hash": blake3_hex(b"hostile-lineage-r2"),
+                "staging_name": None,
+                "ckpt_existed_before": False,
+                "edge_existed_before": False,
+            }
+            pending_path.write_text(json.dumps(hostile_genesis_pending), encoding="utf-8")
+            with self.assertRaises(CheckpointIntegrityError):
+                ByzantineResilientAggregator(store, cfg, corpus=corpus)
+
+            # G -> C chain and ledger MUST remain completely intact and pass verify_lineage_chain
+            self.assertTrue(store.exists(genesis_digest))
+            self.assertTrue(store.exists(child_digest))
+            self.assertTrue(store.edge_path(genesis_digest, 1).is_file())
+            self.assertTrue(store.verify_lineage_chain([genesis_digest, child_digest], [spec1]))
+            pending_path.unlink()
+
+            # 2. Hostile pending record targeting an unrelated non-ledger checkpoint (manifest mismatch)
+            unrelated_manifest = store.save_checkpoint(
+                weights=store.load_checkpoint(genesis_digest).weights,
+                outer_state={},
+                model_config=cfg,
+                round_id=1,
+                parent_checkpoint_digest=genesis_digest,
+                lineage_hash=blake3_hex(b"unrelated-lineage"),
+                val_loss=4.5,
+            )
+            hostile_unrelated_pending = {
+                "version": 1,
+                "parent_checkpoint_digest": child_digest,
+                "round_id": 2,
+                "child_checkpoint_digest": unrelated_manifest.child_checkpoint_digest,
+                "lineage_hash": blake3_hex(b"different-lineage"),
+                "staging_name": None,
+                "ckpt_existed_before": False,
+                "edge_existed_before": False,
+            }
+            pending_path.write_text(json.dumps(hostile_unrelated_pending), encoding="utf-8")
+            with self.assertRaises(CheckpointIntegrityError):
+                ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            self.assertTrue(store.exists(unrelated_manifest.child_checkpoint_digest))
+            self.assertTrue(store.verify_lineage_chain([genesis_digest, child_digest], [spec1]))
+            pending_path.unlink()
+
+            # 3. Hostile pending record for already-committed (G, 1) with wrong lineage_hash fails closed
+            hostile_committed_pending = {
+                "version": 1,
+                "parent_checkpoint_digest": genesis_digest,
+                "round_id": 1,
+                "child_checkpoint_digest": child_digest,
+                "lineage_hash": blake3_hex(b"wrong-committed-lineage"),
+                "staging_name": None,
+                "ckpt_existed_before": False,
+                "edge_existed_before": False,
+            }
+            pending_path.write_text(json.dumps(hostile_committed_pending), encoding="utf-8")
+            with self.assertRaises(CheckpointIntegrityError):
+                ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            self.assertTrue(store.verify_lineage_chain([genesis_digest, child_digest], [spec1]))
+            pending_path.unlink()
+
+        # 4. Genesis protection even on a fresh store with an empty ledger (G is not yet in ledger)
+        with tempfile.TemporaryDirectory() as td_empty:
+            store_e, cfg_e, corpus_e, genesis_e = self._setup_genesis(td_empty)
+            pending_e = store_e.root_dir / ".pending_commit.json"
+            pending_e.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "parent_checkpoint_digest": blake3_hex(b"fake-parent"),
+                        "round_id": 1,
+                        "child_checkpoint_digest": genesis_e,
+                        "lineage_hash": blake3_hex(b"fake-lineage"),
+                        "staging_name": None,
+                        "ckpt_existed_before": False,
+                        "edge_existed_before": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(CheckpointIntegrityError):
+                ByzantineResilientAggregator(store_e, cfg_e, corpus=corpus_e)
+            self.assertTrue(store_e.exists(genesis_e))
+
+    def test_s9_concurrent_duplicate_reveals_and_finalization_guard(self) -> None:
+        """Cycle-3 Blocker 3: Active round transitions serialize concurrent reveals and freeze finalization."""
+        workers = ["a", "b", "c", "d"]
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            spec = self._make_spec(genesis_digest, corpus, workers, seed_label=b"concurrent-rev")
+            preps = {
+                wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec)
+                for wid in workers
+            }
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec)
+
+            # 1. Dual-thread barrier-synchronized duplicate commitments for 'a'
+            commit_barrier = threading.Barrier(2)
+            commit_outcomes: list[str] = []
+            commit_lock = threading.Lock()
+
+            def _do_commit() -> None:
+                commit_barrier.wait()
+                try:
+                    agg.submit_commitment(1, preps["a"].commitment)
+                    outcome = "accepted"
+                except DuplicateSubmissionError:
+                    outcome = "duplicate"
+                with commit_lock:
+                    commit_outcomes.append(outcome)
+
+            ct1 = threading.Thread(target=_do_commit)
+            ct2 = threading.Thread(target=_do_commit)
+            ct1.start()
+            ct2.start()
+            ct1.join()
+            ct2.join()
+            self.assertEqual(sorted(commit_outcomes), ["accepted", "duplicate"])
+
+            for wid in ("b", "c", "d"):
+                agg.submit_commitment(1, preps[wid].commitment)
+            agg.close_commit_window(1)
+
+            # 2. Dual-thread barrier-synchronized duplicate reveals for 'a'
+            reveal_barrier = threading.Barrier(2)
+            reveal_outcomes: list[str] = []
+            reveal_lock = threading.Lock()
+
+            def _do_reveal() -> None:
+                reveal_barrier.wait()
+                try:
+                    agg.submit_reveal(1, "a", preps["a"].compressed_delta)
+                    outcome = "accepted"
+                except DuplicateSubmissionError:
+                    outcome = "duplicate"
+                with reveal_lock:
+                    reveal_outcomes.append(outcome)
+
+            rt1 = threading.Thread(target=_do_reveal)
+            rt2 = threading.Thread(target=_do_reveal)
+            rt1.start()
+            rt2.start()
+            rt1.join()
+            rt2.join()
+
+            self.assertEqual(sorted(reveal_outcomes), ["accepted", "duplicate"])
+            assert agg._active is not None
+            self.assertEqual(len(agg._active.reveals), 1)
+            self.assertEqual(
+                agg._active.retained_reveal_bytes, preps["a"].compressed_delta.byte_size
+            )
+
+            # Submit 'b' and 'c' (leaving 'd' unrevealed for concurrent-finalization freeze test)
+            agg.submit_reveal(1, "b", preps["b"].compressed_delta)
+            agg.submit_reveal(1, "c", preps["c"].compressed_delta)
+
+            # 3. Submissions and abort_round MUST be frozen while finalize_round is running
+            in_finalize = threading.Event()
+            release_finalize = threading.Event()
+            real_eval = agg.evaluate_validation_gate
+
+            def _paused_eval(*args, **kwargs):
+                in_finalize.set()
+                release_finalize.wait(timeout=10.0)
+                return real_eval(*args, **kwargs)
+
+            finalize_result: list[RoundResult] = []
+            finalize_errors: list[BaseException] = []
+
+            def _run_finalize() -> None:
+                try:
+                    with mock.patch.object(agg, "evaluate_validation_gate", side_effect=_paused_eval):
+                        finalize_result.append(agg.finalize_round(corpus.eval_bytes))
+                except BaseException as exc:
+                    finalize_errors.append(exc)
+
+            ft = threading.Thread(target=_run_finalize)
+            ft.start()
+            self.assertTrue(in_finalize.wait(timeout=10.0))
+            try:
+                with self.assertRaises(ValidationError):
+                    agg.submit_reveal(1, "d", preps["d"].compressed_delta)
+                with self.assertRaises(ValidationError):
+                    agg.abort_round(1)
+                with self.assertRaises(ValidationError):
+                    agg.finalize_round(corpus.eval_bytes)
+            finally:
+                release_finalize.set()
+                ft.join()
+
+            self.assertEqual(finalize_errors, [])
+            self.assertEqual(len(finalize_result), 1)
+            self.assertEqual(set(finalize_result[0].accepted_workers), {"a", "b", "c"})
+            self.assertEqual(finalize_result[0].rejected_workers.get("d"), "unrevealed")
+
+    def test_s2_store_lock_rejects_dangling_and_existing_external_symlinks(self) -> None:
+        """Cycle-3 Blocker 4: .commit.lock refuses symlinks (including dangling) with zero external file creation."""
+        with tempfile.TemporaryDirectory() as store_td, tempfile.TemporaryDirectory() as ext_td:
+            store, cfg, corpus, _ = self._setup_genesis(store_td)
+            lock_path = store.root_dir / ".commit.lock"
+            dangling_target = Path(ext_td) / "external_sentinel.lock"
+
+            # 1. Dangling external symlink MUST fail closed and never create external target
+            os.symlink(dangling_target, lock_path)
+            self.assertFalse(dangling_target.exists())
+            with self.assertRaises(CheckpointIntegrityError):
+                ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            self.assertFalse(dangling_target.exists())
+            lock_path.unlink()
+
+            # 2. Symlink to an existing external file MUST also be refused
+            existing_target = Path(ext_td) / "existing_sentinel.lock"
+            existing_target.write_bytes(b"sentinel")
+            os.symlink(existing_target, lock_path)
+            with self.assertRaises(CheckpointIntegrityError):
+                ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            self.assertEqual(existing_target.read_bytes(), b"sentinel")
+            lock_path.unlink()
+
+            # 3. Non-regular file (directory) at .commit.lock MUST be refused before flock
+            lock_path.mkdir()
+            with self.assertRaises(CheckpointIntegrityError):
+                ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            lock_path.rmdir()
+
+            # Clean construction succeeds once .commit.lock is not poisoned
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            self.assertTrue(lock_path.is_file() and not lock_path.is_symlink())
+            self.assertEqual(agg.applied_rounds, {})
+
+    def test_s9_corpus_enforces_strict_train_eval_disjointness(self) -> None:
+        """Cycle-3 Blocker 5: PublicCorpus rejects eval bytes overlapping any training chunk or slice."""
+        base = PublicCorpus()
+
+        # 1. Exact Reviewer #5 repro: eval_text equals training chunk 0
+        with self.assertRaises(ValidationError):
+            PublicCorpus(eval_text=base.chunks[0].data.decode("utf-8"))
+
+        # 2. Training chunk embedded inside a larger eval shard
+        with self.assertRaises(ValidationError):
+            PublicCorpus(
+                eval_text=base.chunks[0].data.decode("utf-8")
+                + " Additional completely independent validation prose." * 12
+            )
+
+        # 3. Eval shard straddling a training chunk boundary
+        straddling = (base.chunks[0].data[200:] + base.chunks[1].data[:200]).decode("utf-8")
+        with self.assertRaises(ValidationError):
+            PublicCorpus(eval_text=straddling)
+
+        # 4. Partial verbatim overlap (>= 95 bytes) embedded in eval text
+        partial_overlap = (
+            base.chunks[2].data[64:224].decode("utf-8")
+            + " Distinct validation observations from an unrelated station." * 10
+        )
+        with self.assertRaises(ValidationError):
+            PublicCorpus(eval_text=partial_overlap)
+
+        # 5. verify_worker_assignment rejects an assigned_slice that embeds eval_bytes
+        with tempfile.TemporaryDirectory() as td:
+            store, _, corpus, genesis_digest = self._setup_genesis(td)
+            spec = self._make_spec(genesis_digest, corpus, ["a", "b", "c", "d"])
+            assignment_a = corpus.derive_worker_assignment(spec, "a")
+            poisoned_slice = assignment_a.slice_bytes + corpus.eval_bytes
+            with self.assertRaises(ValidationError):
+                corpus.verify_worker_assignment(spec, "a", assigned_slice=poisoned_slice)
+
+        # 6. Genuinely disjoint custom train_text and eval_text succeeds cleanly
+        custom_train = "".join(
+            f"Training chronicle record {i:04d} from workshop ledger alpha.\n" for i in range(80)
+        )
+        custom_eval = "".join(
+            f"Heldout barometer survey {j:04d} from coastal observatory omega.\n" for j in range(16)
+        )
+        custom_corpus = PublicCorpus(train_text=custom_train, eval_text=custom_eval)
+        self.assertGreaterEqual(custom_corpus.num_chunks, 5)
+        self.assertNotIn(custom_corpus.eval_bytes, custom_train.encode("utf-8"))
+
+    def test_s2_max_metadata_bytes_enforced_before_write_and_restart_readable(self) -> None:
+        """Cycle-3 Blocker 6: Write-side max_metadata_bytes cap prevents writing unreadable store metadata."""
+        workers = ["a", "b", "c", "d"]
+
+        # 1. Exact Reviewer #6 repro: max_metadata_bytes=1024 allows 4 rounds; round 5 fails closed
+        #    leaving prior 4 rounds, edges, checkpoints, and ledger intact and readable on restart.
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _fast_model_cfg()
+            corpus = PublicCorpus()
+            store = CheckpointStore(td, max_metadata_bytes=1024)
+            model = create_model(cfg, seed=42)
+            gen_loss = evaluate_loss(model, corpus.eval_bytes, seq_len=32, batch_size=4)
+            genesis_digest = store.save_genesis(
+                weights=model.parameter_state_dict(),
+                model_config=cfg,
+                val_loss=gen_loss,
+            ).child_checkpoint_digest
+
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            current_digest = genesis_digest
+            chain = [genesis_digest]
+            specs: list[RoundSpec] = []
+            hit_cap_round: int | None = None
+
+            for rid in range(1, 8):
+                spec = self._make_spec(
+                    current_digest,
+                    corpus,
+                    workers,
+                    round_id=rid,
+                    seed_label=f"cap-r{rid}".encode("utf-8"),
+                )
+                preps = {
+                    wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec)
+                    for wid in workers
+                }
+                agg.open_round(spec)
+                for wid in workers:
+                    agg.submit_commitment(rid, preps[wid].commitment)
+                agg.close_commit_window(rid)
+                for wid in workers:
+                    agg.submit_reveal(rid, wid, preps[wid].compressed_delta)
+
+                ckpts_before = {p.name for p in store.checkpoints_dir.iterdir()}
+                edges_before = {p.name for p in store.edges_dir.iterdir()}
+                try:
+                    res = agg.finalize_round(corpus.eval_bytes)
+                except CheckpointIntegrityError:
+                    hit_cap_round = rid
+                    # Nothing from the rejected round may be left on disk
+                    self.assertEqual({p.name for p in store.checkpoints_dir.iterdir()}, ckpts_before)
+                    self.assertEqual({p.name for p in store.edges_dir.iterdir()}, edges_before)
+                    self.assertFalse((store.root_dir / ".pending_commit.json").exists())
+                    break
+                current_digest = res.child_checkpoint_digest
+                chain.append(current_digest)
+                specs.append(spec)
+
+            self.assertIsNotNone(hit_cap_round)
+            self.assertGreaterEqual(len(specs), 3)
+            ledger_size = (store.root_dir / "applied_rounds.json").stat().st_size
+            self.assertLessEqual(ledger_size, 1024)
+
+            # Restart with the SAME max_metadata_bytes=1024 MUST load and verify cleanly
+            store_restart = CheckpointStore(td, max_metadata_bytes=1024)
+            agg_restart = ByzantineResilientAggregator(store_restart, cfg, corpus=corpus)
+            self.assertEqual(len(agg_restart.applied_rounds), len(specs))
+            self.assertTrue(store_restart.verify_lineage_chain(chain, specs))
+
+        # 2. Eviction metadata write cap fails closed while preserving prior readable evictions
+        with tempfile.TemporaryDirectory() as td_ev:
+            store_ev = CheckpointStore(td_ev, max_metadata_bytes=200)
+            agg_ev = ByzantineResilientAggregator(store_ev, _fast_model_cfg(), corpus=PublicCorpus())
+            agg_ev._record_run_evictions("run-cap", 1, {"w0": "replay_audit_failed"})
+            ev_path = store_ev.root_dir / "evicted_workers.json"
+            self.assertLessEqual(ev_path.stat().st_size, 200)
+            before_ev_bytes = ev_path.read_bytes()
+
+            with self.assertRaises(CheckpointIntegrityError):
+                agg_ev._record_run_evictions(
+                    "run-cap",
+                    2,
+                    {"w1": "x" * 220},
+                )
+            self.assertEqual(ev_path.read_bytes(), before_ev_bytes)
+            agg_ev_restart = ByzantineResilientAggregator(
+                CheckpointStore(td_ev, max_metadata_bytes=200),
+                _fast_model_cfg(),
+                corpus=PublicCorpus(),
+            )
+            self.assertEqual(
+                agg_ev_restart.evicted_workers_for_run("run-cap"),
+                {"w0": "replay_audit_failed"},
+            )
+
+        # 3. Manifest & lineage edge write caps fail closed before creating checkpoint/edge files
+        with tempfile.TemporaryDirectory() as td_tiny:
+            tiny_store = CheckpointStore(td_tiny, max_metadata_bytes=128)
+            model = create_model(_fast_model_cfg(), seed=42)
+            with self.assertRaises(CheckpointIntegrityError):
+                tiny_store.save_genesis(
+                    weights=model.parameter_state_dict(),
+                    model_config=_fast_model_cfg(),
+                    val_loss=5.0,
+                )
+            self.assertEqual(list(tiny_store.checkpoints_dir.iterdir()), [])
+            with self.assertRaises(CheckpointIntegrityError):
+                tiny_store.save_lineage_edge(
+                    LineageEdge(
+                        format_version=1,
+                        parent_checkpoint_digest=blake3_hex(b"p"),
+                        round_id=1,
+                        child_checkpoint_digest=blake3_hex(b"c"),
+                        lineage_hash=blake3_hex(b"l"),
+                        spec_digest=blake3_hex(b"s"),
+                        val_loss=4.0,
+                    )
+                )
+            self.assertEqual(list(tiny_store.edges_dir.iterdir()), [])
 
 
 if __name__ == "__main__":
