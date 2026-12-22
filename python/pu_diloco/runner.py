@@ -29,6 +29,7 @@ from pu_diloco.spec import (
     default_inner_optimizer_config,
     default_outer_optimizer_config,
     merge_execution_limits,
+    snapshot_worker_roster,
     validate_eval_limits,
     validate_id,
 )
@@ -66,6 +67,7 @@ def run_diloco_training(
     ),
     num_rounds: int = 4,
     round_timeout_ms: int = 300_000,
+    round_deadlines_epoch_ms: tuple[int, ...] | None = None,
     inner_steps_H: int = 8,
     compression: str = "fp16",
     model_config: ModelConfig | None = None,
@@ -77,18 +79,26 @@ def run_diloco_training(
     byzantine_injectors: dict[str, ByzantineInjector] | None = None,
     device: str | torch.device = "cpu",
 ) -> TrainingRunReport:
-    """Execute a complete multi-round, commit-reveal DiLoCo run with BLAKE3 lineage."""
+    """Execute a multi-round commit-reveal run with BLAKE3 lineage.
+
+    To reproduce checkpoint addresses, supply the original absolute deadlines
+    instead of deriving them from the current time and round_timeout_ms.
+    The coordinator still checks every deadline against its live clock.
+    """
     if type(num_rounds) is not int or num_rounds < 1:
         raise ValidationError("num_rounds must be a positive integer")
     if type(round_timeout_ms) is not int or round_timeout_ms < 1:
         raise ValidationError("round_timeout_ms must be a positive integer")
+    if round_deadlines_epoch_ms is not None and (
+        type(round_deadlines_epoch_ms) is not tuple
+        or len(round_deadlines_epoch_ms) != num_rounds
+        or any(type(ms) is not int or not 0 <= ms < 2**64 for ms in round_deadlines_epoch_ms)
+    ):
+        raise ValidationError("round_deadlines_epoch_ms must be a tuple of one u64 per round")
     validate_id(run_id, "run_id")
-    if not worker_ids or len(worker_ids) > DEFAULT_MAX_PARTICIPANTS:
-        raise ValidationError(f"Expected 1 to {DEFAULT_MAX_PARTICIPANTS} worker IDs")
-    for wid in worker_ids:
-        validate_id(wid, "worker_id")
-    if len(set(worker_ids)) != len(worker_ids):
-        raise DuplicateSubmissionError("Duplicate worker ID in training roster")
+    candidate_roster = snapshot_worker_roster(
+        worker_ids, max_entries=DEFAULT_MAX_PARTICIPANTS, duplicate_error=DuplicateSubmissionError,
+    )
     cfg = model_config or ModelConfig()
     data = corpus or PublicCorpus(execution_limits=execution_limits)
     limits = merge_execution_limits(data.execution_limits, execution_limits)
@@ -132,7 +142,7 @@ def run_diloco_training(
     aggregator = ByzantineResilientAggregator(store, cfg, corpus=data, device=device)
     workers = {
         wid: DiLoCoWorker(wid, store, data, device=device)
-        for wid in worker_ids
+        for wid in candidate_roster
     }
     injectors = byzantine_injectors or {}
 
@@ -141,7 +151,6 @@ def run_diloco_training(
     specs: list[RoundSpec] = []
     results: list[RoundResult] = []
 
-    candidate_roster = tuple(sorted(workers))
     min_quorum = int(outer_cfg.get("min_quorum", 3))
 
     for round_id in range(1, num_rounds + 1):
@@ -163,7 +172,11 @@ def run_diloco_training(
             inner_optimizer_config=dict(inner_cfg),
             outer_optimizer_config=dict(outer_cfg),
             eval_shard_digest=data.eval_shard_digest,
-            deadline_epoch_ms=int(time.time() * 1000) + round_timeout_ms,
+            deadline_epoch_ms=(
+                round_deadlines_epoch_ms[round_id - 1]
+                if round_deadlines_epoch_ms is not None
+                else int(time.time() * 1000) + round_timeout_ms
+            ),
             worker_roster=pinned_roster,
             model_config=cfg.to_dict(),
         )

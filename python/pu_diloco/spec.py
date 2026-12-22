@@ -281,6 +281,126 @@ def snapshot_flat_bytes(
     )
 
 
+@dataclass(frozen=True)
+class WeightRows:
+    """Uniformly packed rows in a shard; resident_rows is the peak live set, not an average."""
+
+    dtype: str
+    rows: int
+    width: int
+    resident_rows: int
+    trainable: bool
+
+    def checked_row_bytes(self) -> int:
+        """Validate one packed group before multiplying either row count by its stride."""
+        if type(self.trainable) is not bool:
+            raise ValidationError("trainable must be a boolean")
+        for dim in (self.rows, self.width):
+            if type(dim) is not int or not 1 <= dim < 2**64:
+                raise ValidationError("Weight dimensions must be positive u64 integers")
+        if type(self.resident_rows) is not int or not 0 <= self.resident_rows <= self.rows:
+            raise ValidationError("resident_rows must lie within the stored row count")
+        if type(self.dtype) is not str or self.dtype not in ("FP32", "BF16", "FP16", "MXFP4", "MXFP8"):
+            raise ValidationError("Unsupported packed weight dtype")
+        if self.dtype in ("MXFP4", "MXFP8"):
+            # One E8M0 scale per 32 values. Pad each row independently.
+            return ((self.width + 31) // 32) * (17 if self.dtype == "MXFP4" else 33)
+        return self.width * (4 if self.dtype == "FP32" else 2)
+
+
+@dataclass(frozen=True)
+class ShardBudget:
+    """Packed storage, live weights, cut/state buffers and decoded outer updates, in bytes."""
+
+    storage_bytes: int
+    resident_weight_bytes: int
+    boundary_bytes: int
+    router_bytes: int
+    state_bytes: int
+    update_bytes: int
+    gather_bytes: int
+
+    @property
+    def active_bytes(self) -> int:
+        return self.resident_weight_bytes + self.boundary_bytes + self.router_bytes + self.state_bytes
+
+
+def preflight_training_shard(
+    round_spec: RoundSpec,
+    *,
+    weights: tuple[WeightRows, ...],
+    boundary_shape: tuple[int, ...],
+    boundary_dtype: str,
+    max_storage_bytes: int,
+    max_active_bytes: int,
+    kv_bytes_per_token: int = 0,
+    recurrent_bytes_per_sequence: int = 0,
+    num_experts: int = 0,
+    top_k: int = 0,
+    limits: ExecutionLimits = DEFAULT_EXECUTION_LIMITS,
+) -> ShardBudget:
+    """Check a manifest slice against the round before loading tensors.
+
+    boundary_shape is the full per-token cut (including mHC/AttnRes streams).
+    KV and recurrent counts are additive across the assigned layers. Active
+    bytes cover live packed rows and cut/state buffers, not autograd workspace.
+    The coordinator gathers FP32 deltas for all trainable rows, even paged ones.
+    """
+    if not isinstance(limits, ExecutionLimits):
+        raise ValidationError("limits must be an ExecutionLimits instance")
+    if type(round_spec) is not RoundSpec or not round_spec.worker_roster:
+        raise ValidationError("Shard admission requires a pinned worker roster")
+    if type(weights) is not tuple or not 1 <= len(weights) <= 4096:
+        raise ValidationError("Expected 1 to 4096 packed weight groups")
+    if type(boundary_shape) is not tuple or not 1 <= len(boundary_shape) <= 8:
+        raise ValidationError("Invalid per-token boundary shape")
+    if type(boundary_dtype) is not str or boundary_dtype not in ("BF16", "FP32"):
+        raise ValidationError("Expected a BF16 or FP32 boundary")
+    for dim in boundary_shape:
+        _require_strict_int(dim, "boundary dimension", min_value=1)
+        if dim >= 2**32:
+            raise ValidationError("Boundary dimension exceeds u32")
+    for value in (kv_bytes_per_token, recurrent_bytes_per_sequence, num_experts, top_k):
+        _require_strict_int(value, "shard state or routing count", min_value=0)
+        if value >= 2**64:
+            raise ValidationError("Shard counts must fit u64")
+    if (num_experts == 0) != (top_k == 0) or top_k > min(32, num_experts) or num_experts > 2**31:
+        raise ValidationError("Expected dense routing or 1 <= top_k <= min(32, num_experts) with int32 IDs")
+    _require_strict_int(max_storage_bytes, "max_storage_bytes", min_value=1)
+    _require_strict_int(max_active_bytes, "max_active_bytes", min_value=1)
+    batch = round_spec.inner_optimizer_config["batch_size"]
+    length = round_spec.inner_optimizer_config["seq_len"]
+    validate_batch_limits(batch_size=batch, seq_len=length, limits=limits)
+    tokens = batch * length
+    storage = resident = update = 0
+    for group in weights:
+        if type(group) is not WeightRows:
+            raise ValidationError("Invalid weight group")
+        stride = group.checked_row_bytes()
+        storage += group.rows * stride
+        resident += group.resident_rows * stride
+        if group.trainable:
+            update += group.rows * group.width * 4
+
+    budget = ShardBudget(
+        storage_bytes=storage, resident_weight_bytes=resident,
+        boundary_bytes=tokens * math.prod(boundary_shape) * (4 if boundary_dtype == "FP32" else 2),
+        router_bytes=tokens * top_k * 8,  # int32 ID + FP32 gate
+        state_bytes=tokens * kv_bytes_per_token + batch * recurrent_bytes_per_sequence,
+        update_bytes=update, gather_bytes=update * len(round_spec.worker_roster),
+    )
+    for used, cap, name in (
+        (storage, max_storage_bytes, "max_storage_bytes"),
+        (resident, limits.max_parameter_bytes, "max_parameter_bytes"),
+        (budget.active_bytes - resident, limits.max_activation_bytes, "max_activation_bytes"),
+        (budget.active_bytes, max_active_bytes, "max_active_bytes"),
+        (budget.gather_bytes, limits.max_gather_bytes, "max_gather_bytes"),
+    ):
+        if used > cap:
+            raise ResourceLimitError(f"Training shard requires {used} bytes, exceeds {name} ({cap} bytes)")
+    return budget
+
+
 def estimate_model_parameter_bytes(
     *,
     vocab_size: int,
@@ -644,6 +764,31 @@ def validate_id(value: str, name: str) -> None:
         raise ValidationError(f"{name} must be valid UTF-8") from exc
 
 
+def snapshot_worker_roster(
+    worker_ids: list[str] | tuple[str, ...],
+    *,
+    max_entries: int = MAX_ROSTER_ENTRIES,
+    allow_empty: bool = False,
+    duplicate_error: type[DiLoCoError] = ValidationError,
+) -> tuple[str, ...]:
+    """Take one bounded snapshot; only validated IDs may be hashed or sorted."""
+    if type(worker_ids) not in (tuple, list):
+        raise ValidationError("worker roster must be a list or tuple of worker IDs")
+    _require_strict_int(max_entries, "max_entries", min_value=1)
+    limit = min(max_entries, MAX_ROSTER_ENTRIES)
+    # Bound the copy even if the caller mutates a list during admission.
+    roster = tuple(worker_ids[:limit + 1])
+    if len(roster) > limit:
+        raise ResourceLimitError(f"Expected at most {limit} worker IDs")
+    if not roster and not allow_empty:
+        raise ValidationError("worker roster must be non-empty")
+    for worker_id in roster:
+        validate_id(worker_id, "worker_id")
+    if len(set(roster)) != len(roster):
+        raise duplicate_error("Duplicate worker ID in roster")
+    return tuple(sorted(roster))
+
+
 def _freeze_config(
     raw: Mapping[str, Any], name: str, required: tuple[str, ...] | frozenset[str],
     optional: tuple[str, ...] = (),
@@ -786,17 +931,9 @@ class RoundSpec:
 
         if self.inner_steps_H >= 2**64 or self.deadline_epoch_ms >= 2**64:
             raise ValidationError("inner_steps_H and deadline_epoch_ms must fit u64")
-        if type(self.worker_roster) not in (tuple, list):
-            raise ValidationError("worker_roster must be a tuple or list of worker_id strings")
-        if len(self.worker_roster) > MAX_ROSTER_ENTRIES:
-            raise ResourceLimitError("worker_roster exceeds maximum entry count")
-        roster_list: list[str] = []
-        for wid in self.worker_roster:
-            validate_id(wid, "worker_id")
-            roster_list.append(wid)
-        if len(set(roster_list)) != len(roster_list):
-            raise ValidationError("worker_roster must not contain duplicate worker IDs")
-        object.__setattr__(self, "worker_roster", tuple(sorted(roster_list)))
+        # A draft spec may omit participants; admission and sharding require them.
+        roster = snapshot_worker_roster(self.worker_roster, allow_empty=True)
+        object.__setattr__(self, "worker_roster", roster)
 
         frozen_inner = _freeze_config(
             self.inner_optimizer_config, "inner_optimizer_config", REQUIRED_INNER_KEYS
@@ -989,7 +1126,7 @@ class RoundSpec:
     def hyperparams_hash(self) -> bytes:
         """32-byte BLAKE3 hash over all round hyperparameters, roster, and pinned eval/seed config."""
         hp = self.to_dict()
-        # The first three fields are bound directly by compute_lineage_hash.
+        # R13 binds the first three directly. The checkpoint binds the deadline via spec_digest.
         for key in ("parent_checkpoint_digest", "dataset_manifest_digest", "round_id", "deadline_epoch_ms"):
             del hp[key]
         return blake3_digest(canonical_json_bytes(hp))
@@ -1008,6 +1145,20 @@ class RoundSpec:
         return blake3_hex(self.to_canonical_bytes())
 
 
+def _validate_commitment_fields(
+    round_id: int, worker_id: str, compressed_delta_digest: str, local_loss: float, timestamp_ms: int,
+) -> float:
+    validate_round_id(round_id)
+    if type(timestamp_ms) is not int or not 0 <= timestamp_ms < 2**64:
+        raise ValidationError("timestamp_ms must be a u64 integer")
+    validate_id(worker_id, "worker_id")
+    try:
+        validate_hex_digest(compressed_delta_digest, "compressed_delta_digest")
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    return _require_finite_float(local_loss, "local_loss")
+
+
 @dataclass(frozen=True)
 class Commitment:
     """Phase-1 worker BLAKE3 hash commitment prior to opening compressed pseudo-gradient."""
@@ -1023,13 +1174,10 @@ class Commitment:
         self.verify()
 
     def verify(self) -> None:
-        validate_round_id(self.round_id)
-        if type(self.timestamp_ms) is not int or not 0 <= self.timestamp_ms < 2**64:
-            raise ValidationError("timestamp_ms must be a u64 integer")
-        validate_id(self.worker_id, "worker_id")
-        _require_finite_float(self.local_loss, "local_loss")
+        loss = _validate_commitment_fields(
+            self.round_id, self.worker_id, self.compressed_delta_digest, self.local_loss, self.timestamp_ms,
+        )
         try:
-            validate_hex_digest(self.compressed_delta_digest, "compressed_delta_digest")
             validate_hex_digest(self.commit_digest, "commit_digest")
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
@@ -1037,7 +1185,7 @@ class Commitment:
             self.round_id,
             self.worker_id,
             self.compressed_delta_digest,
-            float(self.local_loss),
+            loss,
         )
         if expected != self.commit_digest:
             raise CommitmentMismatchError(
@@ -1054,9 +1202,9 @@ class Commitment:
         local_loss: float,
         timestamp_ms: int = 0,
     ) -> Commitment:
-        validate_round_id(round_id)
-        validate_id(worker_id, "worker_id")
-        local_loss = _require_finite_float(local_loss, "local_loss")
+        local_loss = _validate_commitment_fields(
+            round_id, worker_id, compressed_delta_digest, local_loss, timestamp_ms,
+        )
         digest = compute_commit_digest(round_id, worker_id, compressed_delta_digest, local_loss)
         return cls(
             round_id=round_id,

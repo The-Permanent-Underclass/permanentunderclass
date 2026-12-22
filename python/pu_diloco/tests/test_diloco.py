@@ -88,6 +88,8 @@ from pu_diloco.spec import (
     ExecutionLimits,
     InsufficientQuorumError,
     MalformedDeltaError,
+    MAX_ID_BYTES,
+    MAX_ROSTER_ENTRIES,
     MAX_ROUND_SPEC_BYTES,
     ResourceLimitError,
     RoundExpiredError,
@@ -95,9 +97,11 @@ from pu_diloco.spec import (
     UncommittedWorkerError,
     ValidationError,
     ValidationGateError,
+    WeightRows,
     default_inner_optimizer_config,
     default_outer_optimizer_config,
     estimate_peak_activation_bytes,
+    preflight_training_shard,
 )
 from pu_diloco.worker import (
     DiLoCoWorker,
@@ -271,6 +275,65 @@ class TestHashAndLineage(unittest.TestCase):
                     },
                 }
             )
+
+    def test_roster_admission_precedes_sharding_and_store_creation(self) -> None:
+        corpus = PublicCorpus()
+        invalid = (
+            "abc", b"abc", None, {"a", "b", "c"}, {"a": 1}, (), [], ["a", 1], [1, 2, 3],
+            ("a", []), [""], ["\ud800"], ["é" * (MAX_ID_BYTES // 2 + 1)],
+            [str(i) for i in range(MAX_ROSTER_ENTRIES + 1)],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "uncreated"
+            for ids in invalid:
+                with self.subTest(ids=repr(ids)[:40]):
+                    with self.assertRaises(ValidationError):
+                        corpus.assign_disjoint_slices(
+                            round_id=1, shard_assignment_seed=bytes(32), worker_ids=ids,
+                        )
+                    with self.assertRaises(ValidationError):
+                        run_diloco_training(store_dir=target, worker_ids=ids)
+                    self.assertFalse(target.exists())
+            with self.assertRaises(DuplicateSubmissionError):
+                run_diloco_training(store_dir=target, worker_ids=["a", "b", "a"])
+            with self.assertRaises(ResourceLimitError):
+                run_diloco_training(
+                    store_dir=target,
+                    worker_ids=[str(i) for i in range(aggregator_mod.DEFAULT_MAX_PARTICIPANTS + 1)],
+                )
+            self.assertFalse(target.exists())
+
+    def test_runner_uses_only_the_admitted_roster_snapshot(self) -> None:
+        ids = ["c", "b", "a"]
+
+        def mutate_after_admission(*args, **kwargs):
+            ids[:] = ["other"]
+            return create_model(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "pu_diloco.runner.create_model", side_effect=mutate_after_admission,
+        ):
+            report = run_diloco_training(
+                store_dir=td, worker_ids=ids, num_rounds=1, inner_steps_H=1,
+                model_config=ModelConfig(d_model=16, d_ff=32),
+            )
+            self.assertEqual(ids, ["other"])
+            self.assertEqual(report.round_specs[0].worker_roster, ("a", "b", "c"))
+            self.assertEqual(set(report.round_results[0].accepted_workers), {"a", "b", "c"})
+
+    def test_commitment_validates_all_fields_before_hashing(self) -> None:
+        fields = dict(round_id=1, worker_id="a", compressed_delta_digest=blake3_hex(b"delta"), local_loss=1.0)
+        with mock.patch("pu_diloco.spec.compute_commit_digest", side_effect=AssertionError("early hash")):
+            for digest in (None, bytes(32), "", "A" * 64, "g" * 64, "00" * 31 + "  "):
+                with self.subTest(digest=digest), self.assertRaisesRegex(ValidationError, "compressed_delta_digest"):
+                    Commitment.create(**dict(fields, compressed_delta_digest=digest))
+            for key, value in (("round_id", True), ("worker_id", 1), ("timestamp_ms", -1),
+                               ("local_loss", math.inf), ("local_loss", 1 << 1024)):
+                with self.subTest(key=key), self.assertRaises(ValidationError):
+                    Commitment.create(**{**fields, key: value})
+        commitment = Commitment.create(**fields)
+        with self.assertRaises(CommitmentMismatchError):
+            replace(commitment, compressed_delta_digest=blake3_hex(b"other"))
 
     def test_corpus_disjoint_sharding_and_eval_isolation(self) -> None:
         corpus = PublicCorpus()
@@ -817,7 +880,7 @@ class TestDiLoCoConvergenceAndByzantineDefenses(unittest.TestCase):
         int8_bytes = reports["int8"].round_results[0].compressed_bytes_received
         self.assertLess(int8_bytes, fp16_bytes)
 
-        # Deterministic reproducibility: re-running FP16 for 2 rounds produces identical tip digest
+        # Repeat the exact FP16 schedule, including the two authenticated deadlines.
         with tempfile.TemporaryDirectory() as td_a, tempfile.TemporaryDirectory() as td_b:
             r_a = run_diloco_training(
                 store_dir=td_a,
@@ -833,6 +896,7 @@ class TestDiLoCoConvergenceAndByzantineDefenses(unittest.TestCase):
             )
             r_b = run_diloco_training(
                 store_dir=td_b,
+                round_deadlines_epoch_ms=tuple(s.deadline_epoch_ms for s in r_a.round_specs),
                 run_id="repro",
                 worker_ids=workers,
                 num_rounds=2,
@@ -843,7 +907,19 @@ class TestDiLoCoConvergenceAndByzantineDefenses(unittest.TestCase):
                 model_seed=99,
                 inner_optimizer_config=inner_cfg,
             )
+            self.assertEqual(r_a.round_specs, r_b.round_specs)
             self.assertEqual(r_a.checkpoint_chain, r_b.checkpoint_chain)
+
+    def test_pinned_schedule_validates_u64_and_enforces_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "schedule"
+            for bad in ((), (1, 2), [1], (True,), (-1,), (2**64,), (1.0,)):
+                with self.subTest(schedule=bad), self.assertRaises(ValidationError):
+                    run_diloco_training(store_dir=target, num_rounds=1, round_deadlines_epoch_ms=bad)
+                self.assertFalse(target.exists())
+            with self.assertRaises(RoundExpiredError):
+                run_diloco_training(store_dir=target, num_rounds=1, round_deadlines_epoch_ms=(0,))
+            self.assertEqual(CheckpointStore(target).read_committed_ledger(), {})
 
     def test_seeded_model_is_independent_of_interleaved_cpu_draws(self) -> None:
         cfg = ModelConfig(d_model=24, n_heads=3, n_layers=3, d_ff=53)
@@ -872,7 +948,10 @@ class TestDiLoCoConvergenceAndByzantineDefenses(unittest.TestCase):
 
     def test_s9_concurrent_seeded_starts_match_serial_lineage(self) -> None:
         with tempfile.TemporaryDirectory() as serial, tempfile.TemporaryDirectory() as shared:
-            options = dict(run_id="same", model_seed=42, inner_steps_H=8, num_rounds=1)
+            options = dict(
+                run_id="same", model_seed=42, inner_steps_H=8, num_rounds=1,
+                round_deadlines_epoch_ms=(int(time.time() * 1000) + 300_000,),
+            )
             control = run_diloco_training(store_dir=serial, **options)
             genesis, child = control.checkpoint_chain
             start = threading.Barrier(2, timeout=15)
@@ -889,6 +968,7 @@ class TestDiLoCoConvergenceAndByzantineDefenses(unittest.TestCase):
             self.assertIsInstance(failures[0], DuplicateRoundError)
             self.assertEqual(len(winners), 1)
             winner = winners[0]
+            self.assertEqual(winner.round_specs, control.round_specs)
             self.assertEqual(winner.checkpoint_chain, (genesis, child))
 
             reopened = CheckpointStore(shared)
@@ -1487,6 +1567,54 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             ),
             worker_roster=tuple(workers),
         )
+
+    def test_training_shard_reserves_wide_cut_hybrid_state_and_paged_weights(self) -> None:
+        spec = self._make_spec(blake3_hex(b"parent"), PublicCorpus(), ("a", "b", "c"))
+        # MX rows include one scale per block. A partial block never shares
+        # storage with the next row. The paged table is frozen, not gathered.
+        groups = (
+            WeightRows("MXFP4", rows=1_000_000, width=65, resident_rows=37, trainable=False),
+            WeightRows("MXFP8", rows=73, width=32, resident_rows=73, trainable=True),
+            WeightRows("BF16", rows=43, width=29, resident_rows=43, trainable=True),
+        )
+        storage = 1_000_000 * 3 * 17 + 73 * 33 + 43 * 29 * 2
+        resident = 37 * 3 * 17 + 73 * 33 + 43 * 29 * 2
+        update = (73 * 32 + 43 * 29) * 4
+        batch, tokens = 4, 4 * 64
+        cut = tokens * 5 * 93 * 2
+        routes = tokens * 32 * 8
+        state = batch * 7104 + tokens * 432
+        active = resident + cut + routes + state
+        layout = dict(
+            weights=groups, boundary_shape=(5, 93), boundary_dtype="BF16",
+            kv_bytes_per_token=432, recurrent_bytes_per_sequence=7104,
+            num_experts=137, top_k=32, max_storage_bytes=storage, max_active_bytes=active,
+            limits=ExecutionLimits(max_parameter_bytes=resident, max_gather_bytes=3 * update),
+        )
+        budget = preflight_training_shard(spec, **layout)
+        self.assertEqual(budget.storage_bytes, storage)
+        self.assertEqual(budget.resident_weight_bytes, resident)
+        self.assertEqual(budget.active_bytes, active)
+        self.assertEqual(budget.boundary_bytes, cut)
+        self.assertEqual(budget.router_bytes, routes)
+        self.assertEqual(budget.state_bytes, state)
+        self.assertEqual(budget.update_bytes, update)
+        self.assertEqual(budget.gather_bytes, 3 * update)
+        for change in (
+            dict(max_storage_bytes=storage - 1), dict(max_active_bytes=active - 1),
+            dict(limits=ExecutionLimits(max_parameter_bytes=resident - 1)),
+            dict(limits=ExecutionLimits(max_gather_bytes=3 * update - 1)),
+        ):
+            with self.subTest(change=change), self.assertRaises(ResourceLimitError):
+                preflight_training_shard(spec, **{**layout, **change})
+        for change in (
+            dict(top_k=33), dict(top_k=True), dict(top_k=0), dict(num_experts=31),
+            dict(boundary_shape=(5, 0)), dict(boundary_dtype="bytes"), dict(kv_bytes_per_token=-1),
+            dict(weights=(replace(groups[0], dtype="unknown"),)),
+            dict(weights=(replace(groups[1], resident_rows=74),)),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValidationError):
+                preflight_training_shard(spec, **{**layout, **change})
 
     def test_byte_vocabulary_admission_before_training_replay_and_evaluation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -6348,6 +6476,45 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             )
             with self.assertRaisesRegex(CheckpointIntegrityError, "duplicate JSON key"):
                 store.read_committed_ledger()
+
+    def test_replay_rejects_rewritten_or_stripped_parent_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corpus = PublicCorpus()
+            report = run_diloco_training(
+                store_dir=td, corpus=corpus, worker_ids=("a", "b", "c"), num_rounds=1,
+                inner_steps_H=1, model_config=ModelConfig(d_model=16, d_ff=32),
+            )
+            store = CheckpointStore(td)
+            parent = store.load_checkpoint(report.checkpoint_chain[-1])
+            spec = report.round_specs[0]
+            changed = replace(spec, deadline_epoch_ms=spec.deadline_epoch_ms + 1)
+            self.assertEqual(changed.lineage_hash(), spec.lineage_hash())
+            self.assertNotEqual(changed.spec_digest(), spec.spec_digest())
+            next_spec = replace(spec, round_id=2, parent_checkpoint_digest=parent.digest)
+            assignment = corpus.derive_worker_assignment(next_spec, "a")
+            update = DiLoCoWorker("a", store, corpus).compute_round_update(next_spec)
+
+            def audit(record):
+                return audit_worker_update(
+                    next_spec, record, assignment.slice_bytes, assignment.worker_seed,
+                    update.compressed_delta, worker_id="a",
+                )
+
+            self.assertTrue(audit(parent).passed)
+            for forged_spec in (changed, None):
+                digest = forged_spec.spec_digest() if forged_spec else None
+                manifest = replace(parent.manifest, spec_digest=digest)
+                with self.subTest(digest=digest), self.assertRaisesRegex(
+                    CheckpointIntegrityError, "Recomputed parent checkpoint digest",
+                ):
+                    audit(replace(parent, manifest=manifest, round_spec=forged_spec))
+            # Stripping both fields must not turn a committed child into a standalone snapshot.
+            path = store.checkpoint_path(parent.digest)
+            (path / "round_spec.json").unlink()
+            without_spec = replace(parent.manifest, spec_digest=None)
+            (path / "manifest.json").write_bytes(canonical_json_bytes(without_spec.to_dict()))
+            with self.assertRaises(CheckpointIntegrityError):
+                store.load_checkpoint(parent.digest)
 
     def test_reopen_revalidates_every_persisted_spec_and_ancestor(self) -> None:
         roster = ("a", "b", "c")

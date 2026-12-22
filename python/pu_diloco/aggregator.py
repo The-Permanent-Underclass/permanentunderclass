@@ -97,6 +97,7 @@ from pu_diloco.spec import (
     ValidationGateError,
     merge_execution_limits,
     snapshot_flat_bytes,
+    snapshot_worker_roster,
     validate_eval_limits,
     validate_execution_limits,
     validate_id,
@@ -316,6 +317,7 @@ def _resolve_verified_audit_model_config(
             round_id=manifest.round_id,
             parent_checkpoint_digest=manifest.parent_checkpoint_digest,
             lineage_hash=manifest.lineage_hash,
+            spec_digest=manifest.spec_digest,
             val_loss=manifest.val_loss,
             parent_val_loss=manifest.parent_val_loss,
             eval_shard_digest=manifest.eval_shard_digest,
@@ -764,12 +766,12 @@ class ByzantineResilientAggregator:
     def active_roster_for_run(
         self,
         run_id: str,
-        candidate_roster: Iterable[str],
+        candidate_roster: list[str] | tuple[str, ...],
     ) -> tuple[str, ...]:
         """Derive the next sorted pinned worker roster for ``run_id`` excluding evicted workers."""
+        roster = snapshot_worker_roster(candidate_roster)
         evicted = self.evicted_workers_for_run(run_id)
-        eligible = sorted({wid for wid in candidate_roster if wid not in evicted})
-        return tuple(eligible)
+        return tuple(wid for wid in roster if wid not in evicted)
 
     def _validate_pending_record(self, pending: Any) -> tuple[str, int, str, str, str | None, bool, bool]:
         if not isinstance(pending, dict):
@@ -1093,13 +1095,11 @@ class ByzantineResilientAggregator:
                 max_parameter_bytes=self.checkpoint_store.max_tensor_bytes,
             )
 
-            expected_decoded_bytes = self.model_config.expected_parameter_bytes(4)
-            gather_bytes = len(pinned_spec.worker_roster) * expected_decoded_bytes
-            if gather_bytes > self.execution_limits.max_gather_bytes:
-                raise ResourceLimitError(
-                    f"Decoded FP32 updates ({gather_bytes} bytes) exceed max_gather_bytes "
-                    f"({self.execution_limits.max_gather_bytes} bytes)"
-                )
+            # Decoded all-gather size is independent of packed weight storage.
+            budget = self.model_config.training_shard_budget(
+                pinned_spec, limits=self.execution_limits, max_storage_bytes=self.checkpoint_store.max_tensor_bytes,
+            )
+            expected_decoded_bytes = budget.update_bytes
 
             if pinned_spec.model_config is not None:
                 spec_model_cfg = ModelConfig.from_dict(dict(pinned_spec.model_config))

@@ -29,6 +29,8 @@ from pu_diloco.spec import (
     ValidationError,
     merge_execution_limits,
     snapshot_flat_bytes,
+    snapshot_worker_roster,
+    validate_id,
     validate_round_id,
 )
 
@@ -880,11 +882,7 @@ class PublicCorpus:
         validate_round_id(round_id)
         if not isinstance(shard_assignment_seed, (bytes, bytearray)) or len(shard_assignment_seed) != 32:
             raise ValidationError("shard_assignment_seed must be 32 bytes")
-        if not worker_ids:
-            raise ValidationError("worker_ids must be non-empty")
-        unique_workers = sorted(set(worker_ids))
-        if len(unique_workers) != len(worker_ids):
-            raise ValidationError("worker_ids must be unique")
+        unique_workers = snapshot_worker_roster(worker_ids)
         if len(unique_workers) > len(self._chunks):
             raise ValidationError(
                 f"Cannot assign disjoint chunks to {len(unique_workers)} workers "
@@ -929,8 +927,7 @@ class PublicCorpus:
         validate_round_id(round_id)
         if not isinstance(shard_assignment_seed, (bytes, bytearray)) or len(shard_assignment_seed) != 32:
             raise ValidationError("shard_assignment_seed must be 32 bytes")
-        if not isinstance(worker_id, str) or not worker_id:
-            raise ValidationError("worker_id must be a non-empty string")
+        validate_id(worker_id, "worker_id")
         manifest_bytes = validate_hex_digest(self._dataset_manifest_digest, "dataset_manifest_digest")
         digest = blake3_digest(
             WORKER_SEED_DOMAIN

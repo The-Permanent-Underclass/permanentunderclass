@@ -675,21 +675,28 @@ def compute_checkpoint_digest(
     round_id: int = 0,
     parent_checkpoint_digest: str = GENESIS_DIGEST,
     lineage_hash: str = GENESIS_DIGEST,
+    spec_digest: str | None = None,
     val_loss: float = 0.0,
     parent_val_loss: float | None = None,
     eval_shard_digest: str | None = None,
     eval_seq_len: int | None = None,
     eval_batch_size: int | None = None,
 ) -> str:
-    """Address training content, not wall-clock scheduling metadata.
+    """Bind the full canonical RoundSpec independently of the R13 lineage hash.
 
-    Lineage binds every RoundSpec field except the submission deadline. The
-    manifest and edge separately pin the full canonical spec, including deadline.
+    Genesis retains its original address. Non-genesis snapshots carry a presence
+    byte so a standalone, uncommitted tensor snapshot cannot stand in for a
+    round with a pinned spec, even if its weights and lineage are identical.
     """
     validate_round_id(round_id, allow_genesis=True)
+    if round_id == 0 and spec_digest is not None:
+        raise ValidationError("Genesis checkpoint cannot carry spec_digest")
     try:
         parent_bytes = validate_hex_digest(parent_checkpoint_digest, "parent_checkpoint_digest")
         lineage_bytes = validate_hex_digest(lineage_hash, "lineage_hash")
+        spec_binding = b"" if round_id == 0 else b"\x00"
+        if spec_digest is not None:
+            spec_binding = b"\x01" + validate_hex_digest(spec_digest, "spec_digest")
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     val_f = _normalize_finite_loss(val_loss, "val_loss")
@@ -721,6 +728,7 @@ def compute_checkpoint_digest(
         + parent_bytes
         + lineage_bytes
         + eval_ctx_hash
+        + spec_binding
     )
 
 
@@ -1220,14 +1228,14 @@ class CheckpointStore:
                 raise ValidationError("round_spec.round_id mismatch")
             if round_spec.lineage_hash() != lineage_hash:
                 raise ValidationError("round_spec.lineage_hash() mismatch")
-            computed_spec_digest = round_spec.spec_digest()
+            round_spec_raw = round_spec.to_canonical_bytes()
+            computed_spec_digest = blake3_hex(round_spec_raw)
             if spec_digest is not None and spec_digest != computed_spec_digest:
                 raise ValidationError(
                     f"spec_digest ({spec_digest}) does not match round_spec.spec_digest() "
                     f"({computed_spec_digest})"
                 )
             norm_spec_digest = computed_spec_digest
-            round_spec_raw = round_spec.to_canonical_bytes()
             if len(round_spec_raw) > self.max_metadata_bytes:
                 raise CheckpointIntegrityError(
                     f"Serialized round_spec.json ({len(round_spec_raw)} bytes) exceeds "
@@ -1283,6 +1291,7 @@ class CheckpointStore:
             round_id=round_id,
             parent_checkpoint_digest=parent_checkpoint_digest,
             lineage_hash=lineage_hash,
+            spec_digest=norm_spec_digest,
             val_loss=val_f,
             parent_val_loss=norm_parent_loss,
             eval_shard_digest=norm_eval_digest,
@@ -1912,6 +1921,7 @@ class CheckpointStore:
             round_id=manifest.round_id,
             parent_checkpoint_digest=manifest.parent_checkpoint_digest,
             lineage_hash=manifest.lineage_hash,
+            spec_digest=manifest.spec_digest,
             val_loss=manifest.val_loss,
             parent_val_loss=manifest.parent_val_loss,
             eval_shard_digest=manifest.eval_shard_digest,

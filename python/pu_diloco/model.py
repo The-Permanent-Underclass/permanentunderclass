@@ -22,8 +22,12 @@ from pu_diloco.spec import (
     AuditConfigurationError,
     ExecutionLimits,
     ResourceLimitError,
+    RoundSpec,
+    ShardBudget,
     ValidationError,
+    WeightRows,
     estimate_model_parameter_bytes,
+    preflight_training_shard,
     snapshot_flat_bytes,
     validate_batch_limits,
     validate_eval_limits,
@@ -150,6 +154,22 @@ class ModelConfig:
             n_layers=self.n_layers,
             d_ff=self.d_ff,
             dtype_bytes=dtype_bytes,
+        )
+
+    def training_shard_budget(
+        self, spec: RoundSpec, *, limits: ExecutionLimits, max_storage_bytes: int,
+    ) -> ShardBudget:
+        """TinyCausalLM trains one fully resident FP32 group without cached state."""
+        return preflight_training_shard(
+            spec,
+            weights=(WeightRows(
+                "FP32", rows=1, width=self.expected_parameter_count(), resident_rows=1, trainable=True,
+            ),),
+            boundary_shape=(self.d_model,),
+            boundary_dtype="FP32",
+            max_storage_bytes=max_storage_bytes,
+            max_active_bytes=limits.max_parameter_bytes + limits.max_activation_bytes,
+            limits=limits,
         )
 
     def expected_tensor_count(self) -> int:
