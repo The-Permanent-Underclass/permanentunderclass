@@ -38,15 +38,13 @@ from pu_diloco.checkpoint import (
     LineageEdge,
     _O_CLOEXEC,
     _O_NOFOLLOW,
-    _fsync_dir,
-    _open_store_dir_fd,
+    _require_identity,
+    _write_and_fsync,
     compute_checkpoint_digest,
     get_verified_checkpoint_entry,
     parse_applied_rounds_ledger,
     parse_store_json,
     read_store_file_bounded,
-    safe_rmtree_direct_child,
-    safe_unlink_direct_child,
     serialize_tensors,
     verify_spec_binding,
 )
@@ -433,18 +431,15 @@ def _cosine_similarity_1d(a: torch.Tensor, b: torch.Tensor) -> float:
     return max(-1.0, min(1.0, cos)) if math.isfinite(cos) else 0.0
 
 
-def _atomic_write_json(path: Path, data: Any, *, max_bytes: int | None = None) -> None:
+def _atomic_write_json(store: CheckpointStore, path: Path, data: Any) -> None:
     raw = canonical_json_bytes(data)
-    if max_bytes is not None and len(raw) > max_bytes:
+    if len(raw) > store.max_metadata_bytes:
         raise CheckpointIntegrityError(
             f"Serialized store file {path.name!r} ({len(raw)} bytes) exceeds "
-            f"max_metadata_bytes ({max_bytes} bytes)"
+            f"max_metadata_bytes ({store.max_metadata_bytes} bytes)"
         )
-    dir_fd = _open_store_dir_fd(path.parent)
     tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
-    tmp_fd = -1
-    tmp_created = False
-    try:
+    with store._store_directory() as dir_fd:
         try:
             st = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -455,38 +450,16 @@ def _atomic_write_json(path: Path, data: Any, *, max_bytes: int | None = None) -
                     f"Refused to overwrite symlinked or non-regular store file {path.name!r}"
                 )
 
-        tmp_fd = os.open(
-            tmp_name,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW | _O_CLOEXEC,
-            0o600,
-            dir_fd=dir_fd,
-        )
-        tmp_created = True
-        view = memoryview(raw)
-        written = 0
-        while written < len(raw):
-            n = os.write(tmp_fd, view[written:])
-            if n <= 0:
-                raise OSError(f"Short write while persisting {path.name!r}")
-            written += n
-        os.fsync(tmp_fd)
-        os.close(tmp_fd)
-        tmp_fd = -1
-
-        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        tmp_created = False
+        identity = _write_and_fsync(path.with_name(tmp_name), raw, dir_fd=dir_fd)
+        _require_identity(tmp_name, identity, dir_fd)
+        try:
+            os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except OSError:
+            _require_identity(tmp_name, identity, dir_fd)
+            os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
         os.fsync(dir_fd)
-    except Exception:
-        if tmp_fd >= 0:
-            os.close(tmp_fd)
-        if tmp_created:
-            try:
-                os.unlink(tmp_name, dir_fd=dir_fd)
-            except OSError:
-                pass
-        raise
-    finally:
-        os.close(dir_fd)
+        _require_identity(path.name, identity, dir_fd)
 
 
 def _ledger_payload(ledger: Mapping[tuple[str, int], str]) -> dict[str, Any]:
@@ -679,24 +652,19 @@ class ByzantineResilientAggregator:
     @contextlib.contextmanager
     def _store_lock(self) -> Iterator[None]:
         proc_lock = _get_process_lock(self.checkpoint_store.root_dir)
-        with proc_lock:
-            dir_fd = _open_store_dir_fd(self.checkpoint_store.root_dir)
-            lock_fd = -1
+        with proc_lock, self.checkpoint_store._store_directory() as dir_fd:
             try:
-                try:
-                    lock_fd = os.open(
-                        self._lock_path.name,
-                        os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC,
-                        0o600,
-                        dir_fd=dir_fd,
-                    )
-                except OSError as exc:
-                    raise CheckpointIntegrityError(
-                        f"Refused to open store lock {self._lock_path.name!r} "
-                        f"(symlink or inaccessible): {exc}"
-                    ) from exc
-            finally:
-                os.close(dir_fd)
+                lock_fd = os.open(
+                    self._lock_path.name,
+                    os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                raise CheckpointIntegrityError(
+                    f"Refused to open store lock {self._lock_path.name!r} "
+                    f"(symlink or inaccessible): {exc}"
+                ) from exc
 
             try:
                 st = os.fstat(lock_fd)
@@ -727,11 +695,7 @@ class ByzantineResilientAggregator:
         return parse_applied_rounds_ledger(raw)
 
     def _write_ledger_locked(self, ledger: dict[tuple[str, int], str]) -> None:
-        _atomic_write_json(
-            self._ledger_path,
-            _ledger_payload(ledger),
-            max_bytes=self.checkpoint_store.max_metadata_bytes,
-        )
+        _atomic_write_json(self.checkpoint_store, self._ledger_path, _ledger_payload(ledger))
 
     def _read_evictions_locked(self) -> dict[str, dict[str, dict[str, Any]]]:
         raw = read_store_file_bounded(
@@ -768,11 +732,7 @@ class ByzantineResilientAggregator:
         return runs_out
 
     def _write_evictions_locked(self, runs: dict[str, dict[str, dict[str, Any]]]) -> None:
-        _atomic_write_json(
-            self._evictions_path,
-            {"version": 1, "runs": runs},
-            max_bytes=self.checkpoint_store.max_metadata_bytes,
-        )
+        _atomic_write_json(self.checkpoint_store, self._evictions_path, {"version": 1, "runs": runs})
 
     def _record_run_evictions(
         self,
@@ -856,9 +816,6 @@ class ByzantineResilientAggregator:
                 raise CheckpointIntegrityError(
                     f"staging_name must be a staging basename string or null, got {staging_name!r}"
                 )
-            self.checkpoint_store.resolve_staging_dir(
-                staging_name, expected_child_digest=child_digest
-            )
 
         return (
             parent,
@@ -892,6 +849,10 @@ class ByzantineResilientAggregator:
             ckpt_existed_before,
             edge_existed_before,
         ) = self._validate_pending_record(pending)
+        store = self.checkpoint_store
+        staging_identity = None
+        if staging_name is not None:
+            staging_identity = store.inspect_staging_dir(staging_name, expected_child_digest=child_digest)
 
         ledger = self._read_ledger_file_locked()
         referenced_digests = set(ledger.values()) | {parent_d for parent_d, _ in ledger.keys()}
@@ -924,30 +885,16 @@ class ByzantineResilientAggregator:
                     f"lineage edge does not match pending record"
                 )
             # Ledger commit succeeded before crash: sync staging removal BEFORE removing journal.
-            if staging_name is not None:
-                safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, staging_name)
-                _fsync_dir(self.checkpoint_store.checkpoints_dir)
-            safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
-            _fsync_dir(self.checkpoint_store.root_dir)
+            if staging_name is not None and staging_identity is not None:
+                store.remove_checkpoint_dir(staging_name, expected=staging_identity)
+            store.sync_directory("checkpoints")
+            store.remove_metadata(self._pending_path.name)
             return
 
         # Ledger commit did NOT complete: validate target paths and ownership before any deletion.
         edge_name = self.checkpoint_store.edge_path(parent, round_id).name
-        edges_fd = _open_store_dir_fd(self.checkpoint_store.root_dir, ("edges",))
-        try:
-            try:
-                st = os.stat(edge_name, dir_fd=edges_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                edge_present = False
-            else:
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise CheckpointIntegrityError(
-                        f"Refused rollback: edge {edge_name!r} is a symlink or non-regular file"
-                    )
-                edge_present = True
-        finally:
-            os.close(edges_fd)
-        if edge_present:
+        edge_identity = store.entry_identity("edges", edge_name)
+        if edge_identity is not None:
             existing_edge = self.checkpoint_store.load_lineage_edge(parent, round_id)
             if (
                 existing_edge.parent_checkpoint_digest != parent
@@ -961,27 +908,14 @@ class ByzantineResilientAggregator:
                     f"lineage={existing_edge.lineage_hash})"
                 )
 
+        child_identity = None
         if not ckpt_existed_before:
             if child_digest in referenced_digests:
                 raise CheckpointIntegrityError(
                     f"Refused rollback: checkpoint {child_digest} is referenced in applied_rounds.json"
                 )
-            ckpts_fd = _open_store_dir_fd(self.checkpoint_store.root_dir, ("checkpoints",))
-            try:
-                try:
-                    st = os.stat(child_digest, dir_fd=ckpts_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    ckpt_present = False
-                else:
-                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                        raise CheckpointIntegrityError(
-                            f"Refused rollback: checkpoint {child_digest} is a symlink or non-directory"
-                        )
-                    ckpt_present = True
-            finally:
-                os.close(ckpts_fd)
-
-            if ckpt_present:
+            child_identity = store.entry_identity("checkpoints", child_digest)
+            if child_identity is not None:
                 existing_ckpt = self.checkpoint_store.load_checkpoint(
                     child_digest, execution_limits=self.execution_limits
                 )
@@ -1006,16 +940,15 @@ class ByzantineResilientAggregator:
                     )
 
         # Perform validated, store-local rollback cleanup, syncing dirs BEFORE removing journal.
-        if not edge_existed_before:
-            safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_name)
-        if not ckpt_existed_before:
-            safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, child_digest)
-        if staging_name is not None:
-            safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, staging_name)
-        _fsync_dir(self.checkpoint_store.edges_dir)
-        _fsync_dir(self.checkpoint_store.checkpoints_dir)
-        safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
-        _fsync_dir(self.checkpoint_store.root_dir)
+        if not edge_existed_before and edge_identity is not None:
+            store.remove_metadata(edge_name, directory="edges", expected=edge_identity)
+        if child_identity is not None:
+            store.remove_checkpoint_dir(child_digest, expected=child_identity)
+        if staging_name is not None and staging_identity is not None:
+            store.remove_checkpoint_dir(staging_name, expected=staging_identity)
+        store.sync_directory("edges")
+        store.sync_directory("checkpoints")
+        store.remove_metadata(self._pending_path.name)
 
     def _load_ledger_locked(self) -> dict[tuple[str, int], str]:
         self._recover_interrupted_commits_locked()
@@ -1152,7 +1085,7 @@ class ByzantineResilientAggregator:
                 # Another coordinator may have committed during admission checks.
                 ledger = self._check_uncommitted_locked(pinned_spec, opening=True)
                 edge = self.checkpoint_store.edge_path(pinned_spec.parent_checkpoint_digest, pinned_spec.round_id)
-                if edge.exists() or edge.is_symlink():
+                if self.checkpoint_store.entry_identity("edges", edge.name) is not None:
                     raise CheckpointIntegrityError("Existing lineage edge is missing from committed ledger")
                 evicted_for_run = self._read_evictions_locked().get(pinned_spec.run_id, {})
 
@@ -1607,8 +1540,9 @@ class ByzantineResilientAggregator:
         with self._store_lock():
             ledger = self._check_uncommitted_locked(spec)
 
-            edge_path = self.checkpoint_store.edge_path(spec.parent_checkpoint_digest, spec.round_id)
-            if edge_path.exists() or edge_path.is_symlink():
+            store = self.checkpoint_store
+            edge_path = store.edge_path(spec.parent_checkpoint_digest, spec.round_id)
+            if store.entry_identity("edges", edge_path.name) is not None:
                 raise DuplicateRoundError(
                     f"Lineage edge already exists for ({spec.parent_checkpoint_digest[:12]}..., "
                     f"round_id={spec.round_id})"
@@ -1657,20 +1591,6 @@ class ByzantineResilientAggregator:
                 round_spec=spec,
             )
             child_digest = manifest.child_checkpoint_digest
-            target_dir = self.checkpoint_store.checkpoint_path(child_digest)
-            ckpt_existed_before = target_dir.exists()
-            edge_existed_before = edge_path.exists()
-
-            pending_record = {
-                "version": 1,
-                "parent_checkpoint_digest": spec.parent_checkpoint_digest,
-                "round_id": spec.round_id,
-                "child_checkpoint_digest": child_digest,
-                "lineage_hash": lineage_hash,
-                "staging_name": tmp_dir.name,
-                "ckpt_existed_before": ckpt_existed_before,
-                "edge_existed_before": edge_existed_before,
-            }
             edge = LineageEdge(
                 format_version=1,
                 parent_checkpoint_digest=spec.parent_checkpoint_digest,
@@ -1688,8 +1608,20 @@ class ByzantineResilientAggregator:
             next_ledger[key] = child_digest
 
             # Enforce max_metadata_bytes on ALL store metadata files BEFORE publishing anything.
-            max_meta = self.checkpoint_store.max_metadata_bytes
+            max_meta = store.max_metadata_bytes
             try:
+                ckpt_existed_before = store.entry_identity("checkpoints", child_digest) is not None
+                edge_existed_before = store.entry_identity("edges", edge_path.name) is not None
+                pending_record = {
+                    "version": 1,
+                    "parent_checkpoint_digest": spec.parent_checkpoint_digest,
+                    "round_id": spec.round_id,
+                    "child_checkpoint_digest": child_digest,
+                    "lineage_hash": lineage_hash,
+                    "staging_name": tmp_dir.name,
+                    "ckpt_existed_before": ckpt_existed_before,
+                    "edge_existed_before": edge_existed_before,
+                }
                 pending_raw = canonical_json_bytes(pending_record)
                 if len(pending_raw) > max_meta:
                     raise CheckpointIntegrityError(
@@ -1708,12 +1640,12 @@ class ByzantineResilientAggregator:
                         f"Serialized {self._ledger_path.name!r} ({len(ledger_raw)} bytes) "
                         f"exceeds max_metadata_bytes ({max_meta} bytes)"
                     )
-                _atomic_write_json(self._pending_path, pending_record, max_bytes=max_meta)
+                _atomic_write_json(store, self._pending_path, pending_record)
             except Exception:
                 # Publication has not started. Remove only our staging directory;
                 # a renamed journal is safe to recover on restart.
-                safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
-                _fsync_dir(self.checkpoint_store.checkpoints_dir)
+                store.remove_checkpoint_dir(tmp_dir.name)
+                store.sync_directory("checkpoints")
                 raise
 
             try:
@@ -1740,8 +1672,7 @@ class ByzantineResilientAggregator:
                 # Re-check deadline immediately before the irrevocable ledger commit
                 self._check_deadline(spec)
                 self._write_ledger_locked(next_ledger)
-                safe_unlink_direct_child(self.checkpoint_store.root_dir, self._pending_path.name)
-                _fsync_dir(self.checkpoint_store.root_dir)
+                store.remove_metadata(self._pending_path.name)
                 return child_digest
             except ResourceLimitError:
                 # Leave the journal and unverified target for recovery with sufficient limits.
@@ -1763,8 +1694,9 @@ class ByzantineResilientAggregator:
                         # the edge, staging directory and journal intact for a later restart.
                         if not ckpt_existed_before and child_digest not in referenced:
                             try:
-                                if self.checkpoint_store.exists(child_digest):
-                                    existing = self.checkpoint_store.load_checkpoint(
+                                identity = store.entry_identity("checkpoints", child_digest)
+                                if identity is not None:
+                                    existing = store.load_checkpoint(
                                         child_digest, execution_limits=self.execution_limits
                                     )
                                     if (
@@ -1773,32 +1705,27 @@ class ByzantineResilientAggregator:
                                         == spec.parent_checkpoint_digest
                                         and existing.manifest.lineage_hash == lineage_hash
                                     ):
-                                        safe_rmtree_direct_child(
-                                            self.checkpoint_store.checkpoints_dir, child_digest
-                                        )
+                                        store.remove_checkpoint_dir(child_digest, expected=identity)
                             except (CheckpointIntegrityError, OSError):
                                 rollback_clean = False
                         if not edge_existed_before:
                             try:
-                                safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_path.name)
+                                store.remove_metadata(edge_path.name, directory="edges")
                             except (CheckpointIntegrityError, OSError):
                                 rollback_clean = False
                         try:
-                            safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
+                            store.remove_checkpoint_dir(tmp_dir.name)
                         except (CheckpointIntegrityError, OSError):
                             rollback_clean = False
                         if rollback_clean:
                             try:
-                                _fsync_dir(self.checkpoint_store.edges_dir)
-                                _fsync_dir(self.checkpoint_store.checkpoints_dir)
-                            except OSError:
+                                store.sync_directory("edges")
+                                store.sync_directory("checkpoints")
+                            except (CheckpointIntegrityError, OSError):
                                 rollback_clean = False
                         if rollback_clean:
                             try:
-                                safe_unlink_direct_child(
-                                    self.checkpoint_store.root_dir, self._pending_path.name
-                                )
-                                _fsync_dir(self.checkpoint_store.root_dir)
+                                store.remove_metadata(self._pending_path.name)
                             except (CheckpointIntegrityError, OSError):
                                 pass
                 raise

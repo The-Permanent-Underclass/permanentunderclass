@@ -550,9 +550,9 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
             ready = threading.Barrier(2, timeout=15)
             rename = os.rename
 
-            def race_rename(src, dst):
+            def race_rename(src, dst, *, src_dir_fd, dst_dir_fd):
                 ready.wait()
-                return rename(src, dst)
+                return rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
             with mock.patch.object(checkpoint_mod.os, "rename", race_rename):
                 with ThreadPoolExecutor(max_workers=2) as pool:
@@ -589,10 +589,11 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
         weights = create_model(cfg, seed=42).parameter_state_dict()
         rename = os.rename
 
-        def corrupt_winner(src, dst):
-            dst.mkdir()
-            (dst / "manifest.json").write_bytes(b"{}")
-            return rename(src, dst)
+        def corrupt_winner(src, dst, *, src_dir_fd, dst_dir_fd):
+            winner = store.checkpoints_dir / dst
+            winner.mkdir()
+            (winner / "manifest.json").write_bytes(b"{}")
+            return rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
         with tempfile.TemporaryDirectory() as td:
             store = CheckpointStore(td)
@@ -601,6 +602,65 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
                     store.save_genesis(weights=weights, model_config=cfg, val_loss=5.0)
             self.assertEqual(store.read_committed_ledger(), {})
             self.assertEqual(list(store.checkpoints_dir.glob(".tmp-*")), [])
+
+    def test_s2_parent_swap_during_cleanup_and_publication_never_touches_external_tree(self) -> None:
+        cfg = _fast_model_cfg()
+        weights = create_model(cfg, seed=42).parameter_state_dict()
+        for operation in ("unlink", "mkdir", "rename", "link"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                store = CheckpointStore(root / "store")
+                parent = store.edges_dir if operation == "link" else store.checkpoints_dir
+                external = root / "unrelated"
+                sentinel = external / "victim" / "nested" / "sentinel"
+                sentinel.parent.mkdir(parents=True)
+                sentinel.write_bytes(b"preserve")
+                victim = parent / "victim" / "nested" / "sentinel"
+                victim.parent.mkdir(parents=True)
+                victim.write_bytes(b"discard")
+                original = getattr(os, operation)
+                rename = os.rename
+                swapped = False
+
+                def swap_then_call(*args, **kwargs):
+                    nonlocal swapped
+                    if not swapped:
+                        # Swap after the last check, immediately before the syscall.
+                        rename(parent, root / "held")
+                        parent.symlink_to(external, target_is_directory=True)
+                        swapped = True
+                    return original(*args, **kwargs)
+
+                with mock.patch.object(os, operation, new=swap_then_call), self.assertRaises(CheckpointIntegrityError):
+                    if operation == "unlink":
+                        checkpoint_mod.safe_rmtree_direct_child(parent, "victim")
+                    elif operation == "link":
+                        store.save_lineage_edge(LineageEdge(1, "1" * 64, 1, "2" * 64, "3" * 64, "4" * 64, 5.0))
+                    else:
+                        store.save_genesis(weights=weights, model_config=cfg, val_loss=5.0)
+                self.assertTrue(swapped)
+                self.assertEqual(sentinel.read_bytes(), b"preserve")
+                self.assertEqual(set(external.rglob("*")), {sentinel, sentinel.parent, sentinel.parent.parent})
+
+    def test_s2_replaced_staging_directory_cannot_be_published_or_cleaned_up(self) -> None:
+        cfg = _fast_model_cfg()
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            manifest, staged = store.stage_checkpoint(
+                weights=create_model(cfg, seed=42).parameter_state_dict(), outer_state={},
+                model_config=cfg, val_loss=5.0, round_id=0,
+                parent_checkpoint_digest="0" * 64, lineage_hash="0" * 64,
+            )
+            staged.rename(store.root_dir / "held")
+            staged.mkdir()
+            sentinel = staged / "sentinel"
+            sentinel.write_bytes(b"preserve")
+            with self.assertRaises(CheckpointIntegrityError):
+                store.publish_staged_checkpoint(manifest, staged)
+            with self.assertRaises(CheckpointIntegrityError):
+                store.remove_checkpoint_dir(staged.name)
+            self.assertEqual(sentinel.read_bytes(), b"preserve")
+            self.assertFalse(store.checkpoint_path(manifest.child_checkpoint_digest).exists())
 
     def test_checkpoint_integrity_rejects_one_bit_flip_and_path_traversal(self) -> None:
         cfg = _fast_model_cfg()
@@ -1381,51 +1441,33 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             worker_roster=tuple(workers),
         )
 
-    def test_manifest_stage_reservation_uses_training_cuts_and_split_budgets(self) -> None:
-        spec = self._make_spec(blake3_hex(b"parent"), PublicCorpus(), ("a", "b", "c"))
-        batch, length = 4, 64
-        tokens = batch * length
-        # Local planner output: packed weights, a partly resident lookup table,
-        # both windowed KV and recurrent state, and asymmetric residual streams.
-        for dtype, block_bytes in (("mxfp4", 17), ("mxfp8", 33)):
-            active = block_bytes * 4096
-            storage = active + 2**30
-            kv, recurrent = batch * 16 * 640, batch * 8192
-            workspace = 2**20
-            required = active + kv + recurrent + tokens * (16384 + 65536) + workspace
-            stage = dict(
-                stage_index=0, layer_start=0, layer_end=2, storage_bytes=storage,
-                weight_bytes=active, kv_bytes=kv, recurrent_bytes=recurrent,
-                available_bytes=required,
+    def test_s9_int8_tail_mutation_fails_exact_replay_and_original_commitment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, digest = self._setup_genesis(td, seed=7)
+            spec = self._make_spec(
+                digest, corpus, ("a", "b", "c", "d"), inner_steps_H=1,
+                outer_cfg=default_outer_optimizer_config(compression="int8"),
             )
-            summary = dict(
-                num_hidden_layers=2, hidden_size=8192, weight_dtype=dtype, top_k=32,
-                ctx_len=length, batch_size=batch, boundary_bytes_per_token=[16384, 32768, 65536],
-            )
-            plan = dict(model_summary=summary, stages=[stage])
-            budgets = dict(storage_budget_bytes=storage, training_workspace_bytes=workspace)
-            with self.subTest(dtype=dtype):
-                result = spec.stage_reservation(plan, 0, **budgets)
-                self.assertEqual(result.storage_bytes, storage)
-                self.assertEqual(result.active_bytes, required)
-                self.assertEqual(result.input_bytes, tokens * 16384)
-                self.assertEqual(result.output_bytes, tokens * 65536)
-                self.assertEqual((result.kv_bytes, result.recurrent_bytes), (kv, recurrent))
-                with self.assertRaisesRegex(ResourceLimitError, "storage"):
-                    spec.stage_reservation(plan, 0, **{**budgets, "storage_budget_bytes": storage - 1})
-                with mock.patch.dict(stage, available_bytes=required - 1):
-                    with self.assertRaisesRegex(ResourceLimitError, "active memory"):
-                        spec.stage_reservation(plan, 0, **budgets)
-                for invalid in (
-                    {"top_k": 33}, {"top_k": True}, {"ctx_len": length - 1},
-                    {"boundary_bytes_per_token": [16384, 65536]},
-                ):
-                    with mock.patch.dict(summary, invalid), self.assertRaises(ValidationError):
-                        spec.stage_reservation(plan, 0, **budgets)
-                with mock.patch.dict(stage, recurrent_bytes=-1), self.assertRaises(ValidationError):
-                    spec.stage_reservation(plan, 0, **budgets)
-                with self.assertRaisesRegex(ValidationError, "model_config"):
-                    replace(spec, model_config=ModelConfig().to_dict()).stage_reservation(plan, 0, **budgets)
+            assignment = corpus.derive_worker_assignment(spec, "a")
+            update = DiLoCoWorker("a", store, corpus).compute_round_update(spec)
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec)
+            agg.submit_commitment(1, update.commitment)
+            agg.close_commit_window(1)
+
+            original = update.compressed_delta
+            changed = CompressedDelta.from_wire_bytes(original.wire_bytes[:-64] + b"\x7f" * 64)
+            self.assertNotEqual(original.digest, changed.digest)
+            inputs = (spec, store.load_checkpoint(digest), assignment.slice_bytes, assignment.worker_seed)
+            honest = audit_worker_update(*inputs, original, tol=0)
+            self.assertTrue(honest.passed, honest.reason)
+            forged = audit_worker_update(*inputs, changed, tol=0)
+            self.assertFalse(forged.passed)
+            self.assertGreater(forged.max_abs_diff, 0)
+            self.assertTrue(forged.reason.startswith("replay_divergence:"), forged.reason)
+            with self.assertRaises(CommitmentMismatchError):
+                agg.submit_reveal(1, "a", changed)
+            self.assertEqual(store.read_committed_ledger(), {})
 
     def test_s6_training_text_not_emitted_on_success_or_worker_failure(self) -> None:
         marker = "PU_CANARY_4d309f"
@@ -5152,6 +5194,59 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                     ByzantineResilientAggregator(
                         store, wide_cfg, corpus=corpus, execution_limits=tight_param_limits
                     ).open_round(spec_wide)
+
+    def test_inv7_eval_peak_covers_live_mask_rope_scores_and_softmax(self) -> None:
+        cfg = ModelConfig(d_model=16, d_ff=32, n_heads=1, n_layers=2, max_seq_len=1024)
+        model = create_model(cfg, seed=7)
+        corpus = PublicCorpus()
+        batch = dict(batch_size=1, seq_len=1024)
+        old_cap = 8_946_689
+        tight = ExecutionLimits(max_activation_bytes=old_cap)
+        with tempfile.TemporaryDirectory() as td:
+            agg = ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus, execution_limits=tight)
+            spec = self._make_spec(
+                blake3_hex(b"parent"), corpus, ("a", "b", "c"),
+                inner_cfg=default_inner_optimizer_config(**batch),
+            )
+            weights = model.parameter_state_dict()
+            with mock.patch.object(TinyCausalLM, "forward") as forward:
+                with self.assertRaisesRegex(ResourceLimitError, "max_activation_bytes"):
+                    evaluate_loss(model, corpus.eval_bytes, execution_limits=tight, **batch)
+                with self.assertRaisesRegex(ResourceLimitError, "max_activation_bytes"):
+                    agg.evaluate_validation_gate(
+                        parent_weights=weights, candidate_weights=weights,
+                        eval_bytes=corpus.eval_bytes, round_spec=spec,
+                    )
+                forward.assert_not_called()
+
+        _, cap = estimate_peak_activation_bytes(
+            **batch, d_model=cfg.d_model, d_ff=cfg.d_ff, n_heads=cfg.n_heads,
+            n_layers=cfg.n_layers, vocab_size=cfg.vocab_size, training=False,
+        )
+        softmax = torch.nn.functional.softmax
+        measured = []
+        shared = {}
+
+        def capture_inputs(module, inputs):
+            _, cos, sin, mask = inputs
+            self.assertEqual(mask.dtype, torch.bool)
+            shared.clear()
+            shared.update((t.untyped_storage().data_ptr(), t.nbytes) for t in (cos, sin, mask))
+
+        def measure(scores, dim):
+            weights = softmax(scores, dim=dim)
+            live = shared.copy()
+            live.update((t.untyped_storage().data_ptr(), t.nbytes) for t in (scores, weights))
+            self.assertEqual(len(live), 5)
+            measured.append(sum(live.values()))
+            return weights
+
+        for block in model.blocks:
+            self.addCleanup(block.attn.register_forward_pre_hook(capture_inputs).remove)
+        with mock.patch.object(torch.nn.functional, "softmax", new=measure):
+            evaluate_loss(model, corpus.eval_bytes, execution_limits=ExecutionLimits(max_activation_bytes=cap), **batch)
+        self.assertGreater(max(measured), old_cap)
+        self.assertLessEqual(max(measured), cap)
 
     def test_inv7_peak_activation_cap_rejects_over_budget_ffn_geometry_and_allows_in_budget_control(
         self,

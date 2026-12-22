@@ -8,11 +8,11 @@ import math
 import os
 import re
 import secrets
-import shutil
 import stat
 import struct
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -255,54 +255,69 @@ def read_store_file_bounded(
         os.close(dir_fd)
 
 
-def safe_rmtree_direct_child(parent_dir: Path, child_name: str) -> None:
-    """Recursively remove a direct, non-symlink child directory inside ``parent_dir`` only."""
-    _validate_single_component(child_name)
-    dir_fd = _open_store_dir_fd(parent_dir)
+def _require_identity(name: str | Path, expected: os.stat_result, parent_fd: int | None) -> None:
+    """Check a directory entry against a held descriptor, never following its final link."""
     try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as exc:
+        raise CheckpointIntegrityError(f"Store entry disappeared: {name!r}") from exc
+    if not os.path.samestat(current, expected):
+        raise CheckpointIntegrityError(f"Store entry changed identity: {name!r}")
+
+
+@contextmanager
+def _directory(
+    name: str | Path, parent_fd: int | None = None, *,
+    expected: os.stat_result | None = None, transient: bool = False,
+) -> Iterator[int]:
+    """Pin a directory through use. Transient entries are renamed or removed by the caller."""
+    if parent_fd is not None:
+        _validate_single_component(name)
+    try:
+        fd = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
+    except OSError as exc:
+        raise CheckpointIntegrityError(f"Cannot open store directory {name!r}") from exc
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISDIR(opened.st_mode) or (
+            expected is not None and not os.path.samestat(opened, expected)
+        ):
+            raise CheckpointIntegrityError(f"Store directory changed identity: {name!r}")
+        _require_identity(name, opened, parent_fd)
+        yield fd
+        if not transient:
+            _require_identity(name, opened, parent_fd)
+    finally:
+        os.close(fd)
+
+
+def safe_rmtree_direct_child(
+    parent_dir: Path | int, name: str, expected: os.stat_result | None = None,
+) -> None:
+    """Keep the verified parent and every descendant open through recursive deletion."""
+    _validate_single_component(name)
+    if not isinstance(parent_dir, int):
+        with _directory(parent_dir) as fd:
+            safe_rmtree_direct_child(fd, name, expected)
+        return
+    parent_fd = parent_dir
+    if expected is None:
         try:
-            st = os.stat(child_name, dir_fd=dir_fd, follow_symlinks=False)
+            expected = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             return
-        if stat.S_ISLNK(st.st_mode):
-            raise CheckpointIntegrityError(
-                f"Refused to delete symlinked store directory {child_name!r} in {parent_dir}"
-            )
-        if not stat.S_ISDIR(st.st_mode):
-            raise CheckpointIntegrityError(
-                f"Refused to rmtree non-directory {child_name!r} in {parent_dir}"
-            )
-    finally:
-        os.close(dir_fd)
-
-    target = parent_dir / child_name
-    if target.resolve().parent != parent_dir.resolve():
-        raise CheckpointIntegrityError(
-            f"Refused to delete {child_name!r}: resolved path escapes {parent_dir}"
-        )
-    shutil.rmtree(target)
-
-
-def safe_unlink_direct_child(parent_dir: Path, child_name: str) -> None:
-    """Unlink a direct, non-symlink regular file inside ``parent_dir`` only."""
-    _validate_single_component(child_name)
-    dir_fd = _open_store_dir_fd(parent_dir)
-    try:
-        try:
-            st = os.stat(child_name, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return
-        if stat.S_ISLNK(st.st_mode):
-            raise CheckpointIntegrityError(
-                f"Refused to unlink symlinked store file {child_name!r} in {parent_dir}"
-            )
-        if not stat.S_ISREG(st.st_mode):
-            raise CheckpointIntegrityError(
-                f"Refused to unlink non-regular file {child_name!r} in {parent_dir}"
-            )
-        os.unlink(child_name, dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
+    with _directory(name, parent_fd, expected=expected, transient=True) as fd:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                child = entry.stat(follow_symlinks=False)
+                _require_identity(name, expected, parent_fd)
+                if stat.S_ISDIR(child.st_mode):
+                    safe_rmtree_direct_child(fd, entry.name, child)
+                else:
+                    # unlinkat removes the entry itself, never a symlink target.
+                    os.unlink(entry.name, dir_fd=fd)
+        _require_identity(name, expected, parent_fd)
+        os.rmdir(name, dir_fd=parent_fd)
 
 
 @dataclass(frozen=True)
@@ -368,15 +383,6 @@ def lookup_verified_checkpoint_config(
     if blake3_hex(raw) != entry.weights_digest:
         return None
     return cfg
-
-
-def _fsync_dir(path: Path) -> None:
-    """Durably sync a store directory descriptor, propagating any OS/I/O durability error."""
-    fd = os.open(str(path), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _serialize_tensors_fallback(state: dict[str, torch.Tensor]) -> bytes:
@@ -928,10 +934,12 @@ class CheckpointRecord:
         return self.manifest.child_checkpoint_digest
 
 
-def _write_and_fsync(path: Path, data: bytes) -> None:
-    """Create a brand-new regular file without following symlinks, write all bytes, and fsync."""
+def _write_and_fsync(path: Path, data: bytes, *, dir_fd: int | None = None) -> os.stat_result:
+    """Create a new file relative to the held directory and return its identity after sync."""
+    if dir_fd is None:
+        with _directory(path.parent) as parent_fd:
+            return _write_and_fsync(path, data, dir_fd=parent_fd)
     _validate_single_component(path.name)
-    dir_fd = _open_store_dir_fd(path.parent)
     fd = -1
     try:
         try:
@@ -953,10 +961,15 @@ def _write_and_fsync(path: Path, data: bytes) -> None:
                 raise OSError(f"Short write while persisting {path.name!r}")
             written += n
         os.fsync(fd)
+        return os.fstat(fd)
+    except Exception:
+        if fd >= 0:
+            _require_identity(path.name, os.fstat(fd), dir_fd)
+            os.unlink(path.name, dir_fd=dir_fd)
+        raise
     finally:
         if fd >= 0:
             os.close(fd)
-        os.close(dir_fd)
 
 
 class CheckpointStore:
@@ -980,7 +993,7 @@ class CheckpointStore:
             )
         if execution_limits is not None and not isinstance(execution_limits, ExecutionLimits):
             raise ValidationError("execution_limits must be an ExecutionLimits instance")
-        self.root_dir = Path(root_dir).resolve()
+        self.root_dir = Path(root_dir).absolute()
         self.max_metadata_bytes = max_metadata_bytes
         self.max_tensor_bytes = max_tensor_bytes
         self.execution_limits = (
@@ -988,11 +1001,74 @@ class CheckpointStore:
         )
         self.checkpoints_dir = self.root_dir / "checkpoints"
         self.edges_dir = self.root_dir / "edges"
-        self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
-        self.edges_dir.mkdir(parents=True, exist_ok=True)
-        # Verify store directories themselves are real directories (not symlinks)
-        os.close(_open_store_dir_fd(self.root_dir, ("checkpoints",)))
-        os.close(_open_store_dir_fd(self.root_dir, ("edges",)))
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._directories: dict[str, os.stat_result] = {}
+        self._staged: dict[str, os.stat_result] = {}
+        with _directory(self.root_dir) as root_fd:
+            self._root_identity = os.fstat(root_fd)
+            for name in ("checkpoints", "edges"):
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+                with _directory(name, root_fd) as fd:
+                    self._directories[name] = os.fstat(fd)
+
+    @contextmanager
+    def _store_directory(self, name: str | None = None) -> Iterator[int]:
+        with _directory(self.root_dir, expected=self._root_identity) as root_fd:
+            if name is None:
+                yield root_fd
+            else:
+                with _directory(name, root_fd, expected=self._directories[name]) as fd:
+                    yield fd
+
+    def entry_identity(self, directory: str, name: str) -> os.stat_result | None:
+        """Snapshot a checkpoint directory or edge without following a replaced parent."""
+        _validate_single_component(name)
+        with self._store_directory(directory) as fd:
+            try:
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise CheckpointIntegrityError(f"Cannot inspect store entry {name!r}") from exc
+            valid_type = stat.S_ISDIR if directory == "checkpoints" else stat.S_ISREG
+            if not valid_type(entry.st_mode):
+                raise CheckpointIntegrityError(f"Invalid store entry type: {name!r}")
+            return entry
+
+    def sync_directory(self, name: str) -> None:
+        with self._store_directory(name) as fd:
+            os.fsync(fd)
+
+    def remove_metadata(
+        self, name: str, *, directory: str | None = None, expected: os.stat_result | None = None,
+    ) -> None:
+        """Durably remove a journal or edge, never a symlink or replacement file."""
+        _validate_single_component(name)
+        with self._store_directory(directory) as fd:
+            try:
+                current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(current.st_mode) or (
+                expected is not None and not os.path.samestat(current, expected)
+            ):
+                raise CheckpointIntegrityError(f"Refused to unlink store file {name!r}")
+            os.unlink(name, dir_fd=fd)
+            os.fsync(fd)
+
+    def remove_checkpoint_dir(self, name: str, *, expected: os.stat_result | None = None) -> None:
+        """Remove a journal-owned checkpoint or staging directory during rollback."""
+        identity = self._staged.get(name, expected)
+        if identity is None:
+            # The stage has already been moved or discarded. Never adopt a
+            # replacement just because it now occupies the same name.
+            return
+        with self._store_directory("checkpoints") as fd:
+            safe_rmtree_direct_child(fd, name, identity)
+            self._staged.pop(name, None)
 
     def read_committed_ledger(self) -> dict[tuple[str, int], str]:
         """Read the durably committed ``(parent_checkpoint_digest, round_id) -> child`` ledger."""
@@ -1028,7 +1104,14 @@ class CheckpointStore:
         *,
         expected_child_digest: str | None = None,
     ) -> Path:
-        """Validate that ``staging_name`` is a generated non-symlink child directly inside checkpoints_dir."""
+        """Validate a staging basename. Mutations use the descriptor-relative APIs only."""
+        self.inspect_staging_dir(staging_name, expected_child_digest=expected_child_digest)
+        return self.checkpoints_dir / staging_name
+
+    def inspect_staging_dir(
+        self, staging_name: str, *, expected_child_digest: str | None = None,
+    ) -> os.stat_result | None:
+        """Snapshot the staging identity for a subsequent rollback, including absence."""
         match = _STAGING_NAME_RE.fullmatch(staging_name) if type(staging_name) is str else None
         if match is None:
             raise CheckpointIntegrityError("Invalid staging directory basename")
@@ -1043,32 +1126,7 @@ class CheckpointStore:
                     f"{expected_child_digest[:16]!r}"
                 )
 
-        dir_fd = _open_store_dir_fd(self.root_dir, ("checkpoints",))
-        try:
-            try:
-                st = os.stat(staging_name, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                raise CheckpointIntegrityError("Cannot inspect staging directory") from exc
-            else:
-                if stat.S_ISLNK(st.st_mode):
-                    raise CheckpointIntegrityError(
-                        f"Staging path {staging_name!r} is a symlink; refusing access"
-                    )
-                if not stat.S_ISDIR(st.st_mode):
-                    raise CheckpointIntegrityError(
-                        f"Staging path {staging_name!r} is not a directory"
-                    )
-        finally:
-            os.close(dir_fd)
-
-        candidate = self.checkpoints_dir / staging_name
-        if candidate.parent != self.checkpoints_dir:
-            raise CheckpointIntegrityError(
-                f"Staging path {staging_name!r} escapes checkpoints_dir"
-            )
-        return candidate
+        return self.entry_identity("checkpoints", staging_name)
 
     def exists(self, digest: str) -> bool:
         try:
@@ -1240,26 +1298,29 @@ class CheckpointStore:
             )
 
         staging_name = f".tmp-{child_digest[:16]}-{os.getpid()}-{secrets.token_hex(6)}"
-        tmp_dir = self.resolve_staging_dir(staging_name, expected_child_digest=child_digest)
-        tmp_dir.mkdir(parents=False, exist_ok=False)
-        try:
-            w_filename = "weights.safetensors" if weights_fmt == "safetensors" else "weights.bin"
-            _write_and_fsync(tmp_dir / w_filename, weights_bytes)
-            if outer_fmt != "empty":
-                o_filename = (
-                    "outer_state.safetensors" if outer_fmt == "safetensors" else "outer_state.bin"
-                )
-                _write_and_fsync(tmp_dir / o_filename, outer_bytes)
-            if round_spec_raw is not None:
-                _write_and_fsync(tmp_dir / "round_spec.json", round_spec_raw)
-            _write_and_fsync(tmp_dir / "manifest.json", manifest_raw)
-            _fsync_dir(tmp_dir)
-        except Exception:
-            try:
-                safe_rmtree_direct_child(self.checkpoints_dir, staging_name)
-            except (CheckpointIntegrityError, OSError):
-                pass
-            raise
+        tmp_dir = self.checkpoints_dir / staging_name
+        with self._store_directory("checkpoints") as parent_fd:
+            os.mkdir(staging_name, mode=0o700, dir_fd=parent_fd)
+            with _directory(staging_name, parent_fd) as staging_fd:
+                identity = os.fstat(staging_fd)
+                try:
+                    w_filename = "weights.safetensors" if weights_fmt == "safetensors" else "weights.bin"
+                    _write_and_fsync(tmp_dir / w_filename, weights_bytes, dir_fd=staging_fd)
+                    if outer_fmt != "empty":
+                        o_filename = (
+                            "outer_state.safetensors" if outer_fmt == "safetensors" else "outer_state.bin"
+                        )
+                        _write_and_fsync(tmp_dir / o_filename, outer_bytes, dir_fd=staging_fd)
+                    if round_spec_raw is not None:
+                        _write_and_fsync(tmp_dir / "round_spec.json", round_spec_raw, dir_fd=staging_fd)
+                    _write_and_fsync(tmp_dir / "manifest.json", manifest_raw, dir_fd=staging_fd)
+                    os.fsync(staging_fd)
+                except Exception:
+                    safe_rmtree_direct_child(parent_fd, staging_name, identity)
+                    raise
+        # Only this store can publish its own staging entry. Restart recovery
+        # rolls back interrupted staging rather than adopting a directory by name.
+        self._staged[staging_name] = identity
         return manifest, tmp_dir
 
     def publish_staged_checkpoint(
@@ -1274,64 +1335,46 @@ class CheckpointStore:
         Returns True if a new checkpoint directory was created, False if an identical
         checkpoint already existed.
         """
-        target_dir = self.checkpoint_path(manifest.child_checkpoint_digest)
-        validated_tmp = self.resolve_staging_dir(
-            tmp_dir.name, expected_child_digest=manifest.child_checkpoint_digest
-        )
-        if tmp_dir.parent != self.checkpoints_dir or validated_tmp != tmp_dir:
-            raise CheckpointIntegrityError(
-                f"Staged checkpoint path {tmp_dir} is not a valid direct staging child of {self.checkpoints_dir}"
-            )
-        try:
-            ckpts_fd = _open_store_dir_fd(self.root_dir, ("checkpoints",))
+        target = self.checkpoint_path(manifest.child_checkpoint_digest).name
+        name = tmp_dir.name
+        identity = self._staged.get(name)
+        if (
+            tmp_dir.parent != self.checkpoints_dir
+            or identity is None
+            or not name.startswith(f".tmp-{target[:16]}-")
+        ):
+            raise CheckpointIntegrityError("Not a staging directory for this checkpoint")
+        with self._store_directory("checkpoints") as fd, _directory(
+            name, fd, expected=identity, transient=True
+        ):
+            renamed = False
             try:
                 try:
-                    st = os.stat(manifest.child_checkpoint_digest, dir_fd=ckpts_fd, follow_symlinks=False)
+                    os.stat(target, dir_fd=fd, follow_symlinks=False)
                 except FileNotFoundError:
-                    target_exists = False
-                else:
-                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                        raise CheckpointIntegrityError(
-                            f"Target checkpoint entry {manifest.child_checkpoint_digest} is a symlink or non-directory"
-                        )
-                    target_exists = True
+                    _require_identity(name, identity, fd)
+                    try:
+                        os.rename(name, target, src_dir_fd=fd, dst_dir_fd=fd)
+                    except OSError as exc:
+                        # A concurrent genesis publisher may have won the race.
+                        if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                            raise
+                    else:
+                        renamed = True
+                        self._staged.pop(name, None)
+                        os.fsync(fd)
+                        _require_identity(target, identity, fd)
+                        return True
+
+                with _directory(target, fd):
+                    existing = self.load_checkpoint(target, execution_limits=execution_limits)
+                    if existing.manifest != manifest:
+                        raise CheckpointIntegrityError(f"Conflicting checkpoint metadata for {target}")
+                return False
             finally:
-                os.close(ckpts_fd)
-
-            if not target_exists:
-                try:
-                    os.rename(validated_tmp, target_dir)
-                except OSError as exc:
-                    # Another starter can publish the same genesis between stat
-                    # and rename. Verify its contents just like any existing target.
-                    if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                        raise
-                else:
-                    _fsync_dir(self.checkpoints_dir)
-                    return True
-
-            existing = self.load_checkpoint(
-                manifest.child_checkpoint_digest, execution_limits=execution_limits
-            )
-            if existing.manifest != manifest:
-                raise CheckpointIntegrityError(
-                    f"Conflicting checkpoint metadata for existing digest "
-                    f"{manifest.child_checkpoint_digest}: "
-                    f"existing(round_id={existing.manifest.round_id}, "
-                    f"parent={existing.manifest.parent_checkpoint_digest}, "
-                    f"lineage={existing.manifest.lineage_hash}) != "
-                    f"new(round_id={manifest.round_id}, "
-                    f"parent={manifest.parent_checkpoint_digest}, "
-                    f"lineage={manifest.lineage_hash})"
-                )
-            safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)
-            return False
-        except Exception:
-            try:
-                safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)
-            except (CheckpointIntegrityError, OSError):
-                pass
-            raise
+                if not renamed:
+                    safe_rmtree_direct_child(fd, name, identity)
+                    self._staged.pop(name, None)
 
     def save_checkpoint(
         self,
@@ -1376,30 +1419,6 @@ class CheckpointStore:
         Returns True if a new edge file was created, False if an identical edge existed.
         """
         target = self.edge_path(edge.parent_checkpoint_digest, edge.round_id)
-        edges_fd = _open_store_dir_fd(self.root_dir, ("edges",))
-        try:
-            try:
-                st = os.stat(target.name, dir_fd=edges_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                target_exists = False
-            else:
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise CheckpointIntegrityError(
-                        f"Lineage edge path {target.name!r} is a symlink or non-regular file"
-                    )
-                target_exists = True
-        finally:
-            os.close(edges_fd)
-
-        if target_exists:
-            existing = self.load_lineage_edge(edge.parent_checkpoint_digest, edge.round_id)
-            if existing != edge:
-                raise CheckpointIntegrityError(
-                    f"Conflicting lineage edge for ({edge.parent_checkpoint_digest[:12]}..., "
-                    f"round_id={edge.round_id}): existing child={existing.child_checkpoint_digest}, "
-                    f"new child={edge.child_checkpoint_digest}"
-                )
-            return False
         edge_raw = canonical_json_bytes(edge.to_dict())
         if len(edge_raw) > self.max_metadata_bytes:
             raise CheckpointIntegrityError(
@@ -1407,32 +1426,23 @@ class CheckpointStore:
                 f"max_metadata_bytes ({self.max_metadata_bytes} bytes)"
             )
         tmp_path = self.edges_dir / f".tmp-edge-{os.getpid()}-{secrets.token_hex(6)}.json"
-        try:
-            _write_and_fsync(tmp_path, edge_raw)
+        with self._store_directory("edges") as fd:
+            identity = _write_and_fsync(tmp_path, edge_raw, dir_fd=fd)
             try:
-                os.link(tmp_path, target)
-            except FileExistsError:
-                existing = self.load_lineage_edge(edge.parent_checkpoint_digest, edge.round_id)
-                if existing != edge:
-                    raise CheckpointIntegrityError(
-                        f"Conflicting lineage edge for ({edge.parent_checkpoint_digest[:12]}..., "
-                        f"round_id={edge.round_id})"
-                    )
-                return False
-            finally:
+                _require_identity(tmp_path.name, identity, fd)
                 try:
-                    if tmp_path.exists():
-                        tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            _fsync_dir(self.edges_dir)
+                    os.link(tmp_path.name, target.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                except FileExistsError:
+                    existing = self.load_lineage_edge(edge.parent_checkpoint_digest, edge.round_id)
+                    if existing != edge:
+                        raise CheckpointIntegrityError(f"Conflicting lineage edge for {target.name}")
+                    return False
+                _require_identity(target.name, identity, fd)
+            finally:
+                _require_identity(tmp_path.name, identity, fd)
+                os.unlink(tmp_path.name, dir_fd=fd)
+            os.fsync(fd)
             return True
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
 
     def load_lineage_edge(self, parent_checkpoint_digest: str, round_id: int) -> LineageEdge:
         path = self.edge_path(parent_checkpoint_digest, round_id)
