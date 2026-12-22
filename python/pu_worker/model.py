@@ -187,8 +187,9 @@ class DecoderStage:
         self.context = cfg['max_position_embeddings']
         heads, kv_heads, dim = plan['heads'], plan['kv_heads'], plan['head_dim']
         self.heads = heads
-        rope = cfg.get('rope_parameters') or cfg.get('rope_scaling') or {}
-        theta = rope.get('rope_theta', cfg.get('rope_theta', 10000.))
+        # The supervisor resolves HF aliases before launch. Only default RoPE
+        # with one explicit frequency base is valid in a stage snapshot.
+        theta = cfg['rope_theta']
         # Never treat a new state transition or residual mixer as vanilla GQA.
         types = plan['layer_types'] or ()
         if (cfg.get('is_causal', True) is not True
@@ -197,7 +198,7 @@ class DecoderStage:
                 or plan['recurrent_bytes'] or plan['has_mla'] or plan['attn_res_blocks']
                 or plan['csa_window_size'] or plan['engram_bytes']
                 or cfg.get('hidden_act', 'silu') != 'silu' or cfg.get('use_sliding_window')
-                or rope.get('rope_type', rope.get('type', 'default')) != 'default'
+                or 'rope_parameters' in cfg or 'rope_scaling' in cfg
                 or not 0 < theta < math.inf or not 0 < cfg['rms_norm_eps'] < math.inf
                 or not dim or dim % 2 or not heads or not kv_heads or heads % kv_heads):
             raise ValueError

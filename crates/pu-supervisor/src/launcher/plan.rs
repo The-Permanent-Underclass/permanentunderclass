@@ -35,9 +35,11 @@ struct DecoderConfig {
     max_position_embeddings: u32,
     rms_norm_eps: f64,
     use_sliding_window: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present")]
     rope_theta: Option<f64>,
+    #[serde(skip_serializing)]
     rope_parameters: Option<Rope>,
+    #[serde(skip_serializing)]
     rope_scaling: Option<Rope>,
 }
 
@@ -49,26 +51,80 @@ fn default_causal() -> bool {
 struct TextConfig {
     #[serde(default = "default_causal")]
     is_causal: bool,
+    #[serde(default, deserialize_with = "present")]
+    rope_theta: Option<f64>,
+    rope_parameters: Option<Rope>,
+    rope_scaling: Option<Rope>,
 }
 
 impl DecoderConfig {
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let cfg: Self = serde_json::from_slice(bytes)?;
+        let mut cfg: Self = serde_json::from_slice(bytes)?;
         // Cached prefix rows are immutable. Neither the wrapper nor the text
         // decoder may require attention to future positions.
         if !cfg.is_causal || cfg.text_config.as_ref().is_some_and(|t| !t.is_causal) {
             return Err("noncausal attention".into());
         }
+        let theta = resolve_rope(
+            cfg.rope_theta,
+            cfg.rope_parameters.take(),
+            cfg.rope_scaling.take(),
+        )?
+        .unwrap_or(DEFAULT_THETA);
+        if let Some(text) = cfg.text_config.take() {
+            let nested = resolve_rope(text.rope_theta, text.rope_parameters, text.rope_scaling)?;
+            if nested.is_some_and(|t| t != theta) {
+                return Err("conflicting text RoPE".into());
+            }
+        }
+        cfg.rope_theta = Some(theta);
         Ok(cfg)
     }
 }
 
-#[derive(Deserialize, Serialize)]
+// A missing scalar can inherit a default; an explicit null cannot.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+const DEFAULT_THETA: f64 = 10_000.0;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Rope {
-    #[serde(alias = "type")]
-    rope_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "type", deserialize_with = "present")]
+    rope_type: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     rope_theta: Option<f64>,
+}
+
+fn resolve_rope(
+    top: Option<f64>,
+    parameters: Option<Rope>,
+    scaling: Option<Rope>,
+) -> Result<Option<f64>> {
+    // HF prefers nonempty rope_scaling. Resolve each declaration independently
+    // against the same fallback so neither can silently shadow the other.
+    let mut theta = top;
+    for rope in [parameters, scaling].into_iter().flatten() {
+        if rope.rope_type.is_none() && rope.rope_theta.is_none() {
+            continue;
+        }
+        if rope.rope_type.as_deref().is_some_and(|t| t != "default") {
+            return Err("unsupported RoPE".into());
+        }
+        let candidate = rope.rope_theta.or(top).unwrap_or(DEFAULT_THETA);
+        if theta.is_some_and(|t| t != candidate) {
+            return Err("conflicting RoPE".into());
+        }
+        theta = Some(candidate);
+    }
+    if theta.is_some_and(|t| !(f32::MIN_POSITIVE as f64..=f32::MAX as f64).contains(&t)) {
+        return Err("invalid FP32 RoPE theta".into());
+    }
+    Ok(theta)
 }
 
 pub struct Stage {
@@ -270,13 +326,72 @@ impl Plan {
 mod tests {
     use super::*;
 
-    #[test]
-    fn causal_default_applies_only_to_omitted_flags() {
-        let mut cfg = json!({
+    fn decoder() -> Value {
+        json!({
             "model_type": "llama", "hidden_size": 64, "intermediate_size": 128,
             "max_position_embeddings": 128, "rms_norm_eps": 1e-6,
-        });
-        let parse = |value: &Value| DecoderConfig::parse(&serde_json::to_vec(value).unwrap());
+        })
+    }
+
+    fn parse(value: &Value) -> Result<DecoderConfig> {
+        DecoderConfig::parse(&serde_json::to_vec(value)?)
+    }
+
+    fn parse_with(fields: &Value) -> Result<DecoderConfig> {
+        let mut cfg = decoder();
+        for (key, value) in fields.as_object().unwrap() {
+            cfg[key] = value.clone();
+        }
+        parse(&cfg)
+    }
+
+    #[test]
+    fn stage_config_contains_only_the_resolved_default_rope_base() {
+        assert_eq!(parse(&decoder()).unwrap().rope_theta, Some(10_000.0));
+        for fields in [
+            json!({"rope_theta": 500000, "rope_scaling": null}),
+            json!({"rope_parameters": {"rope_theta": 500000}, "rope_scaling": {}}),
+            json!({"rope_scaling": {"type": "default", "rope_theta": 500000}}),
+            json!({"rope_theta": 500000, "rope_parameters": {"rope_type": "default"},
+                   "rope_scaling": {"type": "default", "rope_theta": 500000},
+                   "text_config": {"rope_theta": 500000}}),
+        ] {
+            let stage = serde_json::to_value(parse_with(&fields).unwrap()).unwrap();
+            assert_eq!(stage["rope_theta"], 500_000.0);
+            for key in ["rope_parameters", "rope_scaling", "text_config"] {
+                assert!(stage.get(key).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reject_shadowed_unsupported_or_invalid_rope_before_launch() {
+        for fields in [
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 10000},
+                   "rope_scaling": {"rope_type": "default", "rope_theta": 1000000}}),
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1000000},
+                   "rope_scaling": {"rope_type": "default"}}),
+            json!({"rope_theta": 500000, "rope_parameters": {"rope_theta": 10000}}),
+            json!({"rope_scaling": {"type": "linear"}}),
+            json!({"rope_parameters": {"rope_type": "dynamic"},
+                   "rope_scaling": {"rope_type": "default"}}),
+            json!({"text_config": {"rope_scaling": {"rope_type": "linear", "factor": 8}}}),
+            json!({"text_config": {"rope_theta": 500000}}),
+            json!({"rope_parameters": {"rope_type": "default", "factor": 8}}),
+            json!({"rope_parameters": {"rope_type": null}}),
+            json!({"rope_scaling": {"rope_theta": null}}),
+            json!({"rope_theta": null}),
+            json!({"rope_theta": 0}),
+            json!({"rope_theta": -1}),
+            json!({"rope_theta": 1e100}),
+        ] {
+            assert!(parse_with(&fields).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn causal_default_applies_only_to_omitted_flags() {
+        let mut cfg = decoder();
         assert!(parse(&cfg).unwrap().is_causal);
         cfg["is_causal"] = json!(true);
         assert!(parse(&cfg).is_ok());

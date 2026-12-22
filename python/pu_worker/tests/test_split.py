@@ -31,7 +31,7 @@ def binaries():
     return Path(json.loads(metadata)['target_directory']) / 'debug'
 
 
-def llama_store(bins, work, *, is_causal):
+def llama_store(bins, work, *, is_causal, rope_fields=None):
     src, store = work / 'hf', work / 'split'
     torch.set_num_threads(1)
     torch.manual_seed(1729)
@@ -41,13 +41,18 @@ def llama_store(bins, work, *, is_causal):
                       is_causal=is_causal)
     ref = LlamaForCausalLM(cfg).eval()
     ref.save_pretrained(src)
-    assert json.loads((src / 'config.json').read_bytes())['is_causal'] is is_causal
+    config = src / 'config.json'
+    saved = json.loads(config.read_bytes())
+    assert saved['is_causal'] is is_causal
+    if rope_fields:
+        # Bind the modified HF document into the manifest, not a post-split edit.
+        config.write_text(json.dumps(saved | rope_fields))
     manifest = store / 'manifest.json'
     subprocess.run([bins / 'pu-shards', 'split', '--input', src, '--output', store,
                     '--ranges', '0-2,2-4'], check=True)
     subprocess.run([bins / 'pu-shards', 'verify', '--manifest', manifest], check=True)
     assert len(json.loads(manifest.read_bytes())['shards']) == 5
-    return ref, dict(manifest=manifest, config=src / 'config.json', split=2,
+    return ref, dict(manifest=manifest, config=config, split=2,
                      supervisor=bins / 'pu-supervisor')
 
 
@@ -56,8 +61,7 @@ def store(binaries, tmp_path_factory):
     return llama_store(binaries, tmp_path_factory.mktemp('hf'), is_causal=True)
 
 
-def test_verified_noncausal_checkpoint_never_becomes_ready(binaries, tmp_path):
-    _, args = llama_store(binaries, tmp_path, is_causal=False)
+def assert_not_ready(args):
     result = subprocess.run(
         [args['supervisor'], args['manifest'], args['config'], str(args['split']),
          sys.executable, ROOT / 'python/pu_worker', sysconfig.get_path('purelib')],
@@ -65,6 +69,41 @@ def test_verified_noncausal_checkpoint_never_becomes_ready(binaries, tmp_path):
     assert result.returncode == 1
     assert result.stdout == b''  # No readiness line, even for a valid verified store.
     assert result.stderr == b'ERR_SUPERVISOR\n'
+
+
+def test_verified_noncausal_checkpoint_never_becomes_ready(binaries, tmp_path):
+    _, args = llama_store(binaries, tmp_path, is_causal=False)
+    assert_not_ready(args)
+
+
+@pytest.mark.parametrize('scaling', [
+    {'rope_type': 'default', 'rope_theta': 1_000_000.0},
+    {'rope_type': 'linear', 'factor': 8.0},
+])
+def test_verified_conflicting_rope_never_becomes_ready(binaries, tmp_path, scaling):
+    fields = {'rope_parameters': {'rope_type': 'default', 'rope_theta': 10_000.0},
+              'rope_scaling': scaling}
+    _, args = llama_store(binaries, tmp_path, is_causal=True, rope_fields=fields)
+    assert_not_ready(args)
+
+
+@torch.inference_mode()
+def test_verified_nondefault_theta_matches_reloaded_hf(binaries, tmp_path):
+    fields = {'rope_parameters': {'rope_type': 'default', 'rope_theta': 1_000_000.0}}
+    _, args = llama_store(binaries, tmp_path, is_causal=True, rope_fields=fields)
+    ref = LlamaForCausalLM.from_pretrained(args['config'].parent, local_files_only=True).eval()
+    assert ref.config.rope_parameters == fields['rope_parameters']
+    # This second prompt changes greedy ID if the stage falls back to theta 10,000.
+    ids = prefix = torch.cat((PROMPT, torch.tensor([[98, 36, 17, 220, 62, 205]])))
+    with SplitModel(**args) as client:
+        client.reserve(14, batch_size=2)
+        for _ in range(9):
+            expected = ref(prefix, use_cache=False).logits[:, -ids.size(1):]
+            actual = client.forward(ids)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)
+            assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+            ids = actual[:, -1].argmax(-1, keepdim=True)
+            prefix = torch.cat((prefix, ids), 1)
 
 
 @pytest.fixture
