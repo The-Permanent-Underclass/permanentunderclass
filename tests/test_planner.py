@@ -297,6 +297,35 @@ class PlannerTests(unittest.TestCase):
                 self.hardware(dict(GPU, count=2, usable_memory_bytes=97, pending_bytes=pending))
                 self.cli(*flags, code=1)
 
+    def test_fully_offloaded_layers_still_need_an_available_slot(self):
+        state = {"kv_elements_per_token": 0, "recurrent_bytes_per_sequence": 0}
+        config = dict(LLAMA, num_hidden_layers=2, pu_planner={"layer_states": [state, state]})
+        sizes = {f"model.layers.{i}.engram.table.weight": 100 for i in range(2)}
+        self.manifest(config, {"weight_map": dict.fromkeys(sizes, "m.safetensors"),
+                               "tensor_bytes": sizes, "tensor_active_bytes": dict.fromkeys(sizes, 0)})
+        model = load_model(self.config, self.index)
+        tiny = dict(GPU, count=1, memory_bytes=100)
+        for strategy in ("dp", "largest-remainder"):
+            for bucket in (tiny, dict(tiny, usable_memory_bytes=0),
+                           dict(tiny, usable_memory_bytes=50, pending_bytes=50)):
+                self.hardware(bucket)
+                with self.subTest(strategy=strategy, bucket=bucket, interface="api"):
+                    with self.assertRaises(Infeasible):
+                        plan(model, load_fleet(self.fleet), strategy=strategy)
+                with self.subTest(strategy=strategy, bucket=bucket, interface="cli"):
+                    self.cli("--strategy", strategy, code=1)
+
+            # One byte of remaining capacity makes exactly one slot eligible.
+            self.hardware(dict(tiny, count=2, usable_memory_bytes=50, pending_bytes=[50, 49]))
+            stage, = self.cli("--strategy", strategy)["stages"]
+            self.assertEqual(stage["storage_bytes"], 200)
+            self.assertEqual(stage["total_required_bytes"], 0)
+            self.assertEqual(stage["headroom_bytes"], 1)
+            slot = next(s for s in load_fleet(self.fleet) if s.available > 0)
+            for count in (0, -1):
+                with self.subTest(strategy=strategy, count=count), self.assertRaises(Infeasible):
+                    plan(model, {slot: count}, strategy=strategy)
+
     def test_illegal_cuts_and_insufficient_memory(self):
         self.small()
         for strategy in ("dp", "largest-remainder"):

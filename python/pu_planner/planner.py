@@ -395,9 +395,12 @@ def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
     problem = _Problem(model, result["model_summary"], remote_boundary, set(forbidden_cuts))
     for slot in fleet:
         slot.validate_rates()
-    fleet = {s: n for s, n in fleet.items() if s.available > 0}
     if strategy not in ("dp", "largest-remainder"):
         raise ValueError("unknown strategy")
+    fleet = {s: n for s, n in fleet.items() if s.available > 0 and n > 0}
+    # Fully offloaded layers can require zero resident bytes but still need a slot.
+    if not fleet:
+        raise Infeasible("no available capacity")
     _check_capacity(problem.blocks, fleet)
     path = None
     if strategy == "largest-remainder":

@@ -59,7 +59,7 @@ Use hardware labels, not hostnames. The planner accepts only aggregate fields. I
 
 - Discrete usable bytes = physical memory minus `runtime_overhead_bytes` (1,500,000,000), `workspace_bytes` (1,000,000,000) and `safety_reserve_bytes` (134,217,728).
 - Unified memory starts with 75% of physical RAM, rounded down. It subtracts the same runtime and workspace. The withheld 25% covers fragmentation, so the additional reserve defaults to zero.
-- `usable_memory_bytes` overrides the net budget. `available_bytes` subtracts pending reservations from that budget. `total_required_bytes` is resident weights plus KV and recurrent reservations. Workspace is reported separately, not charged twice.
+- `usable_memory_bytes` overrides the net budget. `available_bytes` subtracts pending reservations from that budget. Only slots with positive `available_bytes` can host a stage, even when all its tensors are offloaded. `total_required_bytes` is resident weights plus KV and recurrent reservations. Workspace is reported separately, not charged twice.
 - The last stage pays for final normalization. `--remote-boundary` also charges embedding to the first stage and the LM head to the last. By default both stay on the client. Placement does not grant [Tier 1 confidentiality](../../INVARIANTS.md).
 
 ## Strategies and results
