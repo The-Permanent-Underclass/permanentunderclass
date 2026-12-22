@@ -35,7 +35,13 @@ fn shared_planner_decoder_contract() {
             "{id}"
         );
         if let Some(p) = case.get("placement") {
-            let manifest = split_dense(case);
+            let axes = &case["expected"];
+            let dim = axes["head_dim"].as_u64().unwrap();
+            let manifest = split_dense(
+                &case["config"],
+                axes["heads"].as_u64().unwrap() * dim,
+                axes["kv_heads"].as_u64().unwrap() * dim,
+            );
             assert_eq!(manifest.kv_bytes_per_token_per_layer, kv);
             let stored = manifest.per_layer_stats[0].total_bytes;
             assert_eq!(stored, p["layer_bytes"]);
@@ -45,33 +51,58 @@ fn shared_planner_decoder_contract() {
     }
 }
 
+#[test]
+fn v1_schedules_charge_both_buffers() {
+    let corpus: Value =
+        serde_json::from_str(include_str!("../../../contracts/fixtures/planner-v1.json")).unwrap();
+    let state = &corpus["state"];
+    let tokens = state["context"].as_u64().unwrap();
+    for case in state["cases"].as_array().unwrap() {
+        let mut config = state["config"].clone();
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(case["fields"].as_object().unwrap().clone());
+        let width = config["hidden_size"].as_u64().unwrap();
+        let manifest = split_dense(&config, width, width);
+        assert_eq!(
+            manifest.per_layer_stats[0].total_bytes,
+            state["layer_bytes"]
+        );
+        let range = LayerRange::new(0, 1).unwrap();
+        assert_eq!(
+            manifest.stage_state_bytes(range, tokens).unwrap(),
+            case["v1_bytes"]
+        );
+    }
+}
+
 // Generate physical BF16 projections from the expected axes, independently of
 // the reader. This exercises KvLayout and shard byte accounting on both forms.
-fn split_dense(case: &Value) -> pu_shards::ModelManifest {
+fn split_dense(config: &Value, q: u64, kv: u64) -> pu_shards::ModelManifest {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let config = &case["config"];
     fs::write(
         root.join("config.json"),
         serde_json::to_vec(config).unwrap(),
     )
     .unwrap();
-    let axes = &case["expected"];
     let d = config["hidden_size"].as_u64().unwrap();
-    let inner = config["intermediate_size"].as_u64().unwrap();
-    let dim = axes["head_dim"].as_u64().unwrap();
-    let q = axes["heads"].as_u64().unwrap() * dim;
-    let kv = axes["kv_heads"].as_u64().unwrap() * dim;
-    let mut tensors = BTreeMap::new();
-    for (name, rows, cols) in [
+    let mut projections = vec![
         ("self_attn.q_proj", q, d),
         ("self_attn.k_proj", kv, d),
         ("self_attn.v_proj", kv, d),
         ("self_attn.o_proj", d, q),
-        ("mlp.up_proj", inner, d),
-        ("mlp.gate_proj", inner, d),
-        ("mlp.down_proj", d, inner),
-    ] {
+    ];
+    if let Some(inner) = config["intermediate_size"].as_u64() {
+        projections.extend([
+            ("mlp.up_proj", inner, d),
+            ("mlp.gate_proj", inner, d),
+            ("mlp.down_proj", d, inner),
+        ]);
+    }
+    let mut tensors = BTreeMap::new();
+    for (name, rows, cols) in projections {
         tensors.insert(
             format!("model.layers.0.{name}.weight"),
             (

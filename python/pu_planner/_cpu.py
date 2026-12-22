@@ -16,6 +16,7 @@ class CpuLayout:
     heads: int
     vocab: int
     kv_elements: int
+    supervisor_row_bytes: int
     layer_bytes: tuple[int, ...]
     client_bytes: int
     layer_mapping_bytes: tuple[int, ...]
@@ -60,7 +61,12 @@ def cpu_layout(raw, config, dims, descriptors, sizes, count, active):
             or any(config.get(key) for key in ('kv_lora_rank', 'attn_res_blocks', 'csa_window_size',
                                               'recurrent_state_bytes_per_layer', 'engram_vocab_size'))
             or any(t not in ('full_attention', 'attention', 'gqa', 'mha') for t in config.get('layer_types', ()))
-            or (dims.experts and (not dims.top_k or dims.shared_width))):
+            or (dims.experts and dims.shared_width)):
+        return None
+
+    # Only the routed inventory below consumes a router. The worker needs
+    # both its pool and fan-out; sampling top_k supplies neither.
+    if bool(dims.experts) != bool(dims.top_k):
         return None
 
     # Match take_weight, not the configured storage rate. Every descriptor must
@@ -126,8 +132,15 @@ def cpu_layout(raw, config, dims, descriptors, sizes, count, active):
         mappings.append(extra)
     if consumed != count:
         return None
-    return CpuLayout(context, dims.heads, dims.vocab, dims.kv_elements, tuple(layers),
-                     4 * sum(map(prod, shared.values())), tuple(mappings), client_mapping)
+    # splitter::resolved_dtype uses the original HF field, never an offline
+    # weight/cache override. Its fallback is the first physical tensor, and
+    # every descriptor accepted above is at most FP32 wide. Only these V1
+    # aliases can raise Stage::bytes_per_row above the FP32 floor.
+    dtype = raw.get('torch_dtype', raw.get('dtype')) or ''
+    wide = dtype.strip().lower() in ('float64', 'fp64', 'f64', 'torch.float64', 'int64', 'i64', 'uint64', 'u64')
+    supervisor_row = dims.kv_elements * (8 if wide else 4)
+    return CpuLayout(context, dims.heads, dims.vocab, dims.kv_elements, supervisor_row,
+                     tuple(layers), 4 * sum(map(prod, shared.values())), tuple(mappings), client_mapping)
 
 
 def cpu_plan(model, fleet, summary, split, remote, forbidden):
@@ -152,9 +165,12 @@ def cpu_plan(model, fleet, summary, split, remote, forbidden):
     for i, (start, end) in enumerate(((0, split), (split, layers))):
         weights = sum(layout.layer_bytes[start:end])
         storage = sum(model.layer_weight_bytes[start:end])
-        kv = (end - start) * batch * tokens * layout.kv_elements * 4
-        # Worker checks one anchor chain. Stage::fits checks both chains.
-        if kv + history > _STATE_CAP:
+        rows = (end - start) * batch * tokens
+        kv = rows * layout.kv_elements * 4
+        # Stage::fits bounds both chains and the larger row. This subsumes
+        # the worker's FP32 KV + one chain, not a second resident KV copy.
+        supervisor_state = rows * layout.supervisor_row_bytes + history
+        if supervisor_state > _STATE_CAP:
             raise Infeasible('local CPU state cap exceeded')
         resident = weights + kv + anchor + 2 * payload
         load_peak = weights + sum(layout.layer_mapping_bytes[start:end])
@@ -163,6 +179,7 @@ def cpu_plan(model, fleet, summary, split, remote, forbidden):
             raise Infeasible('local CPU worker memory cap exceeded')
         stages.append(dict(stage_index=i, layer_start=start, layer_end=end, weight_bytes=weights,
                            storage_bytes=storage, kv_bytes=kv, anchor_bytes=anchor,
+                           supervisor_state_bytes=supervisor_state,
                            boundary_bytes=2 * payload, load_peak_bytes=load_peak, total_required_bytes=required))
     client = layout.client_bytes + max(layout.client_mapping_bytes, anchor + logits + 2 * payload)
     supervisor = history + 2 * payload

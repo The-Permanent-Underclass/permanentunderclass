@@ -24,6 +24,7 @@ class PlannerContract(unittest.TestCase):
         contract = json.loads(CORPUS.read_text())
         self.assertEqual(contract['version'], 1)
         self.cases = contract['cases']
+        self.state = contract['state']
 
     def write(self, name, data):
         path = self.root / name
@@ -101,6 +102,72 @@ class PlannerContract(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.model(cfg | fields, header)
 
+    def test_rank_limit_on_headers_and_sidecars(self):
+        cfg = dict(hidden_size=4, num_attention_heads=1, num_hidden_layers=1, vocab_size=8)
+        name = 'model.layers.0.mlp.up_proj.weight'
+        for rank in (16, 17):
+            shape = [1] * rank
+            for source in ('sidecar', 'header'):
+                with self.subTest(rank=rank, source=source):
+                    metadata = {}
+                    if source == 'header':
+                        self.shard({name: dict(dtype='BF16', shape=shape, data_offsets=[0, 2])}, 2)
+                    else:
+                        (self.root / 'model.safetensors').unlink(missing_ok=True)
+                        metadata['tensor_shapes'] = {name: shape}
+                    if rank == 16:
+                        self.assertEqual(self.model(cfg, [name], **metadata).layer_weight_bytes, (2,))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'rank'):
+                            self.model(cfg, [name], **metadata)
+
+    def test_descriptor_budget_spans_safetensors_files(self):
+        config = self.write('config.json', dict(hidden_size=4, num_attention_heads=1,
+                                                 num_hidden_layers=1, vocab_size=8))
+        weights = {}
+        for proj in ('up', 'down'):
+            name = f'model.layers.0.mlp.{proj}_proj.weight'
+            weights[name] = f'{proj}.safetensors'
+            self.shard({name: dict(dtype='BF16', shape=[1] * 16, data_offsets=[0, 2])}, 2)
+            (self.root / 'model.safetensors').rename(self.root / weights[name])
+        index = self.write('index.json', dict(weight_map=weights))
+        self.assertEqual(load_model(config, index).layer_weight_bytes, (4,))
+        with patch('python.pu_planner._inputs._MAX_DESCRIPTOR_BYTES', 512):
+            for name, file in weights.items():
+                single = self.write('single.json', dict(weight_map={name: file}))
+                self.assertEqual(load_model(config, single).layer_weight_bytes, (2,))
+            with self.assertRaisesRegex(ValueError, 'descriptor budget'):
+                load_model(config, index)
+
+    def test_v1_schedule_needs_separate_evidence_for_discounts(self):
+        state = self.state
+        names = [f'model.layers.0.self_attn.{p}_proj.weight' for p in 'qkvo']
+        width = state['config']['hidden_size']
+        size = 2 * width * width
+        self.shard({name: dict(dtype='BF16', shape=[width, width], data_offsets=[size * i, size * (i + 1)])
+                    for i, name in enumerate(names)}, state['layer_bytes'])
+        for case in state['cases']:
+            cfg = state['config'] | case['fields']
+            for strategy in STRATEGIES:
+                with self.subTest(fields=case['fields'], strategy=strategy):
+                    kwargs = dict(strategy=strategy, ctx_len=state['context'])
+                    model = self.model(cfg, names)
+                    total = state['layer_bytes'] + case['v1_bytes']
+                    discounted = state['layer_bytes'] + case['override_bytes']
+                    with self.assertRaises(Infeasible):
+                        plan(model, self.fleet(discounted), **kwargs)
+                    with self.assertRaises(Infeasible):
+                        plan(model, self.fleet(total - 1), **kwargs)
+                    stage, = plan(model, self.fleet(total), **kwargs)['stages']
+                    self.assertEqual(stage['headroom_bytes'], 0)
+                    self.assertEqual(stage['recurrent_bytes'], cfg.get('recurrent_state_bytes_per_layer', 0))
+                    custom = self.model(dict(cfg, pu_planner={'layer_states': [case['override']]}), names)
+                    result = plan(custom, self.fleet(discounted), **kwargs)
+                    self.assertEqual(result['evidence'], 'offline_estimate')
+                    self.assertEqual(result['stages'][0]['headroom_bytes'], 0)
+                    with self.assertRaises(Infeasible):
+                        plan(custom, self.fleet(discounted - 1), **kwargs)
+
     def shard(self, header, size):
         raw = json.dumps(header).encode()
         raw += b' ' * (-len(raw) % 8)
@@ -111,7 +178,15 @@ class PlannerContract(unittest.TestCase):
                    hyper_connection_streams=4, recurrent_state_bytes_per_layer=512,
                    layer_types=['kda', 'hybrid'], kv_lora_rank=12, qk_rope_head_dim=4)
         sizes = {f'model.layers.{i}.engram.table.weight': 2048 for i in range(2)}
-        model = self.model(cfg, sizes, tensor_bytes=sizes, tensor_active_bytes=dict.fromkeys(sizes, 16))
+        metadata = dict(tensor_bytes=sizes, tensor_active_bytes=dict.fromkeys(sizes, 16))
+        default = self.model(cfg, sizes, **metadata).summary(ctx_len=8, batch_size=2)['model_summary']
+        self.assertEqual(default['layer_kv_bytes'], [512, 512])
+        self.assertEqual(default['layer_recurrent_bytes'], [1024, 1024])
+        cfg['pu_planner'] = {'layer_states': [
+            dict(kv_elements_per_token=0, recurrent_bytes_per_sequence=512),
+            dict(kv_elements_per_token=16, recurrent_bytes_per_sequence=512),
+        ]}
+        model = self.model(cfg, sizes, **metadata)
         info = model.summary(ctx_len=8, batch_size=2)['model_summary']
         self.assertEqual(info['layer_kv_bytes'], [0, 512])
         self.assertEqual(info['layer_recurrent_bytes'], [1024, 1024])

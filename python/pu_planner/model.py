@@ -165,27 +165,28 @@ class _State:
 def _states(config, dims, kv_dtype):
     options = config.get("pu_planner", {})
     if "layer_states" not in options:
-        full = _State(dims.kv_elements * KV_BYTES[kv_dtype])
+        # V1 stage_state_bytes charges both buffers on every layer. A
+        # schedule label alone cannot prove a window or a missing buffer.
         fixed = config.get('recurrent_state_bytes_per_layer', 0)
-        hybrid = _State(full.kv_bytes_per_token, fixed)
+        default = _State(dims.kv_elements * KV_BYTES[kv_dtype], fixed)
         if "layer_types" not in config:
-            return (hybrid,) * dims.layers
+            return (default,) * dims.layers
         kinds = config["layer_types"]
         if not isinstance(kinds, list) or len(kinds) != dims.layers:
             raise InputError("expected one layer type per layer")
         states = []
         for kind in kinds:
-            if kind in ('full_attention', 'attention', 'mla', 'mla_attention', 'gqa', 'mha'):
-                states.append(full)
-            elif kind in ('sliding_attention', 'csa', 'csa2', 'csa_attention', 'csa2_attention'):
-                field = 'sliding_window' if kind == 'sliding_attention' else 'csa_window_size'
-                window = integer(config.get(field), field, 1)
-                states.append(_State(full.kv_bytes_per_token, window_tokens=window))
+            if kind == 'sliding_attention':
+                # Preserve the explicit HF sliding_window offline layout.
+                window = integer(config.get('sliding_window'), 'sliding_window', 1)
+                states.append(_State(default.kv_bytes_per_token, fixed, window))
+            elif kind in ('full_attention', 'attention', 'mla', 'mla_attention', 'gqa', 'mha',
+                          'csa', 'csa2', 'csa_attention', 'csa2_attention'):
+                states.append(default)
             elif fixed and kind in ('kda', 'kda_attention', 'kda_recurrent', 'linear_attention',
-                                    'gated_delta_net', 'gated_deltanet', 'delta_net', 'recurrent', 'ssm', 'mamba'):
-                states.append(_State(0, fixed))
-            elif fixed and kind in ('hybrid', 'hybrid_attention'):
-                states.append(hybrid)
+                                    'gated_delta_net', 'gated_deltanet', 'delta_net', 'recurrent',
+                                    'ssm', 'mamba', 'hybrid', 'hybrid_attention'):
+                states.append(default)
             else:
                 # A recurrent state has no universal dtype or layout. Never
                 # substitute a full-context KV cache for a different operator.

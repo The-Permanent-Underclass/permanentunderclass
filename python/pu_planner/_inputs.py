@@ -9,6 +9,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 _MAX_JSON_BYTES = 100_000_000
+_MAX_TENSOR_RANK = 16
+_MAX_TENSOR_NAME_BYTES = 4096
+_MAX_DESCRIPTOR_BYTES = 24 << 20
 
 
 class InputError(ValueError):
@@ -99,6 +102,8 @@ def read_json(path, *, from_index=False):
 def elements(shape):
     if not isinstance(shape, list):
         raise InputError("expected tensor shape array")
+    if len(shape) > _MAX_TENSOR_RANK:
+        raise InputError("tensor rank exceeds maximum")
     # Stop multiplying as soon as the element count exceeds the format's
     # 64-bit address space. A compact shape can otherwise grow a huge bigint.
     count = 1
@@ -117,7 +122,7 @@ _BITS = {
 }
 
 
-def _header(path):
+def _header(path, remaining):
     with _regular_file(path, from_index=True) as (stream, size):
         prefix = stream.read(8)
         if len(prefix) != 8:
@@ -145,6 +150,17 @@ def _header(path):
         bits = _BITS.get(dtype) if isinstance(dtype, str) else None
         if not bits or elements(info.get("shape")) * bits != (end - start) * 8:
             raise InputError("inconsistent safetensors dtype, shape or offsets")
+        # pu-shards SourceDescriptorBudget on 64-bit targets: a 64-byte
+        # slot, UTF-8 name and u64 axes, plus 32 per nonempty allocation.
+        if not name or len(name) > _MAX_TENSOR_NAME_BYTES:
+            raise InputError('invalid tensor name length')
+        name_bytes = len(name.encode('utf-8'))
+        if name_bytes > _MAX_TENSOR_NAME_BYTES:
+            raise InputError('invalid tensor name length')
+        rank = len(info['shape'])
+        remaining -= 64 + 32 + name_bytes + (32 + 8 * rank if rank else 0)
+        if remaining < 0:
+            raise InputError('model tensor descriptor budget exceeded')
         spans.append((start, end, name))
     cursor = 0
     for start, end, _ in sorted(spans):
@@ -153,7 +169,7 @@ def _header(path):
         cursor = end
     if cursor != payload:
         raise InputError("safetensors payload length mismatch")
-    return header
+    return header, remaining
 
 
 def _local(directory, filename, *, optional=False):
@@ -212,19 +228,22 @@ def tensor_metadata(index_path):
             raise InputError("invalid shard name")
         shards.setdefault(filename, []).append(name)
     descriptors = {}
+    remaining = _MAX_DESCRIPTOR_BYTES
     for filename, names in shards.items():
         path = _local(directory, filename, optional=True)
         if path is not None and path.suffix == ".safetensors":
-            header = _header(path)
+            header, remaining = _header(path, remaining)
             # Check both directions: ignoring an unindexed tensor would
             # silently undercount the shard. Never print the set difference.
             if header.keys() != set(names):
                 raise InputError("index disagrees with safetensors tensor list")
-            for name, info in header.items():
+            for name in names:  # Reuse index keys rather than retaining header strings.
+                info = header[name]
                 start, end = info['data_offsets']
                 size = end - start
                 if sizes.get(name, size) != size:
                     raise InputError("index disagrees with safetensors header")
                 sizes[name] = size
                 descriptors[name] = (info['dtype'], tuple(info['shape']))
+            del header, info
     return weights, sizes, shapes, active, dtypes, descriptors
