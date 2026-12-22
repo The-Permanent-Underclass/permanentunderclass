@@ -314,6 +314,94 @@ class PlannerTests(unittest.TestCase):
         self.assert_plan(fixed)
         self.assertIn(fixed["stages"][0]["layer_end"], (4, 6))
 
+    def test_remainders_use_all_capacity_but_only_top_slots(self):
+        # Four layers, ten slots. 600/1500 wins two layers, not the three
+        # it would win with the denominator truncated to the top four slots.
+        self.small()
+        self.hardware(dict(GPU, class_name="first", count=1, usable_memory_bytes=101, pending_bytes=1),
+                      dict(GPU, class_name="second", count=8, usable_memory_bytes=100),
+                      dict(GPU, class_name="largest", count=1, usable_memory_bytes=600))
+        out = self.cli("--ctx-len", "1", "--strategy", "largest-remainder")
+        self.assert_plan(out)
+        self.assertEqual([(s["class_name"], s["layer_end"]) for s in out["stages"]],
+                         [("largest", 2), ("first", 3), ("second", 4)])
+
+    def test_hybrid_state_offload_and_wide_boundaries(self):
+        options = {"boundary_bytes_per_token": [512, 2048, 3072, 512], "layer_states": [
+            {"kv_elements_per_token": 0, "recurrent_bytes_per_sequence": 1024},
+            {"kv_elements_per_token": 96},
+            {"kv_elements_per_token": 32, "window_tokens": 8, "recurrent_bytes_per_sequence": 512},
+        ]}
+        config = {"text_config": dict(num_hidden_layers=3, hidden_size=256, num_attention_heads=4,
+                                      vocab_size=65536, num_experts=96, num_experts_per_tok=32),
+                  "pu_planner": options}
+        prefix = "model.language_model.layers."
+        table = prefix + "0.engram.table.weight"
+        sizes = {table: 1 << 40, prefix + "0.kda.weight": 4096,
+                 prefix + "1.mla.weight": 4096, prefix + "2.csa.weight": 10240}
+        self.manifest(config, {"weight_map": dict.fromkeys(sizes, "w.safetensors"),
+                               "tensor_bytes": sizes, "tensor_active_bytes": {table: 4096}})
+        flags = ("--ctx-len", "32", "--batch-size", "3", "--kv-dtype", "fp8")
+        summary = self.cli(*flags, command="size")["model_summary"]
+        self.assertEqual(summary["top_k"], 32)
+        self.assertEqual(summary["total_weight_bytes"], sum(sizes.values()))
+        self.assertEqual(summary["layer_active_weight_bytes"], [8192, 4096, 10240])
+        self.assertEqual(summary["layer_kv_bytes"], [0, 9216, 768])
+        self.assertIsNone(summary["kv_bytes_per_layer_tok"])
+        self.assertEqual(summary["layer_recurrent_bytes"], [3072, 0, 1536])
+        bucket = dict(GPU, count=3, usable_memory_bytes=13312)
+        for strategy in ("dp", "largest-remainder"):
+            self.hardware(bucket)
+            out = self.cli(*flags, "--strategy", strategy)
+            stages = out["stages"]
+            self.assertEqual([s["total_required_bytes"] for s in stages], [11264, 13312, 12544])
+            self.assertEqual([s["output_bytes"] for s in stages], [6144, 9216, 1536])
+            self.assertEqual(stages[0]["storage_bytes"], (1 << 40) + 4096)
+            self.assertEqual([s["headroom_bytes"] for s in stages], [2048, 0, 768])
+            self.hardware(dict(bucket, pending_bytes=1))
+            self.cli(*flags, "--strategy", strategy, code=1)
+
+    def test_dp_ranks_equal_work_by_actual_cut_payload(self):
+        self.small((40,) * 3)
+        config = json.loads(self.config.read_text())
+        for expected, widths in ((1, [4, 4, 4096, 4]), (2, [4, 4096, 4, 4])):
+            config["pu_planner"] = {"boundary_bytes_per_token": widths}
+            self.config.write_text(json.dumps(config))
+            out = self.cli("--ctx-len", "1")
+            self.assert_plan(out)
+            self.assertEqual(out["stages"][0]["layer_end"], expected)
+            self.assertAlmostEqual(out["t_ring_ms"], 1000 * (0.3 + 12 / 1245000 + 144 / 500e9))
+
+    def test_mx_blocks_and_mixed_precision(self):
+        config = dict(LLAMA, num_hidden_layers=1, quantization_config={"quant_method": "mxfp4", "bits": 4})
+        a, b, c = ("model.layers.0." + k for k in ("mlp.up_proj.weight", "custom.weight", "input_layernorm.weight"))
+        self.manifest(config, {"weight_map": dict.fromkeys([a, b, c], "m.safetensors"),
+                               "tensor_shapes": {b: [3, 33]}, "tensor_dtypes": {b: "mxfp8", c: "bf16"}})
+        for dtype, block in (("auto", 17), ("mxfp4", 17), ("mxfp8", 33)):
+            summary = self.cli("--weight-dtype", dtype, command="size")["model_summary"]
+            self.assertEqual(summary["layer_weight_bytes"], [28672 * (8192 // 32) * block + 6 * 33 + 8192 * 2])
+
+    def test_reject_inconsistent_manifest_layouts(self):
+        self.small((40,))
+        config = dict(json.loads(self.config.read_text()), num_experts=64)
+        index = json.loads(self.index.read_text())
+        name = next(iter(index["weight_map"]))
+        for k in (0, 33, True):
+            self.manifest(dict(config, num_experts_per_tok=k), index)
+            self.cli(command="size", code=2)
+        for layout in ([], [{}], [{"kv_elements_per_token": -1}],
+                       [{"kv_elements_per_token": 1, "window_tokens": 0}],
+                       [{"kv_elements_per_token": 0, "recurrent_bytes_per_sequence": -1}]):
+            self.manifest(dict(config, pu_planner={"layer_states": layout}), index)
+            with self.assertRaises(ValueError):
+                load_model(self.config, self.index)
+        for width in ([4], [4, -1], False):
+            self.manifest(dict(config, pu_planner={"boundary_bytes_per_token": width}), index)
+            self.cli(command="size", code=2)
+        for active in ({name: 41}, {name: -1}, {"unknown": 0}):
+            self.manifest(config, dict(index, tensor_active_bytes=active))
+            self.cli(command="size", code=2)
+
     def test_dp_inventory_order_and_cost(self):
         self.small((40, 120, 40))
         self.hardware(dict(GPU, count=1, usable_memory_bytes=128),

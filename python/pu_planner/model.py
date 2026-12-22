@@ -8,7 +8,8 @@ from ._inputs import integer, mapping, read_json, tensor_metadata
 
 # Effective bytes per 64 parameters, including group metadata. Round each
 # inferred tensor up to a whole byte without converting counts to floats.
-RATES = {"int4_g128": 33, "int8": 68, "fp8": 64, "fp16": 128, "bf16": 128, "fp32": 256}
+RATES = {"int4_g128": 33, "int8": 68, "fp8": 64, "fp16": 128, "bf16": 128, "fp32": 256,
+         "mxfp4": 34, "mxfp8": 66}
 KV_BYTES = {"fp8": 1, "bf16": 2}
 _LAYER = re.compile(r"(?:model\.)?layers\.(\d+)\.(.+)")
 _EXPERT = re.compile(r"mlp\.experts\.(\d+)")
@@ -22,7 +23,9 @@ def _dtype(config, requested):
     elif quant:
         method = str(quant.get("quant_method", "")).lower()
         bits = integer(quant["bits"], "bits", 1) if "bits" in quant else None
-        if method in ("fp8", "fbgemm_fp8"):
+        if method in ("mxfp4", "mxfp8"):
+            dtype = method
+        elif method in ("fp8", "fbgemm_fp8"):
             dtype = "fp8"
         elif method in ("int4", "int4_g128") or bits == 4 or quant.get("load_in_4bit") is True:
             if quant.get("group_size", 128) != 128:
@@ -44,7 +47,7 @@ def _dtype(config, requested):
 class _Dimensions:
     """HF projection layouts. Matrix dimensions are (out_features, in_features)."""
 
-    def __init__(self, config):
+    def __init__(self, config, options):
         def dim(name, default=None, minimum=1):
             return integer(config.get(name, default), name, minimum)
 
@@ -55,31 +58,43 @@ class _Dimensions:
         kv_heads = dim("num_key_value_heads", heads)
         if heads % kv_heads:
             raise ValueError("KV heads must divide attention heads")
-        self.experts = dim("n_routed_experts", config.get("num_local_experts", 0), 0)
+        self.experts = dim("n_routed_experts", config.get("num_local_experts", config.get("num_experts", 0)), 0)
         self.shared = dim("n_shared_experts", 0, 0)
         self.prefix = dim("first_k_dense_replace", 0, 0)
         if self.prefix > self.layers:
             raise ValueError("invalid dense prefix")
-        if self.experts and dim("num_experts_per_tok", 1) > self.experts:
-            raise ValueError("more active than routed experts")
+        # HF top_k can also mean sampling. Prefer the explicit router field.
+        self.top_k = config.get("num_experts_per_tok", config.get("top_k") if self.experts else None)
+        if self.top_k is not None and integer(self.top_k, "num_experts_per_tok", 1) > min(32, self.experts):
+            raise ValueError("router top_k exceeds expert count or 32")
         self.ffn = dim("intermediate_size") if "intermediate_size" in config else None
         self.moe_ffn = dim("moe_intermediate_size") if "moe_intermediate_size" in config else self.ffn
         self.norms = {"input_layernorm": d, "post_attention_layernorm": d}
         self.attention = {}
         if "kv_lora_rank" in config or "qk_rope_head_dim" in config:
             rank, rope = dim("kv_lora_rank"), dim("qk_rope_head_dim")
-            nope, v = dim("qk_nope_head_dim", 128), dim("v_head_dim", 128)
             self.kv_elements = rank + rope
-            self.attention.update(kv_a_proj_with_mqa=(rank + rope, d),
-                                  kv_b_proj=(heads * (nope + v), rank),
-                                  q_proj=(heads * (nope + rope), d), o_proj=(d, heads * v))
+            self.attention["kv_a_proj_with_mqa"] = (rank + rope, d)
+            nope = dim("qk_nope_head_dim", minimum=0) if "qk_nope_head_dim" in config else None
+            if nope is not None:
+                self.attention["q_proj"] = (heads * (nope + rope), d)
+            if "v_head_dim" in config:
+                v = dim("v_head_dim")
+                self.attention["o_proj"] = (d, heads * v)
+                if nope is not None:
+                    self.attention["kv_b_proj"] = (heads * (nope + v), rank)
             self.norms["self_attn.kv_a_layernorm"] = rank
             if config.get("q_lora_rank") is not None:
                 q = dim("q_lora_rank")
-                self.attention.update(q_a_proj=(q, d), q_b_proj=(heads * (nope + rope), q))
+                self.attention["q_a_proj"] = (q, d)
+                if nope is not None:
+                    self.attention["q_b_proj"] = (heads * (nope + rope), q)
                 self.norms["self_attn.q_a_layernorm"] = q
         else:
             if "head_dim" not in config and d % heads:
+                if "layer_states" in options:
+                    self.kv_elements = None  # Each layer supplies its own layout.
+                    return
                 raise ValueError("cannot derive head_dim")
             head = dim("head_dim", d // heads)
             self.kv_elements = 2 * kv_heads * head
@@ -127,30 +142,96 @@ class _Dimensions:
 
 
 @dataclass(frozen=True)
+class _State:
+    kv_bytes_per_token: int
+    recurrent_bytes_per_sequence: int = 0
+    window_tokens: int | None = None
+
+
+def _states(options, dims, kv_dtype):
+    if "layer_states" not in options:
+        return (_State(dims.kv_elements * KV_BYTES[kv_dtype]),) * dims.layers
+    rows = options["layer_states"]
+    if not isinstance(rows, list) or len(rows) != dims.layers:
+        raise ValueError("expected one state layout per layer")
+    states = []
+    fields = {"kv_elements_per_token", "recurrent_bytes_per_sequence", "window_tokens"}
+    for row in rows:
+        if mapping(row, "layer state").keys() - fields:
+            raise ValueError("unknown layer state field")
+        elements = integer(row.get("kv_elements_per_token"), "kv_elements_per_token")
+        recurrent = integer(row.get("recurrent_bytes_per_sequence", 0), "recurrent_bytes_per_sequence")
+        window = integer(row["window_tokens"], "window_tokens", 1) if "window_tokens" in row else None
+        states.append(_State(elements * KV_BYTES[kv_dtype], recurrent, window))
+    return tuple(states)
+
+
+def _uniform(values):
+    return values[0] if all(v == values[0] for v in values) else None
+
+
+@dataclass(frozen=True)
 class Model:
     hidden_size: int
     weight_dtype: str
     kv_dtype: str
     layer_weight_bytes: tuple[int, ...]
-    kv_bytes_per_layer_tok: int
+    kv_bytes_per_layer_tok: int | None
     shared_boundary_bytes: dict[str, int]
+    layer_active_weight_bytes: tuple[int, ...] = ()
+    layer_states: tuple[_State, ...] = ()
+    boundary_bytes_per_token: tuple[int, ...] = ()
+    top_k: int | None = None
 
     def summary(self, ctx_len=4096, batch_size=1):
-        tokens = integer(ctx_len, "ctx_len", 1) * integer(batch_size, "batch_size", 1)
+        integer(ctx_len, "ctx_len", 1)
+        integer(batch_size, "batch_size", 1)
         layers = len(self.layer_weight_bytes)
+        active = self.layer_active_weight_bytes or self.layer_weight_bytes
+        states = self.layer_states or (_State(self.kv_bytes_per_layer_tok),) * layers
+        cache = [s.kv_bytes_per_token * batch_size * min(ctx_len, s.window_tokens or ctx_len) for s in states]
+        recurrent = [s.recurrent_bytes_per_sequence * batch_size for s in states]
+        boundaries = self.boundary_bytes_per_token or (2 * self.hidden_size,) * (layers + 1)
+        shared = sum(self.shared_boundary_bytes.values())
         return {
             "model_summary": {
                 "num_hidden_layers": layers, "hidden_size": self.hidden_size,
                 "weight_dtype": self.weight_dtype, "kv_dtype": self.kv_dtype,
                 "layer_weight_bytes": self.layer_weight_bytes,
-                "total_weight_bytes": sum(self.layer_weight_bytes) + sum(self.shared_boundary_bytes.values()),
+                "total_weight_bytes": sum(self.layer_weight_bytes) + shared,
+                "layer_active_weight_bytes": active, "total_active_weight_bytes": sum(active) + shared,
+                "boundary_bytes_per_token": boundaries, "top_k": self.top_k,
                 "ctx_len": ctx_len, "batch_size": batch_size,
                 "kv_bytes_per_layer_tok": self.kv_bytes_per_layer_tok,
-                "kv_bytes_per_layer": tokens * self.kv_bytes_per_layer_tok,
-                "total_kv_bytes": layers * tokens * self.kv_bytes_per_layer_tok,
+                "layer_kv_bytes_per_tok": [s.kv_bytes_per_token for s in states],
+                "kv_bytes_per_layer": _uniform(cache), "layer_kv_bytes": cache,
+                "total_kv_bytes": sum(cache), "layer_recurrent_bytes": recurrent,
+                "total_recurrent_bytes": sum(recurrent),
             },
             "shared_boundary_bytes": self.shared_boundary_bytes,
         }
+
+
+def _shape(dims, layer, suffix, config):
+    if layer is None:
+        return (dims.d,) if suffix == "norm" else (dims.vocab, dims.d)
+    if not suffix.endswith(".weight_scale_inv"):
+        return dims.shape(layer, suffix)
+    # DeepSeek block FP8 stores a separate FP32 inverse scale per tile.
+    shape = dims.shape(layer, suffix.removesuffix("_scale_inv"))
+    block = config.get("quantization_config", {}).get("weight_block_size")
+    if not isinstance(block, list) or len(block) != len(shape):
+        raise ValueError("invalid weight_block_size")
+    return tuple((n - 1) // integer(b, "block size", 1) + 1 for n, b in zip(shape, block))
+
+
+def _tensor_bytes(shape, dtype):
+    if dtype in ("mxfp4", "mxfp8"):
+        # MX groups along the innermost axis: 32 packed values + one E8M0 scale.
+        width = shape[-1] if shape else 1
+        blocks = math.prod(shape[:-1]) * ((width + 31) // 32)
+        return blocks * (RATES[dtype] // 2)
+    return (math.prod(shape) * RATES[dtype] + 63) // 64
 
 
 def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16"):
@@ -158,50 +239,63 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
     config = mapping(read_json(config_path), "config")
     # HF exports unset optional fields as null. Required dimensions still
     # go through the same validation as missing keys.
+    if config.get("text_config") is not None:
+        config.update(mapping(config["text_config"], "text_config"))
     config = {name: value for name, value in config.items() if value is not None}
-    dims = _Dimensions(config)
+    options = mapping(config.get("pu_planner", {}), "pu_planner")
+    if options.keys() - {"layer_states", "boundary_bytes_per_token"}:
+        raise ValueError("unknown pu_planner field")
+    dims = _Dimensions(config, options)
     dtype = _dtype(config, weight_dtype)
     if kv_dtype not in KV_BYTES:
         raise ValueError("unsupported KV dtype")
-    weights, sizes, shapes = tensor_metadata(index_path)
+    weights, sizes, shapes, active, dtypes = tensor_metadata(index_path)
     if len(weights) < dims.layers:
         raise ValueError("index missing layers")
+    if any(value not in RATES for value in dtypes.values()):
+        raise ValueError("unsupported tensor dtype")
+    states = _states(options, dims, kv_dtype)
+    boundaries = options.get("boundary_bytes_per_token", 2 * dims.d)
+    if isinstance(boundaries, list):
+        if len(boundaries) != dims.layers + 1:
+            raise ValueError("expected one payload size per boundary")
+        boundaries = tuple(integer(b, "boundary_bytes_per_token", 1) for b in boundaries)
+    else:
+        boundaries = (integer(boundaries, "boundary_bytes_per_token", 1),) * (dims.layers + 1)
     layers = [0] * dims.layers
+    resident = [0] * dims.layers
     shared = dict.fromkeys(_SHARED.values(), 0)
     for name in weights:
-        match = _LAYER.fullmatch(name)
+        key = name.removeprefix("model.language_model.")
+        match = _LAYER.fullmatch(key)
         if match:
             layer, suffix = int(match[1]), match[2]
             if layer >= dims.layers:
                 raise ValueError("layer outside configured range")
         else:
-            boundary = _SHARED.get(name.removeprefix("model."))
-            if not boundary:
+            layer = None
+            suffix = _SHARED.get(key.removeprefix("model."))
+            if not suffix:
                 raise ValueError(f"unknown model boundary: {name}")
 
         if name in sizes:
             size = sizes[name]
         else:
-            inverse_scale = name.endswith(".weight_scale_inv")
-            rate = RATES["fp32" if inverse_scale else dtype]
-            if name in shapes:
-                count = shapes[name]
-            elif not match:
-                count = dims.d if boundary == "norm" else dims.d * dims.vocab
-            elif inverse_scale:
-                # DeepSeek block FP8 stores a separate FP32 inverse scale per tile.
-                shape = dims.shape(layer, suffix.removesuffix("_scale_inv"))
-                block = config.get("quantization_config", {}).get("weight_block_size", [128, 128])
-                if not isinstance(block, list) or len(block) != len(shape):
-                    raise ValueError("invalid weight_block_size")
-                count = math.prod((n - 1) // integer(b, "block size", 1) + 1 for n, b in zip(shape, block))
-            else:
-                count = math.prod(dims.shape(layer, suffix))
-            size = (count * rate + 63) // 64
-        if match:
+            shape = shapes[name] if name in shapes else _shape(dims, layer, suffix, config)
+            default = "fp32" if name.endswith(".weight_scale_inv") else dtype
+            size = _tensor_bytes(shape, dtypes.get(name, default))
+        if layer is not None:
+            if active.get(name, size) > size:
+                raise ValueError("active bytes exceed tensor storage")
             layers[layer] += size
+            resident[layer] += active.get(name, size)
         else:
-            shared[boundary] += size
+            if name in active:
+                raise ValueError("shared tensors must be fully resident")
+            shared[suffix] += size
     if not all(layers):
         raise ValueError("index missing layers")
-    return Model(dims.d, dtype, kv_dtype, tuple(layers), dims.kv_elements * KV_BYTES[kv_dtype], shared)
+    per_token = _uniform([s.kv_bytes_per_token for s in states])
+    return Model(dims.d, dtype, kv_dtype, tuple(layers), per_token, shared,
+                 layer_active_weight_bytes=tuple(resident), layer_states=states,
+                 boundary_bytes_per_token=boundaries, top_k=dims.top_k)

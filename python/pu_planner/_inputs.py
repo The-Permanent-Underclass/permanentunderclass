@@ -138,7 +138,13 @@ def tensor_metadata(index_path):
         return values
 
     sizes = {k: integer(v, "tensor_bytes", 1) for k, v in sidecar("tensor_bytes").items()}
-    shapes = {k: elements(v) for k, v in sidecar("tensor_shapes").items()}
+    shapes = sidecar("tensor_shapes")
+    for shape in shapes.values():
+        elements(shape)
+    active = {k: integer(v, "tensor_active_bytes") for k, v in sidecar("tensor_active_bytes").items()}
+    dtypes = sidecar("tensor_dtypes")
+    if not all(isinstance(v, str) for v in dtypes.values()):
+        raise ValueError("invalid tensor dtype")
     shards = {}
     for name, filename in weights.items():
         if not isinstance(filename, str):
@@ -152,4 +158,4 @@ def tensor_metadata(index_path):
                 if name not in header or sizes.get(name, header[name]) != header[name]:
                     raise ValueError("index disagrees with safetensors header")
                 sizes[name] = header[name]
-    return weights, sizes, shapes
+    return weights, sizes, shapes, active, dtypes

@@ -28,9 +28,12 @@ def _finite_time(value):
     return value
 
 
-def _hop(payload, uplink):
-    bandwidth = min(uplink, _CIRCUIT_MBPS, _GUARD_MBPS, _STREAM_WINDOW / _RTT / 1e6)
-    return _finite_time(_RTT / 2 + payload / (bandwidth * 1e6))
+def _link_bytes_per_second(uplink):
+    return min(uplink * 1e6, _CIRCUIT_MBPS * 1e6, _GUARD_MBPS * 1e6, _STREAM_WINDOW / _RTT)
+
+
+def _hop(payload, link):
+    return _finite_time(_RTT / 2 + payload / link)
 
 
 @dataclass(slots=True)
@@ -42,36 +45,40 @@ class _Path:
 
 
 class _Problem:
-    def __init__(self, model, batch, kv, remote, forbidden):
+    def __init__(self, model, summary, remote, forbidden):
         self.length = len(model.layer_weight_bytes)
         if any(type(c) is not int or not 0 < c < self.length for c in forbidden):
             raise ValueError("forbidden cuts must be internal layer boundaries")
         self.cuts = [c for c in range(self.length + 1) if c not in forbidden]
-        weights = list(model.layer_weight_bytes)
+        weights = list(summary["layer_active_weight_bytes"])
+        self.offloaded = list(accumulate((s - w for s, w in zip(model.layer_weight_bytes, weights)), initial=0))
         shared = model.shared_boundary_bytes
         weights[-1] += shared["norm"]
         if remote:
             weights[0] += shared["embed"]
             weights[-1] += shared["lm_head"]
         self.weights = list(accumulate(weights, initial=0))
-        self.kv = kv
+        self.kv = list(accumulate(summary["layer_kv_bytes"], initial=0))
+        self.recurrent = list(accumulate(summary["layer_recurrent_bytes"], initial=0))
+        self.memory = [w + k + r for w, k, r in zip(self.weights, self.kv, self.recurrent)]
         self.blocks = [self.required(a, b) for a, b in pairwise(self.cuts)]
-        self.payload = batch * model.hidden_size * 2
+        batch = summary["batch_size"]
+        self.payloads = [batch * n for n in summary["boundary_bytes_per_token"]]
         self.flops_per_byte = 2 * batch * 64 / RATES[model.weight_dtype]
 
     def required(self, start, end):
-        return self.weights[end] - self.weights[start] + (end - start) * self.kv
+        return self.memory[end] - self.memory[start]
 
     def timer(self, slot):
-        """Bind the class rates and hop once for all spans on this slot."""
+        """Bind class rates once; the outgoing payload depends on the cut."""
         bandwidth = slot.mem_bw_gbps * 1e9
         throughput = slot.compute_tflops * 1e12
-        hop = _hop(self.payload, slot.uplink_mbps)
+        link = _link_bytes_per_second(slot.uplink_mbps)
 
-        def seconds(weights, traffic):
+        def seconds(weights, traffic, end):
             read = traffic / bandwidth
             compute = weights * self.flops_per_byte / throughput
-            return _finite_time(max(read, compute) + hop)
+            return _finite_time(max(read, compute) + _hop(self.payloads[end], link))
 
         return seconds
 
@@ -129,7 +136,7 @@ def _ordered(problem, slots, targets=None):
                 # every slot. A skip is then free, even for a nonzero quota.
                 if target is None:
                     weights = problem.weights[end] - problem.weights[start]
-                    delta = seconds(weights, problem.required(start, end))
+                    delta = seconds(weights, problem.required(start, end), end)
                 else:
                     delta = abs(end - start - target) - target
                 cost = _finite_time(prev.cost + delta)
@@ -140,20 +147,16 @@ def _ordered(problem, slots, targets=None):
 
 
 def _largest_remainder(problem, fleet):
-    # Compute quotas on the entire histogram before dropping redundant zeroes.
+    # Keep the full denominator. Beyond the largest L slots every floor is
+    # zero, and among zero floors the remainders follow capacity order.
+    # Hence no omitted slot wins a layer. Ties retain histogram order.
     total = sum(s.available * n for s, n in fleet.items())
-    buckets = sorted(fleet, key=lambda s: -s.available)
-    quotas = {s: divmod(problem.length * s.available, total) for s in buckets}
-    left = problem.length - sum(quotas[s][0] * fleet[s] for s in buckets)
-    bonuses = {}
-    for s in sorted(buckets, key=lambda s: -quotas[s][1]):
-        bonuses[s] = min(fleet[s], left)
-        left -= bonuses[s]
-    slots, targets = [], []
-    for s in buckets:
-        for i in range(min(problem.length, fleet[s])):
-            slots.append(s)
-            targets.append(quotas[s][0] + (i < bonuses[s]))
+    slots = _top_slots(fleet, problem.length, key=lambda s: s.available)
+    quotas = [divmod(problem.length * s.available, total) for s in slots]
+    targets = [whole for whole, _ in quotas]
+    left = problem.length - sum(targets)
+    for i in nlargest(left, range(len(slots)), key=lambda i: quotas[i][1]):
+        targets[i] += 1
     return _ordered(problem, slots, targets)
 
 
@@ -171,7 +174,7 @@ def _equivalent_slots(problem, fleet):
     for slot, count in fleet.items():
         rank = bisect_right(demands, slot.available)
         if rank:
-            key = (rank, slot.mem_bw_gbps, slot.compute_tflops, _hop(problem.payload, slot.uplink_mbps))
+            key = (rank, slot.mem_bw_gbps, slot.compute_tflops, _link_bytes_per_second(slot.uplink_mbps))
             groups.setdefault(key, Counter())[slot] = count
     # Round planning capacity down to the largest span it can actually host.
     # This also coalesces residual inventories across performance classes in
@@ -198,7 +201,7 @@ def _shortlists(problem, fleet):
     timers = [(s.available, s, problem.timer(s)) for s in fleet]
     # Traffic always includes the weights. If every class is read-bound
     # even without KV and pays the same hop, bandwidth orders *all* spans.
-    by_bandwidth = (len({_hop(problem.payload, s.uplink_mbps) for s in fleet}) == 1
+    by_bandwidth = (len({_link_bytes_per_second(s.uplink_mbps) for s in fleet}) == 1
                     and all(problem.flops_per_byte * (s.mem_bw_gbps * 1e9) <= s.compute_tflops * 1e12
                             for s in fleet))
     if by_bandwidth:
@@ -210,9 +213,9 @@ def _shortlists(problem, fleet):
         for end in problem.ends(largest, i):
             demand = problem.required(start, end)
             weights = problem.weights[end] - problem.weights[start]
-            key = weights, demand
+            key = weights, demand, problem.payloads[end]
             if key not in rankings:
-                costs = ((seconds(weights, demand), s) for size, s, seconds in timers if size >= demand)
+                costs = ((seconds(weights, demand, end), s) for size, s, seconds in timers if size >= demand)
                 if by_bandwidth:
                     rankings[key] = list(islice(costs, limit))
                 else:
@@ -315,7 +318,7 @@ def _fit_cuts(problem, fleet, cuts):
     for i in sorted(range(len(demands)), key=demands.__getitem__, reverse=True):
         weights = problem.weights[cuts[i + 1]] - problem.weights[cuts[i]]
         slot = min((s for s in stock if s.available >= demands[i]),
-                   key=lambda s: timers[s](weights, demands[i]), default=None)
+                   key=lambda s: timers[s](weights, demands[i], cuts[i + 1]), default=None)
         if slot is None:
             return None
         order[i] = slot
@@ -332,7 +335,7 @@ def _repair(problem, fleet, path):
     # _fit_cuts still considers every class, including faster small slots.
     total = problem.required(0, problem.length)
     slots = _top_slots(fleet, len(problem.blocks),
-                       key=lambda s: (s.available, -problem.timer(s)(problem.weights[-1], total)))
+                       key=lambda s: (s.available, -problem.timer(s)(problem.weights[-1], total, problem.length)))
 
     # Try to preserve the timed DP's cuts even when it overdraws a class.
     cuts = []
@@ -389,8 +392,7 @@ def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
          forbidden_cuts=(), remote_boundary=False):
     """Return a JSON-ready stage plan or raise Infeasible. Never assign peers."""
     result = model.summary(ctx_len, batch_size)
-    kv = result["model_summary"]["kv_bytes_per_layer"]
-    problem = _Problem(model, batch_size, kv, remote_boundary, set(forbidden_cuts))
+    problem = _Problem(model, result["model_summary"], remote_boundary, set(forbidden_cuts))
     for slot in fleet:
         slot.validate_rates()
     fleet = {s: n for s, n in fleet.items() if s.available > 0}
@@ -414,16 +416,19 @@ def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
 
     stages = []
     # The client ingress is constant across paths. Each stage pays one egress.
-    seconds = _hop(problem.payload, _CIRCUIT_MBPS)
+    seconds = _hop(problem.payloads[0], _link_bytes_per_second(_CIRCUIT_MBPS))
     while path.previous:
         start, end, slot = path.previous.end, path.end, path.slot
         weights = problem.weights[end] - problem.weights[start]
-        cache = (end - start) * kv
-        required = weights + cache
-        seconds += problem.timer(slot)(weights, required)
+        cache = problem.kv[end] - problem.kv[start]
+        recurrent = problem.recurrent[end] - problem.recurrent[start]
+        required = problem.required(start, end)
+        seconds += problem.timer(slot)(weights, required, end)
         stages.append({
             "class_name": slot.class_name, "layer_start": start, "layer_end": end,
-            "weight_bytes": weights, "kv_bytes": cache, "workspace_bytes": slot.workspace_bytes,
+            "storage_bytes": weights + problem.offloaded[end] - problem.offloaded[start],
+            "weight_bytes": weights, "kv_bytes": cache, "recurrent_bytes": recurrent,
+            "output_bytes": problem.payloads[end], "workspace_bytes": slot.workspace_bytes,
             "pending_bytes": slot.pending_bytes, "total_required_bytes": required,
             "available_bytes": slot.available, "headroom_bytes": slot.available - required,
         })
