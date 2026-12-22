@@ -68,20 +68,38 @@ impl Assignment {
     }
 
     pub fn prepare(args: &DonorArgs, model: &Model) -> Fallible<Self> {
-        let root = args.scratch_root.canonicalize()?;
+        Self::prepare_span(
+            model,
+            args.stage_range,
+            &args.common.worker_python,
+            &args.scratch_root,
+            args.max_rss_bytes,
+            args.max_wall_ms,
+        )
+    }
+
+    pub(crate) fn prepare_span(
+        model: &Model,
+        range: LayerRange,
+        interpreter: &Path,
+        scratch: &Path,
+        max_rss_bytes: u64,
+        max_wall_ms: u64,
+    ) -> Fallible<Self> {
+        let root = scratch.canonicalize()?;
         let dir = tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir_in(root)?;
         let weights = dir.path().join("weights");
         fs::create_dir(&weights)?;
-        let stage = span::prepare(model, &weights, args.stage_range)?;
+        let stage = span::prepare(model, &weights, range)?;
         let code = dir.path().join("runtime");
         fs::create_dir(&code)?;
         package(&code)?;
         fs::write(code.join("worker.py"), include_str!("../python/worker.py"))?;
         // Resolve only the trusted local interpreter and venv. No worker code
         // or weight loading executes outside pu-sandbox.
-        let python = Command::new(&args.common.worker_python)
+        let python = Command::new(interpreter)
             .args([
                 "-IB",
                 "-c",
@@ -102,8 +120,8 @@ impl Assignment {
         });
         config.ro_shard_dirs.push(weights);
         config.allowed_opcodes = OPS.with(Opcode::Hello);
-        config.max_rss_bytes = args.max_rss_bytes;
-        config.max_wall_ms = args.max_wall_ms;
+        config.max_rss_bytes = max_rss_bytes;
+        config.max_wall_ms = max_wall_ms;
         Ok(Self {
             stage,
             config,
@@ -203,6 +221,38 @@ pub(crate) fn anchor(previous: [u8; 32], meta: SessionMeta) -> [u8; 32] {
             end: start + 1,
         },
     )
+}
+
+// A span retains one activation at a time. Local replay and donor execution
+// feed each layer their own preceding output, never the other party's cut.
+pub(crate) struct Row {
+    meta: SessionMeta,
+    hidden: Vec<u8>,
+}
+
+impl Row {
+    pub fn new(meta: SessionMeta, input: &Cut) -> Self {
+        Self {
+            meta,
+            hidden: input.hidden_states.data.clone(),
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        worker: &mut SandboxedWorker,
+        model: &Model,
+        anchor: &mut [u8; 32],
+    ) -> Fallible<(SessionMeta, Cut)> {
+        let meta = self.meta;
+        let mut input = crate::model::row(&self.hidden, meta.seq_pos, model.width);
+        input.kv_anchor = *anchor;
+        let output = forward(worker, model, meta, input)?;
+        *anchor = output.kv_anchor;
+        self.hidden.clone_from(&output.hidden_states.data);
+        self.meta.stage_id = meta.stage_id.checked_add(1).ok_or("layer")?;
+        Ok((meta, output))
+    }
 }
 
 pub(crate) fn forward(

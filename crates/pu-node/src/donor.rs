@@ -262,18 +262,10 @@ impl Session<'_> {
             {
                 return Err("cut".into());
             }
-            let mut row = cut.hidden_states.data.clone();
+            let mut row = worker::Row::new(m, cut);
             drop(request);
-            for (id, anchor) in (range.start..range.end).zip(&mut anchors) {
-                let meta = SessionMeta {
-                    stage_id: id.try_into()?,
-                    ..m
-                };
-                let mut input = model::row(&row, pos, self.model.width);
-                input.kv_anchor = *anchor;
-                let cut = worker::forward(worker, self.model, meta, input)?;
-                *anchor = cut.kv_anchor;
-                row = cut.hidden_states.data.clone();
+            for anchor in &mut anchors {
+                let (meta, cut) = row.step(worker, self.model, anchor)?;
                 let reply = if verify {
                     Frame::VerifyResp { meta, cut }
                 } else {

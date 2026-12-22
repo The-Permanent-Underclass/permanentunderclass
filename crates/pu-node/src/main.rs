@@ -6,10 +6,21 @@ use pu_net::LoopbackProxyAddr;
 use pu_shards::LayerRange;
 use std::{path::PathBuf, process::ExitCode};
 
+#[allow(dead_code)]
+mod admission {
+    // Preserve pu-client's capacity and identity checks for both verifier
+    // placements. Only the Tor variant can reach the network dialer.
+    mod pu_net {
+        pub use crate::replay::Endpoint as OnionV3Addr;
+        pub use ::pu_net::PeerId;
+    }
+    include!("../../pu-client/src/model.rs");
+}
 mod client;
 mod donor;
 mod model;
 mod pilot;
+mod replay;
 #[cfg(test)]
 mod tests;
 mod verify;

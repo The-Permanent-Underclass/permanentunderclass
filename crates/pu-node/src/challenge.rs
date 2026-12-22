@@ -25,6 +25,7 @@ impl Route {
             StreamRole::Audit,
             assignment(state, pool.layers.start, SCOPE),
         )?;
+        witness.stream.span = pool.layers.len();
         let limit = model.manifest().max_tokens;
         let result = (|| {
             witness.reserve(limit, self.admission_timeout())?;

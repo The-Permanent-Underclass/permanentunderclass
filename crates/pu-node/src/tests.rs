@@ -2,7 +2,7 @@ use super::*;
 use pu_proto::{DType, SessionMeta, TensorCut};
 use pu_verify::{ArithmeticClass, VendorId, WeightQuant};
 
-fn meta() -> SessionMeta {
+pub(crate) fn meta() -> SessionMeta {
     SessionMeta {
         session_nonce: [3; 16],
         attempt_id: 99,
@@ -12,7 +12,7 @@ fn meta() -> SessionMeta {
         deadline_ms: u64::MAX,
     }
 }
-fn class() -> ArithmeticClass {
+pub(crate) fn class() -> ArithmeticClass {
     ArithmeticClass {
         backend_vendor: VendorId::CpuRef,
         dtype: DType::FP32,
@@ -60,7 +60,10 @@ fn selected_projection_failure_identifies_only_the_sender() {
     // Neither a bad assignment nor a missing calibration justifies a ban.
     let mut incompatible = bad;
     incompatible.arith_class.kernel_abi_version += 1;
-    for result in [spot.accepts(0, &good, &good), spot.compare(&good, &incompatible)] {
+    for result in [
+        spot.accepts(0, &good, &good),
+        spot.compare(&good, &incompatible),
+    ] {
         assert!(matches!(Fault::from(result.unwrap_err()), Fault::Local(_)));
     }
 }

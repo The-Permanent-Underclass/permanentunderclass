@@ -20,7 +20,9 @@ use std::{
 const NODE: &str = env!("CARGO_BIN_EXE_pu-node");
 const PROMPT: &str = "17,83,152";
 const KEY: &str = "KEY_CANARY_829291";
-const DONORS: [&str; 6] = ["CANARY0", "CANARY1", "CANARY2", "CANARY3", "CANARY4", "CANARY5"];
+const DONORS: [&str; 6] = [
+    "CANARY0", "CANARY1", "CANARY2", "CANARY3", "CANARY4", "CANARY5",
+];
 
 // Printable synthetic seeds, distinct from the filename canary. NodeIdentity
 // still creates and loads the real 0600 Ed25519 keys used for mutual TLS.
@@ -216,7 +218,14 @@ fn reaped(pid: Pid) {
 
 // Drive the real client at its post-fsync barrier. The observer pipe contains
 // only cursors, output IDs and errors relative to the independent HF oracle.
-fn measured(root: &Path, port: u16, reference: &Value, hosts: &mut [Child], trial: &str) {
+fn measured(
+    root: &Path,
+    port: u16,
+    reference: &Value,
+    hosts: &mut [Child],
+    trial: &str,
+    cold_witness: bool,
+) {
     let mut c = if trial == "hard-crash" {
         let mut cmd = base(root, port);
         cmd.args(["--prompt-file", "input.txt"]);
@@ -261,6 +270,19 @@ fn measured(root: &Path, port: u16, reference: &Value, hosts: &mut [Child], tria
             } else if trial == "corruption" {
                 // Hold witness admission beyond the row deadline. Then force
                 // a *cold* upstream LoadStage to exceed it even on fast CPUs.
+                if cold_witness {
+                    let start = Instant::now();
+                    while procfs::worker(&hosts[2]).is_err() {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(10),
+                            "no witness replay"
+                        );
+                        sleep(Duration::from_millis(5));
+                    }
+                    let witness = worker(&hosts[2], "cold witness");
+                    kill_process(witness, Signal::STOP).unwrap();
+                    paused_witness = Some(witness);
+                }
                 sleep(Duration::from_millis(1500));
                 let witness = paused_witness.take().unwrap();
                 assert_eq!(worker(&hosts[2], "witness resume"), witness);
@@ -306,9 +328,13 @@ fn measured(root: &Path, port: u16, reference: &Value, hosts: &mut [Child], tria
                 "silent-outage" => kill_process(pid, Signal::STOP).unwrap(),
                 "corruption" => {
                     prior = Some(worker(&hosts[0], "pre-dispute upstream"));
-                    let witness = worker(&hosts[2], "pause witness");
-                    kill_process(witness, Signal::STOP).unwrap();
-                    paused_witness = Some(witness);
+                    if cold_witness {
+                        assert!(children(&hosts[2], "standby before dispute").is_empty());
+                    } else {
+                        let witness = worker(&hosts[2], "pause witness");
+                        kill_process(witness, Signal::STOP).unwrap();
+                        paused_witness = Some(witness);
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -541,7 +567,10 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     assert!(bad.stdout.is_empty());
     bytes[0] ^= 1;
     fs::write(file, &bytes).unwrap();
-    for (i, span) in ["0-1", "1-4", "1-4", "0-1", "1-4", "0-1"].into_iter().enumerate() {
+    for (i, span) in ["0-1", "1-4", "1-4", "0-1", "1-4", "0-1"]
+        .into_iter()
+        .enumerate()
+    {
         let key = DONORS[i];
         let (id, child) = spawn(key, span);
         let path = format!("{key}.json");
@@ -574,9 +603,9 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     let trap = proxy::local();
     trap.set_nonblocking(true).unwrap();
     let mut incomplete = vec![
-        json!({"primary":d[1],"standbys":[d[2]]}),
-        json!({"primary":d[1],"standbys":[d[2],d[4]]}),
-        json!({"primary":d[1],"checker":d[4],"standbys":[]}),
+        json!({"primary":d[1]}),
+        json!({"primary":d[1],"standbys":[d[2],d[2]]}),
+        json!({"primary":d[1],"checker":d[1],"standbys":[]}),
         json!({"primary":d[1],"checker":d[4],"verifier":d[2],"standbys":[d[2]]}),
         json!({"primary":d[1],"verifier":d[2],"standbys":[d[2]]}),
     ];
@@ -649,15 +678,47 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
             std::io::ErrorKind::WouldBlock
         );
     }
+    // Both forms of local replay leave every standby idle. A corrupt local
+    // span must stop admission before any socket or journal, not fall back
+    // to an unchecked primary or repurpose a named replacement.
+    let local = json!({"stages":[
+        {"primary":d[0],"checker":null,"standbys":[]},
+        {"primary":d[1],"standbys":[d[2],d[4]]}
+    ]});
+    fs::write(root.join("route.json"), local.to_string()).unwrap();
+    let file = root.join("store/shards/layers_0000_0001.safetensors");
+    bytes[0] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    let mut cmd = client(root, trap.local_addr().unwrap().port());
+    cmd.arg("--acknowledge-tier0-warning");
+    let refusal = guarded(cmd);
+    assert_eq!(refusal.status.code(), Some(1));
+    assert!(refusal.stdout.is_empty());
+    clean(&refusal.stderr);
+    assert!(!root.join("commit").exists());
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    bytes[0] ^= 1;
+    fs::write(file, &bytes).unwrap();
     let probes = projection::Peers::register(&mut proxy, &identity);
     proxy.run();
+    measured(root, port, &reference, &mut hosts.0, "control", false);
+    fs::write(root.join("route.json"), plan.to_string()).unwrap();
     for trial in ["control", "corruption"] {
-        measured(root, port, &reference, &mut hosts.0, trial);
+        measured(root, port, &reference, &mut hosts.0, trial, false);
     }
+    // Rebuild the upstream local checker even when a downstream pair
+    // needs a fresh third-party witness for dispute resolution.
+    let mut mixed = plan.clone();
+    mixed["stages"][0] = local["stages"][0].clone();
+    fs::write(root.join("route.json"), mixed.to_string()).unwrap();
+    measured(root, port, &reference, &mut hosts.0, "corruption", true);
     probes.exercise(root, port, &plan, &expected);
     fs::write(root.join("route.json"), plan.to_string()).unwrap();
     for trial in ["silent-outage", "hard-crash"] {
-        measured(root, port, &reference, &mut hosts.0, trial);
+        measured(root, port, &reference, &mut hosts.0, trial, false);
     }
     let output = client(root, port)
         .args(["--acknowledge-tier0-warning", "--resume-from", "5"])
@@ -696,7 +757,9 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         // Stage 0 advances on each attempt and on upstream dispute replay.
         // Each projection trial adds two attempts, one session each on the
         // excluded peer and replacement, and no third-party dispute.
-        let accepted = [12, 4, 6, 12, 11, 0][index];
+        // Local control adds [1,1,0,0,0,0], mixed dispute [3,1,2,0,2,0],
+        // and the last-layer bit flip with local replay [2,1,1,2,0,0].
+        let accepted = [18, 7, 9, 14, 13, 0][index];
         if index == 5 {
             assert!(events.is_empty(), "unused standby received traffic");
         }

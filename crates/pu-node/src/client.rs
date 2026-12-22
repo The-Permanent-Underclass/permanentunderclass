@@ -4,6 +4,7 @@ use crate::{
     model::{self, Model},
     pilot::Measurement,
     random,
+    replay::{self, Endpoint},
     route::{audit::Audit, Fault, Route},
     verify::Policy,
     Boundary, Client, ClientError, CommitJournal, Donor, Fallible, LocalModel, Manifest, Result,
@@ -19,6 +20,8 @@ use serde::Deserialize;
 use std::{
     cell::RefCell,
     io::{self, Write},
+    path::Path,
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -34,7 +37,7 @@ struct Stage {
     primary: PeerDescriptor,
     // Never infer a live verification assignment from the replacement list.
     #[serde(alias = "verifier")]
-    checker: PeerDescriptor,
+    checker: Option<PeerDescriptor>,
     standbys: Vec<PeerDescriptor>,
 }
 
@@ -42,8 +45,8 @@ impl RoutePlan {
     // Reject non-onion input before starting even the local interpreter.
     fn check_addresses(&self) -> Fallible<()> {
         for stage in &self.stages {
-            for peer in [&stage.primary, &stage.checker]
-                .into_iter()
+            for peer in std::iter::once(&stage.primary)
+                .chain(&stage.checker)
                 .chain(&stage.standbys)
             {
                 peer.onion.parse::<OnionV3Addr>()?;
@@ -54,9 +57,11 @@ impl RoutePlan {
 
     fn admit(
         self,
-        model: &Model,
+        model: &Rc<Model>,
         client: PeerId,
         cpu: model::CpuProfile,
+        python: &Path,
+        limit: u32,
     ) -> Fallible<Vec<StagePool>> {
         let mut pools = Vec::new();
         let mut start = 0;
@@ -82,7 +87,7 @@ impl RoutePlan {
                     return Err("ARITH_CLASS_MISMATCH".into());
                 }
                 let donor = Donor {
-                    address,
+                    address: Endpoint::Tor(address),
                     class,
                     storage_bytes,
                     available_memory: d.max_rss_bytes,
@@ -92,14 +97,24 @@ impl RoutePlan {
                 }
                 Ok(donor)
             };
-            if s.standbys.is_empty() {
-                return Err(ClientError::StandbysExhausted.into());
-            }
+            let primary = pin(s.primary)?;
+            let standbys = s.standbys.into_iter().map(pin).collect::<Fallible<_>>()?;
+            let verifier = match s.checker {
+                Some(peer) => pin(peer)?,
+                None => Donor {
+                    address: Endpoint::Local(Box::new(replay::Checker::prepare(
+                        model, cpu, r, python, limit,
+                    )?)),
+                    class,
+                    storage_bytes,
+                    available_memory: replay::RSS_BYTES,
+                },
+            };
             pools.push(StagePool {
                 layers: r.start.try_into()?..r.end.try_into()?,
-                primary: pin(s.primary)?,
-                verifier: pin(s.checker)?,
-                standbys: s.standbys.into_iter().map(pin).collect::<Fallible<_>>()?,
+                primary,
+                verifier,
+                standbys,
             });
             start = r.end;
         }
@@ -221,6 +236,19 @@ struct Driver<'a> {
 }
 
 impl Driver<'_> {
+    // pu-client attributes stream errors to the endpoint. A failed local
+    // sandbox is never evidence for a peer ban, including during a dispute.
+    fn classify(&self, fault: Fault) -> Fault {
+        if let Fault::Peer(id) = fault {
+            if self.pools.iter().any(|pool| {
+                matches!(pool.verifier.address, Endpoint::Local(_)) && pool.verifier.peer_id() == id
+            }) {
+                return Fault::Local(ClientError::LocalModel);
+            }
+        }
+        fault
+    }
+
     fn exclude(&mut self, state: &Snapshot) -> Result<()> {
         for pool in &mut self.pools {
             pool.replace_banned(&state.banned_peers)?;
@@ -282,7 +310,7 @@ impl Driver<'_> {
             self.route.cancel_all();
             let fault = match outcome {
                 Ok(()) => return Ok(()),
-                Err(e) => e,
+                Err(e) => self.classify(e),
             };
             self.audit
                 .measurement
@@ -292,12 +320,13 @@ impl Driver<'_> {
                 Fault::Dispute(dispute) => loop {
                     // An independent witness must identify the outlier. A checker
                     // disagreement alone is not evidence against the primary.
-                    match self.route.adjudicate(
+                    let verdict = self.route.adjudicate(
                         &self.pools,
                         journal.snapshot(),
                         &self.local,
                         &dispute,
-                    ) {
+                    );
+                    match verdict.map_err(|e| self.classify(e)) {
                         Ok(id) => break id,
                         Err(Fault::Peer(id)) => {
                             journal.rotate(Some(id))?;
@@ -361,7 +390,7 @@ fn journal(args: &Client, local: &Local<'_>) -> Fallible<Option<CommitJournal>> 
 
 pub fn run(args: Client) -> Fallible<()> {
     let plan: RoutePlan = serde_json::from_slice(&model::bounded(&args.route_plan, 1 << 20)?)?;
-    let model = Model::load(&args.common)?;
+    let model = Rc::new(Model::load(&args.common)?);
     let identity = NodeIdentity::load(&args.common.identity_key)?;
     plan.check_addresses()?;
     let policy = Policy::new(
@@ -370,8 +399,14 @@ pub fn run(args: Client) -> Fallible<()> {
         plan.stages.len().try_into()?,
     )?;
     let (boundary, cpu) = model::Boundary::start(&args, &model)?;
-    let pools = plan.admit(&model, identity.peer_id(), cpu)?;
     let local = Local::load(&args, &model, boundary)?;
+    let pools = plan.admit(
+        &model,
+        identity.peer_id(),
+        cpu,
+        &args.common.worker_python,
+        local.layout.max_tokens,
+    )?;
     local.layout.validate(&pools)?;
     let measurement = Measurement::new(args.pilot_trial, &local.prompt, &model)?;
     let Some(mut journal) = journal(&args, &local)? else {

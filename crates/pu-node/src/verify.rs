@@ -28,7 +28,8 @@ impl From<VerifyError> for CheckError {
 // tensor, never a reconstruction from a block codec.
 fn sketch(evidence: &StepEvidence) -> Check<JlSketch> {
     let meta = evidence.meta;
-    let values: Vec<_> = evidence.cut
+    let values: Vec<_> = evidence
+        .cut
         .hidden_states
         .data
         .as_chunks::<4>()
@@ -196,7 +197,11 @@ impl Policy {
         let clean_alarm = !self.compare(a, b)?;
         let detection = match fault {
             // A synthetic probe must never be evidence against a real peer.
-            Some(cut) => Some(!self.compare(&StepEvidence { cut, ..*a }, b).map_err(|_| CheckError::Local)?),
+            Some(cut) => Some(
+                !self
+                    .compare(&StepEvidence { cut, ..*a }, b)
+                    .map_err(|_| CheckError::Local)?,
+            ),
             None => None,
         };
         Ok(Probe {

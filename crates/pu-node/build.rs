@@ -51,7 +51,6 @@ fn main() {
         fs::create_dir_all(out.join(dir)).unwrap();
     }
     for (src, dst) in [
-        ("model.rs", "admission.rs"),
         ("journal.rs", "journal/mod.rs"),
         ("journal/tests.rs", "journal/tests.rs"),
     ] {
@@ -74,7 +73,6 @@ fn main() {
         out.join("bindings.rs"),
         r#"
         #[allow(dead_code)] #[path="mod.rs"] mod pu_supervisor;
-        #[allow(dead_code)] #[path="admission.rs"] mod admission;
         #[path="journal/mod.rs"] mod journal;
         #[allow(dead_code)] #[path="route/mod.rs"] mod route;
     "#,
