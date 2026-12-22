@@ -132,7 +132,12 @@ pub(crate) struct Local<'a> {
     prompt: Vec<u32>,
 }
 impl<'a> Local<'a> {
-    fn load(args: &Client, model: &'a Model, boundary: model::Boundary) -> Fallible<Self> {
+    fn load(
+        args: &Client,
+        model: &'a Model,
+        boundary: model::Boundary,
+        cpu: model::CpuProfile,
+    ) -> Fallible<Self> {
         let file = args
             .prompt_file
             .as_ref()
@@ -154,6 +159,13 @@ impl<'a> Local<'a> {
             .checked_add(args.max_new_tokens)
             .filter(|&limit| limit <= context)
             .ok_or(ClientError::ContextLimit)?;
+        local.layout.model_id_hash = model.journal_id(
+            cpu,
+            &local.boundary.borrow(),
+            args.verify_mode,
+            args.spot_prob,
+            local.layout.max_tokens,
+        );
         Ok(local)
     }
     pub(crate) fn layout(model: &Model, max_tokens: u32) -> Fallible<Manifest> {
@@ -373,8 +385,10 @@ fn journal(args: &Client, local: &Local<'_>) -> Fallible<Option<CommitJournal>> 
     let mut j = CommitJournal::recover(&args.journal)?;
     let s = j.snapshot();
     let ids = s.generated_tokens();
-    if s.model_id_hash != m.model_id_hash
-        || s.kv_anchors.len() != m.layers.len()
+    if s.model_id_hash != m.model_id_hash {
+        return Err("journal".into());
+    }
+    if s.kv_anchors.len() != m.layers.len()
         || !s.committed_prefix.starts_with(&local.prompt)
         || s.committed_prefix.len() != local.prompt.len() + ids.len()
         || s.committed_prefix.len() > m.max_tokens as usize
@@ -404,7 +418,7 @@ pub fn run(args: Client) -> Fallible<()> {
         plan.stages.len().try_into()?,
     )?;
     let (boundary, cpu) = model::Boundary::start(&args, &model)?;
-    let local = Local::load(&args, &model, boundary)?;
+    let local = Local::load(&args, &model, boundary, cpu)?;
     let pools = plan.admit(
         &model,
         identity.peer_id(),

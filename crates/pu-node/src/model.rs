@@ -113,6 +113,29 @@ impl Model {
             .ok_or("kv")?;
         Ok((shape, bytes.max(m.kv_bytes_per_token_per_layer)))
     }
+    pub fn journal_id(
+        &self,
+        cpu: CpuProfile,
+        boundary: &Boundary,
+        mode: crate::Mode,
+        spot_prob: f64,
+        max_tokens: u32,
+    ) -> [u8; 32] {
+        // Transport pins keep using self.digest. Local resume binds every
+        // deterministic input to the continuation, never replaceable peers.
+        let range = LayerRange {
+            start: 0,
+            end: self.manifest.num_layers,
+        };
+        journal_id_hash(
+            &self.digest,
+            &cpu.class_id(self.class(range, cpu)),
+            boundary.fingerprint(),
+            matches!(mode, crate::Mode::Spot),
+            spot_prob,
+            max_tokens,
+        )
+    }
     pub fn top_k(&self, id: u32) -> u32 {
         if self.manifest.per_layer_stats[id as usize].is_moe {
             self.manifest.num_experts_per_tok
@@ -147,6 +170,24 @@ impl Model {
     }
 }
 
+fn journal_id_hash(
+    model: &[u8; 32],
+    arithmetic: &str,
+    boundary: blake3::Hash,
+    spot: bool,
+    spot_prob: f64,
+    max_tokens: u32,
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("pu-node journal compatibility v1");
+    hash.update(model);
+    hash.update(arithmetic.as_bytes());
+    hash.update(boundary.as_bytes());
+    hash.update(&[u8::from(spot)]);
+    hash.update(&spot_prob.to_bits().to_le_bytes());
+    hash.update(&max_tokens.to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
 pub fn row(bytes: &[u8], position: u32, width: u32) -> Cut {
     activation(
         TensorCut {
@@ -174,13 +215,16 @@ pub fn activation(hidden_states: TensorCut, position: u32) -> Cut {
     }
 }
 
+const BOUNDARY: &str = include_str!("../python/boundary.py");
+
 pub struct Boundary {
     child: Child,
     _dir: tempfile::TempDir,
     width: u32,
     vocab: u32,
-    text: bool,
+    tokenizer_digest: Option<blake3::Hash>,
     pub context: u32,
+    eps: f64,
 }
 impl Drop for Boundary {
     fn drop(&mut self) {
@@ -210,10 +254,15 @@ impl Boundary {
             && CheckedDir::open_existing(&model.store)?
                 .exists_no_follow("tokenizer.json")?
                 .is_some();
-        if text {
+        // Bind the exact bytes loaded by the interpreter, never a second
+        // read of the source path. CSV files and inline IDs use no tokenizer.
+        let tokenizer_digest = if text {
             let data = bounded(&model.store.join("tokenizer.json"), 128 << 20)?;
             File::create_new(&tokenizer)?.write_all(&data)?;
-        }
+            Some(blake3::hash(&data))
+        } else {
+            None
+        };
         let vocab = model.manifest.vocab_size;
         let width = model.width;
         let cfg = json!({
@@ -222,7 +271,7 @@ impl Boundary {
             "tokenizer": text.then_some(tokenizer),
         });
         let child = Command::new(&args.common.worker_python)
-            .args(["-IB", "-c", include_str!("../python/boundary.py")])
+            .args(["-IB", "-c", BOUNDARY])
             .arg(runtime)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -233,8 +282,9 @@ impl Boundary {
             _dir: dir,
             width,
             vocab,
-            text,
+            tokenizer_digest,
             context,
+            eps,
         };
         let input = this.child.stdin.as_mut().ok_or("pipe")?;
         writeln!(input, "{cfg}")?;
@@ -244,11 +294,22 @@ impl Boundary {
         let cpu = CpuProfile(this.read(16)?.try_into().map_err(|_| "profile")?);
         Ok((this, cpu))
     }
+    pub fn fingerprint(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new_derive_key("pu-node client boundary v1");
+        hash.update(blake3::hash(BOUNDARY.as_bytes()).as_bytes())
+            .update(&self.context.to_le_bytes())
+            .update(&self.eps.to_le_bytes());
+        match self.tokenizer_digest {
+            Some(digest) => hash.update(b"tokenizer").update(digest.as_bytes()),
+            None => hash.update(b"ids"),
+        };
+        hash.finalize()
+    }
     pub fn tokenize(&mut self, prompt: &str) -> Fallible<Vec<u32>> {
         if prompt.len() > 1 << 20 {
             return Err("prompt".into());
         }
-        let ids: Vec<u32> = if self.text {
+        let ids: Vec<u32> = if self.tokenizer_digest.is_some() {
             self.send(b'T', &(prompt.len() as u32).to_le_bytes())?;
             self.child
                 .stdin
@@ -314,5 +375,38 @@ impl Boundary {
             .copied()
             .map(f32::from_le_bytes)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::journal_id_hash;
+
+    #[test]
+    fn journal_compatibility_binds_versioned_runtime_profile() {
+        let boundary = blake3::hash(b"boundary");
+        let base = journal_id_hash(&[1; 32], "arithmetic-a", boundary, false, 0.1, 11);
+        assert_eq!(
+            base,
+            journal_id_hash(&[1; 32], "arithmetic-a", boundary, false, 0.1, 11)
+        );
+        assert_ne!(base, [1; 32]);
+        for changed in [
+            journal_id_hash(&[2; 32], "arithmetic-a", boundary, false, 0.1, 11),
+            journal_id_hash(&[1; 32], "arithmetic-b", boundary, false, 0.1, 11),
+            journal_id_hash(
+                &[1; 32],
+                "arithmetic-a",
+                blake3::hash(b"other-boundary"),
+                false,
+                0.1,
+                11,
+            ),
+            journal_id_hash(&[1; 32], "arithmetic-a", boundary, true, 0.1, 11),
+            journal_id_hash(&[1; 32], "arithmetic-a", boundary, false, 0.2, 11),
+            journal_id_hash(&[1; 32], "arithmetic-a", boundary, false, 0.1, 12),
+        ] {
+            assert_ne!(base, changed);
+        }
     }
 }

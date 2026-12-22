@@ -4,6 +4,8 @@
 include!(concat!(env!("OUT_DIR"), "/test_proxy.rs"));
 #[path = "support/projection.rs"]
 mod projection;
+#[path = "support/recovery.rs"]
+mod recovery;
 use pu_net::NodeIdentity;
 use rustix::process::{kill_process, set_child_subreaper, waitpid, Pid, Signal, WaitOptions};
 use serde_json::{json, Value};
@@ -720,8 +722,14 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     for trial in ["silent-outage", "hard-crash"] {
         measured(root, port, &reference, &mut hosts.0, trial, false);
     }
-    let output = client(root, port)
-        .args(["--acknowledge-tier0-warning", "--resume-from", "5"])
+    let output = base(root, port)
+        .args([
+            "--prompt-file",
+            "input.txt",
+            "--acknowledge-tier0-warning",
+            "--resume-from",
+            "5",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success());
