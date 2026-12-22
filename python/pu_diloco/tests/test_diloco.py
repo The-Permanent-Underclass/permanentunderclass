@@ -3585,6 +3585,16 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                         1e-2,
                         model_config=cfg,
                     )
+                # Also rejects before config resolution when parent_state has no config metadata
+                with self.assertRaises(ResourceLimitError):
+                    audit_worker_update(
+                        huge_batch_spec,
+                        {},
+                        corpus.chunks[0].data,
+                        1,
+                        b"",
+                        1e-2,
+                    )
                 with self.assertRaises(ResourceLimitError):
                     agg.evaluate_validation_gate(
                         parent_weights=parent_weights,
@@ -3592,10 +3602,21 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                         eval_bytes=corpus.eval_bytes,
                         round_spec=huge_batch_spec,
                     )
+                # Eval shard byte cap rejected before constructing evaluation models
+                tiny_shard_limits = ExecutionLimits(max_shard_bytes=128)
+                normal_spec = self._make_spec(genesis_digest, corpus, list(workers))
+                with self.assertRaises(ResourceLimitError):
+                    ByzantineResilientAggregator(
+                        store, cfg, corpus=corpus, execution_limits=tiny_shard_limits
+                    ).evaluate_validation_gate(
+                        parent_weights=parent_weights,
+                        candidate_weights=parent_weights,
+                        eval_bytes=corpus.eval_bytes,
+                        round_spec=normal_spec,
+                    )
 
                 # 2. Attention memory cap (small batch/seq that still exceeds tight attention limit)
                 tight_attn_limits = ExecutionLimits(max_attention_bytes=1024)
-                normal_spec = self._make_spec(genesis_digest, corpus, list(workers))
                 with self.assertRaises(ResourceLimitError):
                     ByzantineResilientAggregator(
                         store, cfg, corpus=corpus, execution_limits=tight_attn_limits
@@ -3625,7 +3646,7 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                 with self.assertRaises(ResourceLimitError):
                     worker.compute_round_update(huge_h_spec)
 
-            # 4. Wall-clock step budget enforced inside run_local_inner_steps
+            # 4. Wall-clock step budget enforced inside run_local_inner_steps and evaluate_loss
             ticks = iter([0.0, 0.5, 5.0])
             tight_time = ExecutionLimits(max_wall_time_s=1.0)
             with mock.patch("pu_diloco.worker.time.monotonic", side_effect=lambda: next(ticks)):
@@ -3640,6 +3661,25 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                             worker_ids=workers,
                         )["a"],
                         worker_seed=1,
+                        execution_limits=tight_time,
+                    )
+            eval_model = create_model(cfg, seed=7)
+            with self.assertRaises(ResourceLimitError):
+                evaluate_loss(
+                    eval_model,
+                    corpus.eval_bytes,
+                    seq_len=64,
+                    batch_size=4,
+                    execution_limits=ExecutionLimits(max_shard_bytes=128),
+                )
+            eval_ticks = iter([0.0, 5.0])
+            with mock.patch("pu_diloco.model.time.monotonic", side_effect=lambda: next(eval_ticks)):
+                with self.assertRaises(ResourceLimitError):
+                    evaluate_loss(
+                        eval_model,
+                        corpus.eval_bytes,
+                        seq_len=64,
+                        batch_size=4,
                         execution_limits=tight_time,
                     )
 

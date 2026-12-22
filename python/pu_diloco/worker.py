@@ -71,6 +71,7 @@ def run_local_inner_steps(
         n_heads=model_config.n_heads,
         vocab_size=model_config.vocab_size,
         max_model_seq_len=model_config.max_seq_len,
+        n_layers=model_config.n_layers,
         limits=limits,
         shard_len_bytes=len(shard_bytes),
     )
@@ -215,6 +216,7 @@ class DiLoCoWorker:
             n_heads=model_config.n_heads,
             vocab_size=model_config.vocab_size,
             max_model_seq_len=model_config.max_seq_len,
+            n_layers=model_config.n_layers,
             limits=self.execution_limits,
             shard_len_bytes=len(assignment.slice_bytes),
         )

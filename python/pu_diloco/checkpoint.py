@@ -267,7 +267,8 @@ def lookup_verified_checkpoint_config(
     if set(parent_state.keys()) != set(expected_shapes.keys()):
         return None
     for name, exp_shape in expected_shapes.items():
-        if tuple(int(d) for d in parent_state[name].shape) != exp_shape:
+        tensor = parent_state[name]
+        if not isinstance(tensor, torch.Tensor) or tuple(int(d) for d in tensor.shape) != exp_shape:
             return None
     try:
         raw, _ = serialize_tensors(

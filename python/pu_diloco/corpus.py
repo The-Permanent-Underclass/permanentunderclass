@@ -256,38 +256,58 @@ def _has_chunk_join_overlap(
     """Return True if any ``window_len``-byte window occurs across any distinct chunk join (a != b)."""
     if window_len < 2 or not windows or len(chunks) < 2:
         return False
-    min_chunk_len = min(len(c.data) for c in chunks)
-    if window_len > min_chunk_len:
-        return False
 
-    suffix_map: list[dict[bytes, set[int]]] = [{} for _ in range(window_len)]
-    prefix_map: list[dict[bytes, set[int]]] = [{} for _ in range(window_len)]
-    for ch in chunks:
-        data = ch.data
-        cid = ch.chunk_id
-        for s in range(1, window_len):
-            suffix_map[s].setdefault(data[-s:], set()).add(cid)
-            prefix_map[s].setdefault(data[:s], set()).add(cid)
+    # Half-split search using O(1) extra memory and C-level bytes.find:
+    # Any 2-chunk join w == c_a.data[-s:] + c_b.data[:L-s] (1 <= s <= L-1, a != b)
+    # has either s >= half (so w[:half] occurs inside c_a's trailing window)
+    # or L - s >= half (so w[-half:] occurs inside c_b's leading window).
+    half = max(1, window_len // 2)
+    chunk_tails = [
+        (ch.chunk_id, ch.data, ch.data[-min(len(ch.data), window_len - 1) :])
+        for ch in chunks
+    ]
+    chunk_heads = [
+        (ch.chunk_id, ch.data, ch.data[: min(len(ch.data), window_len - 1)])
+        for ch in chunks
+    ]
 
-    mid = window_len // 2
     for w in windows:
-        for s in range(1, window_len):
-            if s >= mid:
-                a_set = suffix_map[s].get(w[:s])
-                if a_set is None:
-                    continue
-                b_set = prefix_map[window_len - s].get(w[s:])
-                if b_set is None:
-                    continue
-            else:
-                b_set = prefix_map[window_len - s].get(w[s:])
-                if b_set is None:
-                    continue
-                a_set = suffix_map[s].get(w[:s])
-                if a_set is None:
-                    continue
-            if len(a_set) > 1 or len(b_set) > 1 or a_set != b_set:
-                return True
+        if len(w) != window_len:
+            continue
+        left_half = w[:half]
+        right_half = w[-half:]
+
+        # Case A: split s >= half
+        for cid_a, data_a, tail_a in chunk_tails:
+            tail_len = len(tail_a)
+            if tail_len < half:
+                continue
+            pos = tail_a.find(left_half)
+            while pos != -1:
+                s = tail_len - pos
+                if half <= s < window_len and data_a.endswith(w[:s]):
+                    rem = w[s:]
+                    for cid_b, data_b, _ in chunk_heads:
+                        if cid_b != cid_a and data_b.startswith(rem):
+                            return True
+                pos = tail_a.find(left_half, pos + 1)
+
+        # Case B: split 1 <= s < half  (so r = window_len - s > window_len - half >= half)
+        for cid_b, data_b, head_b in chunk_heads:
+            head_len = len(head_b)
+            if head_len < half:
+                continue
+            pos = head_b.find(right_half)
+            while pos != -1:
+                r = pos + half
+                s = window_len - r
+                if 1 <= s < half and data_b.startswith(w[s:]):
+                    pref = w[:s]
+                    for cid_a, data_a, _ in chunk_tails:
+                        if cid_a != cid_b and data_a.endswith(pref):
+                            return True
+                pos = head_b.find(right_half, pos + 1)
+
     return False
 
 

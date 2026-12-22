@@ -212,17 +212,27 @@ def validate_eval_limits(
     n_heads: int,
     vocab_size: int,
     max_model_seq_len: int,
+    n_layers: int = 1,
+    eval_len_bytes: int | None = None,
     limits: ExecutionLimits | None = None,
 ) -> None:
-    """Validate local memory and token caps for evaluation before constructing models or batches."""
+    """Validate local memory and token caps for evaluation/training before constructing models or batches."""
     lim = limits if limits is not None else DEFAULT_EXECUTION_LIMITS
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=lim)
+    _require_strict_int(n_layers, "n_layers", min_value=1)
     if seq_len > max_model_seq_len:
         raise ValidationError(
             f"seq_len ({seq_len}) exceeds model_config.max_seq_len ({max_model_seq_len})"
         )
-    # Two [B, H, T, T] FP32 tensors (scores + softmax weights)
-    attn_bytes = 2 * batch_size * n_heads * seq_len * seq_len * 4
+    if eval_len_bytes is not None:
+        _require_strict_int(eval_len_bytes, "eval_len_bytes", min_value=0)
+        if eval_len_bytes > lim.max_shard_bytes:
+            raise ResourceLimitError(
+                f"eval_bytes length ({eval_len_bytes}) exceeds local max_shard_bytes "
+                f"({lim.max_shard_bytes})"
+            )
+    # Two [B, H, T, T] FP32 tensors (scores + softmax weights) retained across active layers
+    attn_bytes = 2 * n_layers * batch_size * n_heads * seq_len * seq_len * 4
     if attn_bytes > lim.max_attention_bytes:
         raise ResourceLimitError(
             f"attention memory ({attn_bytes} bytes) exceeds local max_attention_bytes "
@@ -276,6 +286,7 @@ def validate_execution_limits(
     n_heads: int,
     vocab_size: int,
     max_model_seq_len: int,
+    n_layers: int = 1,
     limits: ExecutionLimits | None = None,
     shard_len_bytes: int | None = None,
 ) -> None:
@@ -289,6 +300,7 @@ def validate_execution_limits(
         n_heads=n_heads,
         vocab_size=vocab_size,
         max_model_seq_len=max_model_seq_len,
+        n_layers=n_layers,
         limits=lim,
     )
 

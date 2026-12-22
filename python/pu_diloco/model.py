@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -13,7 +14,9 @@ import torch.nn.functional as F
 from pu_diloco.spec import (
     DEFAULT_EXECUTION_LIMITS,
     ExecutionLimits,
+    ResourceLimitError,
     ValidationError,
+    validate_batch_limits,
     validate_eval_limits,
 )
 
@@ -328,8 +331,17 @@ def make_eval_batches(
     eval_bytes: bytes,
     seq_len: int,
     batch_size: int,
+    *,
+    execution_limits: ExecutionLimits | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Deterministically slice held-out eval bytes into non-overlapping (x, y) batches."""
+    limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=limits)
+    if len(eval_bytes) > limits.max_shard_bytes:
+        raise ResourceLimitError(
+            f"eval_bytes length ({len(eval_bytes)}) exceeds local max_shard_bytes "
+            f"({limits.max_shard_bytes})"
+        )
     if len(eval_bytes) < seq_len + 1:
         raise ValidationError(
             f"eval_bytes length ({len(eval_bytes)}) must be >= seq_len + 1 ({seq_len + 1})"
@@ -364,15 +376,28 @@ def evaluate_loss(
         n_heads=model.config.n_heads,
         vocab_size=model.config.vocab_size,
         max_model_seq_len=model.config.max_seq_len,
+        eval_len_bytes=len(eval_bytes),
         limits=limits,
     )
+    t_start = time.monotonic()
     was_training = model.training
     model.eval()
     try:
-        batches = make_eval_batches(eval_bytes, seq_len=seq_len, batch_size=batch_size)
+        batches = make_eval_batches(
+            eval_bytes,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            execution_limits=limits,
+        )
         total_loss = 0.0
         total_tokens = 0
-        for bx, by in batches:
+        for batch_idx, (bx, by) in enumerate(batches):
+            elapsed = time.monotonic() - t_start
+            if elapsed > limits.max_wall_time_s:
+                raise ResourceLimitError(
+                    f"Evaluation exceeded max_wall_time_s ({elapsed:.3f}s > "
+                    f"{limits.max_wall_time_s:.3f}s) at batch {batch_idx}/{len(batches)}"
+                )
             bx = bx.to(device)
             by = by.to(device)
             _, loss = model(bx, by)

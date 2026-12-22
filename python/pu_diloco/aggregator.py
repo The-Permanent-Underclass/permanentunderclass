@@ -95,6 +95,7 @@ from pu_diloco.spec import (
     ValidationGateError,
     validate_eval_limits,
     validate_execution_limits,
+    validate_round_spec_limits,
 )
 from pu_diloco.worker import run_local_inner_steps
 
@@ -219,7 +220,12 @@ def _resolve_verified_audit_model_config(
             f"missing={missing}, extra={extra}"
         )
     for name, exp_shape in expected_shapes.items():
-        actual_shape = tuple(int(d) for d in weights[name].shape)
+        tensor = weights[name]
+        if not isinstance(tensor, torch.Tensor):
+            raise AuditConfigurationError(
+                f"parent_state entry {name!r} must be a torch.Tensor, got {type(tensor).__name__}"
+            )
+        actual_shape = tuple(int(d) for d in tensor.shape)
         if actual_shape != exp_shape:
             raise AuditConfigurationError(
                 f"parent_state shape mismatch for {name!r}: expected {exp_shape}, got {actual_shape}"
@@ -928,6 +934,7 @@ class ByzantineResilientAggregator:
                 n_heads=self.model_config.n_heads,
                 vocab_size=self.model_config.vocab_size,
                 max_model_seq_len=self.model_config.max_seq_len,
+                n_layers=self.model_config.n_layers,
                 limits=self.execution_limits,
             )
 
@@ -1222,6 +1229,7 @@ class ByzantineResilientAggregator:
             n_heads=self.model_config.n_heads,
             vocab_size=self.model_config.vocab_size,
             max_model_seq_len=self.model_config.max_seq_len,
+            eval_len_bytes=len(eval_bytes),
             limits=self.execution_limits,
         )
         if (
@@ -1230,6 +1238,13 @@ class ByzantineResilientAggregator:
             and self.corpus.eval_shard_digest == round_spec.eval_shard_digest
         ):
             self.corpus.validate_round_disjoint(round_spec)
+        elif self.corpus is None:
+            default_corpus = _get_default_corpus()
+            if (
+                default_corpus.dataset_manifest_digest == round_spec.dataset_manifest_digest
+                and default_corpus.eval_shard_digest == round_spec.eval_shard_digest
+            ):
+                default_corpus.validate_round_disjoint(round_spec)
         raw_reg = round_spec.outer_optimizer_config.get("max_val_regression", 0.05)
         if isinstance(raw_reg, bool) or not isinstance(raw_reg, (int, float)):
             raise ValidationError(f"max_val_regression must be a finite number, got {raw_reg!r}")
@@ -1504,52 +1519,53 @@ class ByzantineResilientAggregator:
                 # Roll back only if the ledger was not durably updated. If rollback or
                 # directory sync fails, retain .pending_commit.json for restart recovery.
                 try:
-                    current_ledger = self._read_ledger_file_locked()
+                    current_ledger: dict[tuple[str, int], str] | None = self._read_ledger_file_locked()
                 except Exception:
-                    raise
-                referenced = set(current_ledger.values()) | {
-                    parent_d for parent_d, _ in current_ledger.keys()
-                }
-                if key not in current_ledger or current_ledger[key] != child_digest:
-                    rollback_clean = True
-                    if not edge_existed_before:
+                    current_ledger = None
+                if current_ledger is not None:
+                    referenced = set(current_ledger.values()) | {
+                        parent_d for parent_d, _ in current_ledger.keys()
+                    }
+                    if key not in current_ledger or current_ledger[key] != child_digest:
+                        rollback_clean = True
+                        if not edge_existed_before:
+                            try:
+                                safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_path.name)
+                            except (CheckpointIntegrityError, OSError):
+                                rollback_clean = False
+                        if not ckpt_existed_before and child_digest not in referenced:
+                            try:
+                                if self.checkpoint_store.exists(child_digest):
+                                    existing = self.checkpoint_store.load_checkpoint(child_digest)
+                                    if (
+                                        existing.manifest.round_id == spec.round_id
+                                        and existing.manifest.parent_checkpoint_digest
+                                        == spec.parent_checkpoint_digest
+                                        and existing.manifest.lineage_hash == lineage_hash
+                                    ):
+                                        safe_rmtree_direct_child(
+                                            self.checkpoint_store.checkpoints_dir, child_digest
+                                        )
+                            except (CheckpointIntegrityError, OSError):
+                                rollback_clean = False
                         try:
-                            safe_unlink_direct_child(self.checkpoint_store.edges_dir, edge_path.name)
+                            safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
                         except (CheckpointIntegrityError, OSError):
                             rollback_clean = False
-                    if not ckpt_existed_before and child_digest not in referenced:
-                        try:
-                            if self.checkpoint_store.exists(child_digest):
-                                existing = self.checkpoint_store.load_checkpoint(child_digest)
-                                if (
-                                    existing.manifest.round_id == spec.round_id
-                                    and existing.manifest.parent_checkpoint_digest
-                                    == spec.parent_checkpoint_digest
-                                    and existing.manifest.lineage_hash == lineage_hash
-                                ):
-                                    safe_rmtree_direct_child(
-                                        self.checkpoint_store.checkpoints_dir, child_digest
-                                    )
-                        except (CheckpointIntegrityError, OSError):
-                            rollback_clean = False
-                    try:
-                        safe_rmtree_direct_child(self.checkpoint_store.checkpoints_dir, tmp_dir.name)
-                    except (CheckpointIntegrityError, OSError):
-                        rollback_clean = False
-                    if rollback_clean:
-                        try:
-                            _fsync_dir(self.checkpoint_store.edges_dir)
-                            _fsync_dir(self.checkpoint_store.checkpoints_dir)
-                        except OSError:
-                            rollback_clean = False
-                    if rollback_clean:
-                        try:
-                            safe_unlink_direct_child(
-                                self.checkpoint_store.root_dir, self._pending_path.name
-                            )
-                            _fsync_dir(self.checkpoint_store.root_dir)
-                        except (CheckpointIntegrityError, OSError):
-                            pass
+                        if rollback_clean:
+                            try:
+                                _fsync_dir(self.checkpoint_store.edges_dir)
+                                _fsync_dir(self.checkpoint_store.checkpoints_dir)
+                            except OSError:
+                                rollback_clean = False
+                        if rollback_clean:
+                            try:
+                                safe_unlink_direct_child(
+                                    self.checkpoint_store.root_dir, self._pending_path.name
+                                )
+                                _fsync_dir(self.checkpoint_store.root_dir)
+                            except (CheckpointIntegrityError, OSError):
+                                pass
                 raise
 
     def finalize_round(
@@ -1884,12 +1900,18 @@ def audit_worker_update(
     enforces local ``ExecutionLimits`` before any tensor or model allocation.
     """
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    validate_round_spec_limits(
+        round_spec,
+        limits=limits,
+        shard_len_bytes=len(worker_slice),
+    )
     weights, cfg = _resolve_verified_audit_model_config(round_spec, parent_state, model_config)
     validate_execution_limits(
         round_spec,
         n_heads=cfg.n_heads,
         vocab_size=cfg.vocab_size,
         max_model_seq_len=cfg.max_seq_len,
+        n_layers=cfg.n_layers,
         limits=limits,
         shard_len_bytes=len(worker_slice),
     )
