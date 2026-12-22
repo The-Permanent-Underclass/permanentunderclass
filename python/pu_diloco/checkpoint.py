@@ -479,7 +479,11 @@ def _deserialize_tensors_fallback(
     raw: bytes,
     *,
     expected_shapes: dict[str, tuple[int, ...]] | None = None,
+    max_header_bytes: int = DEFAULT_MAX_METADATA_BYTES,
 ) -> dict[str, torch.Tensor]:
+    """Check every interleaved header and payload span before allocating any tensor."""
+    if type(raw) is not bytes:
+        raise CheckpointIntegrityError("Fallback tensor buffer must be immutable bytes")
     if len(raw) < 10:
         raise CheckpointIntegrityError("Truncated fallback tensor buffer")
     magic, version, num_tensors = struct.unpack_from("<4sHI", raw, 0)
@@ -489,50 +493,59 @@ def _deserialize_tensors_fallback(
         raise CheckpointIntegrityError(
             f"Fallback tensor count mismatch: expected {len(expected_shapes)}, got {num_tensors}"
         )
-    offset = 10
-    out: dict[str, torch.Tensor] = {}
+    offset = header_bytes = 10
+    if type(max_header_bytes) is not int or header_bytes > max_header_bytes:
+        raise CheckpointIntegrityError("Invalid fallback header byte limit")
+    spans: dict[str, tuple[tuple[int, ...], int, int]] = {}
     for _ in range(num_tensors):
         if offset + 2 > len(raw):
             raise CheckpointIntegrityError("Truncated tensor name length")
         (name_len,) = struct.unpack_from("<H", raw, offset)
         offset += 2
-        if offset + name_len + 1 > len(raw):
+        name_end = offset + name_len
+        if name_end >= len(raw):
             raise CheckpointIntegrityError("Truncated tensor name or ndim")
+        ndim = raw[name_end]
+        header_bytes += 2 + name_len + 1 + ndim * 4
+        if header_bytes > max_header_bytes:
+            raise CheckpointIntegrityError("Fallback tensor headers exceed byte limit")
         try:
-            name = raw[offset : offset + name_len].decode("utf-8")
+            name = raw[offset:name_end].decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise CheckpointIntegrityError(f"Invalid UTF-8 tensor name: {exc}") from exc
-        offset += name_len
-        if name in out:
+            raise CheckpointIntegrityError("Invalid UTF-8 tensor name") from exc
+        if name in spans:
             raise CheckpointIntegrityError(f"Duplicate tensor name {name!r} in fallback buffer")
-        (ndim,) = struct.unpack_from("<B", raw, offset)
-        offset += 1
+        offset = name_end + 1
         if offset + ndim * 4 > len(raw):
             raise CheckpointIntegrityError("Truncated tensor shape")
         shape = struct.unpack_from(f"<{ndim}I", raw, offset)
         offset += ndim * 4
+        # A rank-zero scalar has one element. A zero extent is never valid,
+        # even when the caller supplied the same invalid shape.
+        if 0 in shape:
+            raise CheckpointIntegrityError("Zero-sized dimension in fallback tensor")
         if expected_shapes is not None:
             if name not in expected_shapes:
                 raise CheckpointIntegrityError(f"Unexpected tensor {name!r} in fallback buffer")
-            if tuple(shape) != expected_shapes[name]:
+            if shape != expected_shapes[name]:
                 raise CheckpointIntegrityError(
                     f"Fallback tensor {name!r} shape mismatch: "
-                    f"expected {expected_shapes[name]}, got {tuple(shape)}"
+                    f"expected {expected_shapes[name]}, got {shape}"
                 )
-        numel = 1
-        for d in shape:
-            numel *= d
-        nbytes = numel * 4
-        if offset + nbytes > len(raw):
+        end = offset + math.prod(shape) * 4
+        if end > len(raw):
             raise CheckpointIntegrityError("Truncated tensor data")
-        arr = _le_bytes_to_tensor(raw[offset : offset + nbytes], torch.float32)
-        offset += nbytes
-        out[name] = arr.reshape(shape).clone()
+        spans[name] = shape, offset, end
+        offset = end
     if offset != len(raw):
         raise CheckpointIntegrityError("Trailing bytes in fallback tensor buffer")
-    if expected_shapes is not None and set(out.keys()) != set(expected_shapes.keys()):
-        missing = sorted(set(expected_shapes.keys()) - set(out.keys()))
-        raise CheckpointIntegrityError(f"Missing tensors in fallback buffer: {missing}")
+
+    out: dict[str, torch.Tensor] = {}
+    for name, (shape, start, end) in spans.items():
+        try:
+            out[name] = _le_bytes_to_tensor(raw[start:end], torch.float32).reshape(shape)
+        except (ValueError, RuntimeError, OverflowError) as exc:
+            raise CheckpointIntegrityError("Failed to decode fallback tensor") from exc
     return out
 
 
@@ -587,7 +600,9 @@ def deserialize_tensors(
             raise CheckpointIntegrityError(f"Failed to decode safetensors: {exc}") from exc
         return {k: v.detach().cpu().to(torch.float32).contiguous().clone() for k, v in loaded.items()}
     if fmt == "pu-tensors-v1":
-        return _deserialize_tensors_fallback(raw, expected_shapes=expected_shapes)
+        return _deserialize_tensors_fallback(
+            raw, expected_shapes=expected_shapes, max_header_bytes=max_header_bytes
+        )
     raise CheckpointIntegrityError(f"Unsupported tensor format {fmt!r}")
 
 

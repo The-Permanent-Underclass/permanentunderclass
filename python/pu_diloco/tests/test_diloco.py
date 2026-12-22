@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import struct
@@ -13,6 +14,7 @@ import time
 import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 
@@ -347,6 +349,55 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
              mock.patch.object(compression_mod, "blake3_hex", side_effect=AssertionError("early hash")):
             with self.assertRaisesRegex(MalformedDeltaError, "magic"):
                 CompressedDelta.from_wire_bytes(frame)
+
+    def test_fallback_preflights_all_shapes_and_preserves_scalars(self) -> None:
+        state = {"a": torch.tensor(1.25), "z": torch.ones(2, 3)}
+        shapes = {name: tuple(t.shape) for name, t in state.items()}
+        raw, fmt = serialize_tensors(state, use_safetensors=False)
+        header_bytes = len(raw) - sum(t.numel() * 4 for t in state.values())
+        restored = deserialize_tensors(raw, fmt, expected_shapes=shapes, max_header_bytes=header_bytes)
+        for name, tensor in state.items():
+            self.assertTrue(torch.equal(restored[name], tensor))
+
+        # A bad second record must not materialize even the valid first tensor.
+        bad, _ = serialize_tensors({**state, "z": torch.empty(2, 0)}, use_safetensors=False)
+        with mock.patch.object(checkpoint_mod, "_le_bytes_to_tensor") as decode:
+            with self.assertRaisesRegex(CheckpointIntegrityError, "Zero-sized"):
+                deserialize_tensors(bad, fmt, expected_shapes={"a": (), "z": (2, 0)})
+            with self.assertRaisesRegex(CheckpointIntegrityError, "byte limit"):
+                deserialize_tensors(raw, fmt, max_header_bytes=header_bytes - 1)
+            for malformed in (raw[:-1], raw + b"x"):
+                with self.assertRaises(CheckpointIntegrityError):
+                    deserialize_tensors(malformed, fmt)
+            decode.assert_not_called()
+
+    def test_fallback_tensor_backend_errors_are_structured(self) -> None:
+        raw, fmt = serialize_tensors({"x": torch.ones(1)}, use_safetensors=False)
+        for failure in (ValueError(), RuntimeError(), OverflowError()):
+            with self.subTest(failure=type(failure)), mock.patch.object(
+                torch, "frombuffer", side_effect=failure
+            ):
+                with self.assertRaises(CheckpointIntegrityError) as caught:
+                    deserialize_tensors(raw, fmt)
+                self.assertIs(caught.exception.__cause__, failure)
+
+    def test_fallback_store_never_publishes_zero_extent_weights_or_momentum(self) -> None:
+        cfg = ModelConfig(d_model=16, d_ff=32)
+        weights = create_model(cfg, seed=7).parameter_state_dict()
+        bad = {**weights, "final_norm.weight": torch.empty(0)}
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(checkpoint_mod, "_HAS_SAFETENSORS", False):
+            store = CheckpointStore(td)
+            saved = store.save_genesis(weights=weights, model_config=cfg, val_loss=5.0)
+            before = _store_files(store)
+            for params, momentum in ((bad, weights), (weights, bad)):
+                with self.assertRaisesRegex(ValidationError, "shape mismatch"):
+                    store.save_checkpoint(
+                        weights=params, outer_state=momentum, model_config=cfg, val_loss=4.0,
+                        round_id=1, parent_checkpoint_digest=saved.child_checkpoint_digest,
+                        lineage_hash=blake3_hex(b"lineage"),
+                    )
+                self.assertEqual(_store_files(store), before)
+            self.assertEqual(store.load_checkpoint(saved.child_checkpoint_digest).manifest, saved)
 
     def test_checkpoint_fp32_overflow_never_publishes_or_registers(self) -> None:
         cfg = ModelConfig(d_model=16, d_ff=32)
@@ -1244,6 +1295,80 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             ),
             worker_roster=tuple(workers),
         )
+
+    def test_manifest_stage_reservation_uses_training_cuts_and_split_budgets(self) -> None:
+        spec = self._make_spec(blake3_hex(b"parent"), PublicCorpus(), ("a", "b", "c"))
+        batch, length = 4, 64
+        tokens = batch * length
+        # Local planner output: packed weights, a partly resident lookup table,
+        # both windowed KV and recurrent state, and asymmetric residual streams.
+        for dtype, block_bytes in (("mxfp4", 17), ("mxfp8", 33)):
+            active = block_bytes * 4096
+            storage = active + 2**30
+            kv, recurrent = batch * 16 * 640, batch * 8192
+            workspace = 2**20
+            required = active + kv + recurrent + tokens * (16384 + 65536) + workspace
+            stage = dict(
+                stage_index=0, layer_start=0, layer_end=2, storage_bytes=storage,
+                weight_bytes=active, kv_bytes=kv, recurrent_bytes=recurrent,
+                available_bytes=required,
+            )
+            summary = dict(
+                num_hidden_layers=2, hidden_size=8192, weight_dtype=dtype, top_k=32,
+                ctx_len=length, batch_size=batch, boundary_bytes_per_token=[16384, 32768, 65536],
+            )
+            plan = dict(model_summary=summary, stages=[stage])
+            budgets = dict(storage_budget_bytes=storage, training_workspace_bytes=workspace)
+            with self.subTest(dtype=dtype):
+                result = spec.stage_reservation(plan, 0, **budgets)
+                self.assertEqual(result.storage_bytes, storage)
+                self.assertEqual(result.active_bytes, required)
+                self.assertEqual(result.input_bytes, tokens * 16384)
+                self.assertEqual(result.output_bytes, tokens * 65536)
+                self.assertEqual((result.kv_bytes, result.recurrent_bytes), (kv, recurrent))
+                with self.assertRaisesRegex(ResourceLimitError, "storage"):
+                    spec.stage_reservation(plan, 0, **{**budgets, "storage_budget_bytes": storage - 1})
+                with mock.patch.dict(stage, available_bytes=required - 1):
+                    with self.assertRaisesRegex(ResourceLimitError, "active memory"):
+                        spec.stage_reservation(plan, 0, **budgets)
+                for invalid in (
+                    {"top_k": 33}, {"top_k": True}, {"ctx_len": length - 1},
+                    {"boundary_bytes_per_token": [16384, 65536]},
+                ):
+                    with mock.patch.dict(summary, invalid), self.assertRaises(ValidationError):
+                        spec.stage_reservation(plan, 0, **budgets)
+                with mock.patch.dict(stage, recurrent_bytes=-1), self.assertRaises(ValidationError):
+                    spec.stage_reservation(plan, 0, **budgets)
+                with self.assertRaisesRegex(ValidationError, "model_config"):
+                    replace(spec, model_config=ModelConfig().to_dict()).stage_reservation(plan, 0, **budgets)
+
+    def test_s6_training_text_not_emitted_on_success_or_worker_failure(self) -> None:
+        marker = "PU_CANARY_4d309f"
+        source = PublicCorpus()
+        train = "".join(
+            (marker + chunk.data.decode("ascii", errors="ignore"))[:source.chunk_size].ljust(source.chunk_size)
+            for chunk in source.chunks[:5]
+        )
+        corpus = PublicCorpus(train_text=train)
+        self.assertTrue(all(marker.encode() in chunk.data for chunk in corpus.chunks))
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, redirect_stdout(output), redirect_stderr(output), \
+             self.assertNoLogs("pu_diloco", level="DEBUG"):
+            args = dict(
+                store_dir=td, corpus=corpus, model_config=ModelConfig(d_model=16, d_ff=32),
+                num_rounds=1, inner_steps_H=1,
+            )
+
+            def fail_worker(spec, worker_id, prepared):
+                raise RuntimeError("worker interrupted")
+
+            with self.assertRaisesRegex(RuntimeError, "worker interrupted"):
+                run_diloco_training(**args, byzantine_injectors={"worker-0": fail_worker})
+            report = run_diloco_training(**args)
+            self.assertNotIn(marker, repr(report))
+            for path in Path(td).rglob("*.json"):
+                self.assertNotIn(marker, path.read_text(encoding="utf-8"))
+        self.assertNotIn(marker, output.getvalue())
 
     def test_s9_autocast_gate_rejects_overshoot_and_records_true_child_loss(self) -> None:
         cfg, corpus = ModelConfig(), PublicCorpus()

@@ -746,6 +746,26 @@ def _validate_and_freeze_model_config(raw_cfg: Mapping[str, Any]) -> Mapping[str
 
 
 @dataclass(frozen=True)
+class TrainingStageReservation:
+    """One pipeline stage at the pinned inner-step batch and sequence length."""
+
+    storage_bytes: int
+    active_weight_bytes: int
+    kv_bytes: int
+    recurrent_bytes: int
+    input_bytes: int
+    output_bytes: int
+    training_workspace_bytes: int
+
+    @property
+    def active_bytes(self) -> int:
+        return (
+            self.active_weight_bytes + self.kv_bytes + self.recurrent_bytes
+            + self.input_bytes + self.output_bytes + self.training_workspace_bytes
+        )
+
+
+@dataclass(frozen=True)
 class RoundSpec:
     """Cryptographically pinned, deeply immutable specification for one DiLoCo outer round (INV-6)."""
 
@@ -978,6 +998,77 @@ class RoundSpec:
         if canonical != data:
             raise ValidationError("Non-canonical RoundSpec encoding")
         return spec
+
+    def stage_reservation(
+        self,
+        plan: Mapping[str, Any],
+        stage_index: int,
+        *,
+        storage_budget_bytes: int,
+        training_workspace_bytes: int,
+    ) -> TrainingStageReservation:
+        """Check a local pu-planner placement for one in-flight training microbatch.
+
+        Planner byte counts already include MXFP4/MXFP8 padding and scales, offload,
+        shared weights, KV windows and fixed recurrent state. Its available_bytes
+        excludes pending allocations and backend workspace. The caller supplies
+        additional training memory (optimizer, backward and saved activations).
+        This capacity check never selects kernels or authorizes model loading.
+        """
+        def count(value: Any, field: str, minimum: int = 0) -> int:
+            n = _require_strict_int(value, field, min_value=minimum)
+            if n >= 2**64:
+                raise ValidationError(f"{field} exceeds u64")
+            return n
+
+        index = count(stage_index, "stage_index")
+        if not isinstance(plan, Mapping):
+            raise ValidationError("Expected local planner output")
+        summary, stages = plan.get("model_summary"), plan.get("stages")
+        if (not isinstance(summary, Mapping) or type(stages) not in (tuple, list)
+                or index >= len(stages) or not isinstance(stages[index], Mapping)):
+            raise ValidationError("Missing model summary or assigned stage")
+        stage = stages[index]
+        layers = count(summary.get("num_hidden_layers"), "num_hidden_layers", 1)
+        start = count(stage.get("layer_start"), "layer_start")
+        end = count(stage.get("layer_end"), "layer_end")
+        if count(stage.get("stage_index"), "stage_index") != index or not start < end <= layers:
+            raise ValidationError("Invalid stage index or layer interval")
+        if self.model_config is not None and (
+            layers != self.model_config["n_layers"]
+            or count(summary.get("hidden_size"), "hidden_size", 1) != self.model_config["d_model"]
+        ):
+            raise ValidationError("Planner geometry differs from pinned model_config")
+        batch = count(summary.get("batch_size"), "batch_size", 1)
+        length = count(summary.get("ctx_len"), "ctx_len", 1)
+        if (batch != self.inner_optimizer_config["batch_size"]
+                or length != self.inner_optimizer_config["seq_len"]):
+            raise ValidationError("Planner geometry differs from pinned inner step")
+        top_k = summary.get("top_k")
+        if top_k is not None and count(top_k, "top_k", 1) > 32:
+            raise ValidationError("MoE top_k exceeds 32")
+        boundaries = summary.get("boundary_bytes_per_token")
+        if type(boundaries) not in (list, tuple) or len(boundaries) != layers + 1:
+            raise ValidationError("Expected one boundary byte count per cut")
+        # A training cut carries the whole sequence, not one decode row. Wide
+        # residual streams can have different ingress and egress dimensions.
+        tokens = batch * length
+        reservation = TrainingStageReservation(
+            storage_bytes=count(stage.get("storage_bytes"), "storage_bytes"),
+            active_weight_bytes=count(stage.get("weight_bytes"), "weight_bytes"),
+            kv_bytes=count(stage.get("kv_bytes"), "kv_bytes"),
+            recurrent_bytes=count(stage.get("recurrent_bytes"), "recurrent_bytes"),
+            input_bytes=tokens * count(boundaries[start], "input boundary", 1),
+            output_bytes=tokens * count(boundaries[end], "output boundary", 1),
+            training_workspace_bytes=count(training_workspace_bytes, "training_workspace_bytes"),
+        )
+        if reservation.active_weight_bytes > reservation.storage_bytes:
+            raise ValidationError("Active weight bytes exceed stored bytes")
+        if reservation.storage_bytes > count(storage_budget_bytes, "storage_budget_bytes"):
+            raise ResourceLimitError("Stage exceeds local weight storage")
+        if reservation.active_bytes > count(stage.get("available_bytes"), "available_bytes"):
+            raise ResourceLimitError("Training stage exceeds available active memory")
+        return reservation
 
     def hyperparams_hash(self) -> bytes:
         """32-byte BLAKE3 hash over all round hyperparameters, roster, and pinned eval/seed config."""
