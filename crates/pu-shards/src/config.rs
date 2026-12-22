@@ -197,6 +197,14 @@ where
 // Do not use serde(flatten) or untagged enums: both buffer unknown fields.
 type ConfigDocument = ConfigFields<JsonObject<ConfigFields<()>>>;
 
+// HF distinguishes an omitted KV count (architecture default) from an
+// explicit null (use the query count, even on a GQA-by-default decoder).
+fn deserialize_kv_heads<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<u32>>, D::Error> {
+    Option::<u32>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Default, Deserialize)]
 struct ConfigFields<Text> {
     text_config: Option<Text>,
@@ -217,7 +225,8 @@ struct ConfigFields<Text> {
     torch_dtype: Option<String>,
     #[serde(alias = "n_head")]
     num_attention_heads: Option<u32>,
-    num_key_value_heads: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_kv_heads")]
+    num_key_value_heads: Option<Option<u32>>,
     head_dim: Option<u32>,
     #[serde(alias = "num_experts")]
     num_routed_experts: Option<u32>,
@@ -252,6 +261,7 @@ pub struct HfModelConfig {
     pub vocab_size: u32,
     pub torch_dtype: Option<String>,
     pub num_attention_heads: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub num_key_value_heads: Option<u32>,
     pub head_dim: Option<u32>,
     pub num_routed_experts: Option<u32>,
@@ -298,7 +308,15 @@ impl TryFrom<ConfigDocument> for HfModelConfig {
             }
             _ => text.torch_dtype.or(root.torch_dtype),
         };
-        Ok(Self {
+        // Use the decoder's identity for defaults, but preserve the outer
+        // checkpoint identity in the manifest.
+        let defaults = if text.model_type.is_some() || text.architectures.is_some() {
+            attention_defaults(text.model_type.as_deref(), text.architectures.as_deref())
+        } else {
+            attention_defaults(root.model_type.as_deref(), root.architectures.as_deref())
+        };
+        let kv_heads = resolve!(num_key_value_heads);
+        let mut cfg = Self {
             // Wrapper and decoder identities are distinct by design.
             model_type: root.model_type.or(text.model_type),
             architectures: root.architectures.or(text.architectures),
@@ -307,7 +325,7 @@ impl TryFrom<ConfigDocument> for HfModelConfig {
             vocab_size: resolve!(vocab_size).ok_or("missing vocab_size")?,
             torch_dtype,
             num_attention_heads: resolve!(num_attention_heads),
-            num_key_value_heads: resolve!(num_key_value_heads),
+            num_key_value_heads: kv_heads.flatten(),
             head_dim: resolve!(head_dim),
             num_routed_experts: resolve!(num_routed_experts),
             n_routed_experts: resolve!(n_routed_experts),
@@ -324,8 +342,54 @@ impl TryFrom<ConfigDocument> for HfModelConfig {
             engram_vocab_size: resolve!(engram_vocab_size),
             engram_embed_dim: resolve!(engram_embed_dim),
             tie_word_embeddings: resolve!(tie_word_embeddings),
-        })
+        };
+        if let Some((queries, kv, dim)) = defaults.filter(|_| !cfg.has_mla()) {
+            let omitted = cfg.num_attention_heads.is_none() && cfg.head_dim.is_none();
+            cfg.head_dim = cfg.head_dim.or(dim);
+            // A derived dimension needs an exact divisor. Leave ambiguous
+            // layouts unresolved for KvLayout rather than rounding down.
+            if !omitted || cfg.head_dim.is_some() || cfg.hidden_size.is_multiple_of(queries) {
+                cfg.num_attention_heads.get_or_insert(queries);
+                cfg.num_key_value_heads = match kv_heads {
+                    Some(Some(n)) => Some(n),
+                    Some(None) => cfg.num_attention_heads,
+                    None if omitted && kv.is_none() => cfg.num_attention_heads,
+                    None => kv,
+                };
+            }
+        }
+        Ok(cfg)
     }
+}
+
+/// HF defaults for query heads, fixed KV heads (otherwise MHA), and fixed
+/// head dimension (otherwise derived). Match both identifiers when present:
+/// Qwen3Moe, for example, does not inherit Qwen3's fixed head dimension.
+fn attention_defaults(
+    model_type: Option<&str>,
+    architectures: Option<&[String]>,
+) -> Option<(u32, Option<u32>, Option<u32>)> {
+    let arch = architectures.and_then(|names| names.first());
+    if model_type.is_none() && arch.is_none() {
+        return None;
+    }
+    [
+        ("llama", "Llama", 32, None, None),
+        ("qwen2", "Qwen2", 32, Some(32), None),
+        ("qwen3", "Qwen3", 32, Some(32), Some(128)),
+        ("qwen2_moe", "Qwen2Moe", 16, Some(16), None),
+        ("qwen3_moe", "Qwen3Moe", 32, Some(4), None),
+        ("mistral", "Mistral", 32, Some(8), None),
+        ("mixtral", "Mixtral", 32, Some(8), None),
+        ("gpt_neox", "GPTNeoX", 64, None, None),
+    ]
+    .into_iter()
+    .find(|&(kind, stem, ..)| {
+        model_type.is_none_or(|mt| mt == kind)
+            && arch
+                .is_none_or(|name| matches!(name.strip_prefix(stem), Some("ForCausalLM" | "Model")))
+    })
+    .map(|(_, _, queries, kv, dim)| (queries, kv, dim))
 }
 
 /// V1 has one cache width. Reconcile it against every standard projection,
@@ -379,20 +443,6 @@ impl KvLayout {
         let Some(width) = self.gqa_width else {
             return Ok(());
         };
-        // HF LlamaConfig defaults to MHA with 32 query heads. Do not
-        // generalize this to derivatives, or infer GQA from a narrower
-        // projection when the entire head layout was omitted.
-        const LLAMA_DEFAULT_HEADS: u32 = 32;
-        if cfg.num_attention_heads.is_none()
-            && !self.neox_mha
-            && self.hidden_size.is_multiple_of(LLAMA_DEFAULT_HEADS)
-            && cfg.is_standard_llama()
-        {
-            cfg.num_attention_heads = Some(LLAMA_DEFAULT_HEADS);
-            if cfg.head_dim.is_none() && cfg.num_key_value_heads.is_none() {
-                cfg.num_key_value_heads = cfg.num_attention_heads;
-            }
-        }
         let infer = |divisor: u32| {
             width
                 .checked_div(u64::from(divisor))
@@ -687,18 +737,6 @@ impl HfModelConfig {
         Ok(())
     }
 
-    fn is_standard_llama(&self) -> bool {
-        let arch = self.architectures.as_ref().and_then(|names| names.first());
-        matches!(
-            (self.model_type.as_deref(), arch.map(String::as_str)),
-            (Some("llama"), None)
-                | (
-                    None | Some("llama"),
-                    Some("LlamaForCausalLM" | "LlamaModel")
-                )
-        )
-    }
-
     /// Canonical architecture identifier (prefers `architectures[0]`, then `model_type`).
     pub fn architecture_name(&self) -> String {
         if let Some(archs) = &self.architectures {
@@ -987,6 +1025,78 @@ mod tests {
             .is_err());
         let mut mla = KvLayout::new(24, Some(8), Some(4));
         assert!(mla.observe(name, TensorDtype::F32, &[72, 24]).is_err());
+    }
+
+    #[test]
+    fn attention_defaults_are_decoder_specific_and_preserve_explicit_fields() {
+        let parse = |fields: &str| {
+            let json =
+                format!(r#"{{"num_hidden_layers":1,"hidden_size":128,"vocab_size":32,{fields}}}"#);
+            HfModelConfig::from_json_bytes(json.as_bytes()).unwrap()
+        };
+        for (fields, heads, dim) in [
+            (r#""model_type":"qwen3""#, 32, 128),
+            (r#""architectures":["Qwen3Model"]"#, 32, 128),
+            (
+                r#""model_type":"wrapper","text_config":{"model_type":"qwen3"}"#,
+                32,
+                128,
+            ),
+            (r#""model_type":"qwen3_moe""#, 4, 4),
+            (r#""architectures":["Qwen2MoeForCausalLM"]"#, 16, 8),
+            (
+                r#""model_type":"mistral","num_key_value_heads":null"#,
+                32,
+                4,
+            ),
+            (
+                r#""model_type":"qwen3","num_attention_heads":4,"num_key_value_heads":2,"head_dim":64"#,
+                2,
+                64,
+            ),
+        ] {
+            let cfg = parse(fields);
+            assert_eq!(
+                (cfg.effective_kv_heads(), cfg.effective_head_dim()),
+                (heads, dim),
+                "{fields}"
+            );
+        }
+        for fields in [
+            r#""model_type":"custom_qwen3""#,
+            r#""architectures":["Qwen3NextForCausalLM"]"#,
+            r#""model_type":"qwen3","architectures":["Qwen2ForCausalLM"]"#,
+        ] {
+            let mut cfg = parse(fields);
+            let mut layout = KvLayout::new(128, None, None);
+            layout.record_kv_width(128).unwrap();
+            assert!(
+                matches!(layout.resolve_config(&mut cfg), Err(ShardError::InvalidConfig(msg))
+                if msg.contains("ambiguous head_dim"))
+            );
+        }
+    }
+
+    #[test]
+    fn defaults_cannot_be_replaced_by_a_quotient_that_fits_the_weights() {
+        for (fields, width) in [
+            (
+                r#""model_type":"qwen3","num_attention_heads":4,"num_key_value_heads":2"#,
+                64,
+            ),
+            (r#""model_type":"mistral""#, 128),
+            (r#""architectures":["Qwen2ForCausalLM"]"#, 64),
+        ] {
+            let json =
+                format!(r#"{{"num_hidden_layers":1,"hidden_size":128,"vocab_size":32,{fields}}}"#);
+            let mut cfg = HfModelConfig::from_json_bytes(json.as_bytes()).unwrap();
+            let mut layout = KvLayout::new(128, None, None);
+            layout.record_kv_width(width).unwrap();
+            assert!(
+                matches!(layout.resolve_config(&mut cfg), Err(ShardError::InvalidConfig(msg))
+                if msg.contains("num_kv_heads * head_dim"))
+            );
+        }
     }
 
     #[test]

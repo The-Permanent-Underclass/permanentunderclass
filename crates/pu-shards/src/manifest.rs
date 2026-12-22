@@ -1341,6 +1341,7 @@ struct LayerPresence {
     opaque_fused_weights: bool,
     fused_axis: Option<u32>,
     router_rows: Option<u64>,
+    selectable_experts: u32,
 }
 
 impl LayerPresence {
@@ -1503,8 +1504,17 @@ impl LayerInventory {
                 )));
             }
         }
-        for ((layer, _), has_weight) in self.experts {
-            self.stats[layer as usize].num_routed_experts_present += u32::from(has_weight);
+        // Join IDs to the router only after all primary and supplemental
+        // shards have contributed. V1 has no row-to-expert remapping.
+        for ((layer, id), has_weight) in self.experts {
+            if !has_weight {
+                continue;
+            }
+            self.stats[layer as usize].num_routed_experts_present += 1;
+            let presence = &mut self.presence[layer as usize];
+            if presence.router_rows.is_none_or(|rows| u64::from(id) < rows) {
+                presence.selectable_experts += 1;
+            }
         }
         for (idx, stat) in self.stats.iter_mut().enumerate() {
             let presence = &self.presence[idx];
@@ -1537,8 +1547,7 @@ impl LayerInventory {
                     )));
                 }
                 if let Some(count) = presence.fused_axis {
-                    // Unlike explicitly indexed experts, a standard fused
-                    // stack maps each router output directly to that row.
+                    // A standard fused stack must cover the entire router axis.
                     if rows != u64::from(count) || (pool != 0 && rows != u64::from(pool)) {
                         return Err(invalid(format!(
                             "router rows contradict fused expert pool at layer {idx}"
@@ -1551,6 +1560,12 @@ impl LayerInventory {
             if presence.requires_routing && (present > 0 || !has_fused) && top_k > present {
                 return Err(invalid(format!(
                     "num_experts_per_tok ({top_k}) exceeds observed routed expert count ({present}) at layer {idx}"
+                )));
+            }
+            if present > 0 && top_k > presence.selectable_experts {
+                return Err(invalid(format!(
+                    "num_experts_per_tok ({top_k}) exceeds selectable routed expert count ({}) at layer {idx}",
+                    presence.selectable_experts
                 )));
             }
             stat.active_vram_bytes = Some(stat.total_bytes);
@@ -2703,6 +2718,32 @@ mod tests {
                 matches!(check(1), Err(ShardError::InvalidConfig(msg)) if msg.contains("router rows (1)"))
             );
         }
+    }
+
+    #[test]
+    fn router_rows_limit_distinct_weighted_ids_even_with_fused_weights() {
+        let check = |rows| {
+            let mut inventory = LayerInventory::new(1, ShardError::InvalidConfig)?;
+            for (suffix, size) in [
+                ("experts.0.up_proj.weight", 4),
+                ("experts.0.down_proj.weight", 4),
+                ("experts.1.up_proj.scales", 4),
+                ("experts.2.down_proj.weight", 4),
+                ("experts.gate_up_proj.weight", 8),
+                ("shared_expert_gate.weight", 1),
+                ("router.weight", rows),
+            ] {
+                let name = format!("model.layers.0.mlp.{suffix}");
+                let TensorPlacement::Layer { role, .. } = classify_tensor(&name, 1)? else {
+                    panic!("expected layer tensor");
+                };
+                inventory.record(0, role, &name, TensorDtype::BF16, &[size, 4], size * 8)?;
+            }
+            inventory.finish(0, 2, 0)
+        };
+        assert!(matches!(check(2), Err(ShardError::InvalidConfig(msg))
+            if msg.contains("selectable routed expert count (1)")));
+        assert_eq!(check(3).unwrap()[0].num_routed_experts_present, 2);
     }
 
     #[test]

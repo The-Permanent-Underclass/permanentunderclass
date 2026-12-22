@@ -626,6 +626,93 @@ fn mixtral_gate_limits_fanout_independently_of_indexed_experts() {
 }
 
 #[test]
+fn mixtral_top_k_requires_selectable_weights_across_shards() {
+    for (ids, selectable) in [([6, 7], 0), ([0, 7], 1), ([0, 1], 2)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let cfg = json!({
+            "model_type": "mixtral", "architectures": ["MixtralForCausalLM"],
+            "num_hidden_layers": 1, "hidden_size": 16, "vocab_size": 32,
+            "num_attention_heads": 4, "num_key_value_heads": 2,
+            "num_local_experts": 8, "num_experts_per_tok": 2, "dtype": "float16"
+        });
+        let names = ids.map(|id| {
+            ["w1", "w2", "w3"]
+                .map(|w| format!("model.layers.0.block_sparse_moe.experts.{id}.{w}.weight"))
+        });
+        let mut weights = vec![("model.layers.0.block_sparse_moe.gate.weight", 2, 16)];
+        for [w1, w2, w3] in &names {
+            weights.extend([
+                (w1.as_str(), 8, 16),
+                (w2.as_str(), 16, 8),
+                (w3.as_str(), 8, 16),
+            ]);
+        }
+        let opts = fp16_input(root, &cfg, &weights);
+        let reason = format!("selectable routed expert count ({selectable}) at layer 0");
+        if selectable < 2 {
+            assert!(
+                matches!(split_model(&opts), Err(ShardError::InvalidConfig(msg))
+                if msg.contains(&reason))
+            );
+            reject_split_cli(&opts);
+        }
+
+        // Publish the exact same bytes without a fanout requirement. Change
+        // only top-k, so all descriptors, byte counts and hashes still agree.
+        let mut unpinned = cfg;
+        unpinned
+            .as_object_mut()
+            .unwrap()
+            .remove("num_experts_per_tok");
+        if selectable < 2 {
+            fs::write(root.join("config.json"), unpinned.to_string()).unwrap();
+        }
+        let mut model = split_model(&opts).unwrap();
+        assert_eq!(model.per_layer_stats[0].num_routed_experts_present, 2);
+        check_layout_control(&opts, &model);
+        model.num_experts_per_tok = 2;
+        if selectable < 2 {
+            assert!(model.validate().is_err());
+            reject_layout(&opts, &model, &reason);
+        }
+
+        // Keep one complete expert with the gate. The second expert lives
+        // in an independently hashed supplemental shard, visited first.
+        model.shards.clear();
+        for (label, part) in [("extra", &weights[4..]), ("primary", &weights[..4])] {
+            let mut sub = fp16_input(root, &unpinned, part);
+            sub.output_dir = opts.output_dir.join(label);
+            let mut shard = split_model(&sub).unwrap().shards.remove(0);
+            shard.relative_path = format!("{label}/{}", shard.relative_path);
+            shard.chunks_index_path = format!("{label}/{}", shard.chunks_index_path);
+            if label == "extra" {
+                shard.kind = ShardKind::RoutedExpert;
+                shard.shard_id = label.into();
+            }
+            model.shards.push(shard);
+        }
+        if selectable < 2 {
+            assert!(model.validate().is_err());
+            reject_layout(&opts, &model, &reason);
+        } else {
+            model.validate().unwrap();
+            let path = opts.output_dir.join("supplemented.json");
+            fs::write(&path, serde_json::to_vec(&model).unwrap()).unwrap();
+            verify_cli(&path, true);
+            let report = verify_stage_range(&path, opts.ranges[0]).unwrap();
+            assert_eq!((report.verified_shards, report.verified_tensors), (2, 7));
+            let output = root.join("supplemented.safetensors");
+            reassemble_model(&path, &output).unwrap();
+            assert_eq!(
+                fs::read(output).unwrap(),
+                fs::read(opts.output_dir.join("rebuilt.safetensors")).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn qwen_fused_stack_bounds_fanout_independently_of_declared_pool() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -791,6 +878,106 @@ fn llama_default_heads_match_explicit_mha_and_require_consistent_projections() {
             model.stage_state_bytes(opts.ranges[0], 4096).unwrap(),
             4_194_304
         );
+    }
+}
+
+#[test]
+fn hf_default_head_layouts_match_explicit_checkpoints() {
+    // (model type, architecture, queries, KV heads, head dim, FP32 KV bytes).
+    // The last case omits only head_dim: hidden_size / queries is 32, not 128.
+    for (kind, arch, queries, kv, dim, bytes) in [
+        ("qwen2", "Qwen2ForCausalLM", 32, 32, 4, 1024),
+        ("qwen3", "Qwen3ForCausalLM", 32, 32, 128, 32768),
+        ("mistral", "MistralForCausalLM", 32, 8, 4, 256),
+        ("mixtral", "MixtralForCausalLM", 32, 8, 4, 256),
+        ("gpt_neox", "GPTNeoXForCausalLM", 64, 64, 2, 1024),
+        ("qwen3", "Qwen3ForCausalLM", 4, 2, 128, 2048),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = json!({
+            "model_type": kind, "architectures": [arch], "num_hidden_layers": 1,
+            "hidden_size": 128, "vocab_size": 32, "dtype": "float32"
+        });
+        if queries == 4 {
+            cfg["num_attention_heads"] = json!(queries);
+            cfg["num_key_value_heads"] = json!(kv);
+        }
+        let matrices = if kind == "gpt_neox" {
+            vec![(
+                "gpt_neox.layers.0.attention.query_key_value.weight",
+                [384, 128],
+            )]
+        } else {
+            vec![
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    [queries * dim, 128],
+                ),
+                ("model.layers.0.self_attn.k_proj.weight", [kv * dim, 128]),
+                ("model.layers.0.self_attn.v_proj.weight", [kv * dim, 128]),
+                (
+                    "model.layers.0.self_attn.o_proj.weight",
+                    [128, queries * dim],
+                ),
+            ]
+        };
+        let payloads: Vec<Vec<u8>> = matrices
+            .iter()
+            .enumerate()
+            .map(|(i, (_, shape))| {
+                (0..shape.iter().product::<usize>())
+                    .flat_map(|x| ((x * 4 + i) as f32).to_le_bytes())
+                    .collect()
+            })
+            .collect();
+        let tensors = matrices
+            .iter()
+            .zip(&payloads)
+            .map(|(&(name, shape), data)| {
+                (
+                    name,
+                    TensorView::new(Dtype::F32, shape.to_vec(), data).unwrap(),
+                )
+            });
+        fs::write(
+            root.join("model.safetensors"),
+            serialize(tensors, None).unwrap(),
+        )
+        .unwrap();
+        let mut opts = SplitOptions::new(
+            root,
+            root.join("default"),
+            vec![LayerRange::new(0, 1).unwrap()],
+        );
+        let config = root.join("config.json");
+        fs::write(&config, cfg.to_string()).unwrap();
+        let inferred = split_model(&opts).unwrap();
+        check_layout_control(&opts, &inferred);
+        cfg["num_attention_heads"] = json!(queries);
+        cfg["num_key_value_heads"] = json!(kv);
+        cfg["head_dim"] = json!(dim);
+        opts.output_dir = root.join("explicit");
+        fs::write(&config, cfg.to_string()).unwrap();
+        let explicit = split_model(&opts).unwrap();
+        check_layout_control(&opts, &explicit);
+        assert_eq!(inferred.shards, explicit.shards);
+        for model in [&inferred, &explicit] {
+            assert_eq!(
+                (model.num_kv_heads, model.head_dim),
+                (kv as u32, dim as u32)
+            );
+            assert_eq!(model.kv_bytes_per_token_per_layer, bytes);
+            assert_eq!(
+                model.stage_state_bytes(opts.ranges[0], 10).unwrap(),
+                10 * bytes
+            );
+        }
+        // Explicit contradictions must not be repaired using a default.
+        cfg["head_dim"] = json!(dim / 2);
+        fs::write(&config, cfg.to_string()).unwrap();
+        opts.output_dir = root.join("bad");
+        reject_split_cli(&opts);
     }
 }
 

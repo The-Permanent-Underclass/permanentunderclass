@@ -1095,9 +1095,11 @@ impl StringSink<'_> {
                     ));
                 }
                 if out.capacity() < next {
+                    // Every value stays live through descriptor conversion.
+                    // Limit geometric slack to 25% across retained metadata.
                     let old_cap = out.capacity();
                     let target = old_cap
-                        .saturating_add((old_cap / 2).max(64))
+                        .saturating_add((old_cap / 4).max(64))
                         .max(next)
                         .min(*max_bytes);
                     out.try_reserve_exact(target - out.len()).map_err(|_| {
