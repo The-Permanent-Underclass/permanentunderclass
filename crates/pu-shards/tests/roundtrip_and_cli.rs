@@ -876,8 +876,8 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
                 base + 6,
             );
         } else {
-            // Per-expert routed tensors (`experts.0`, `experts.383`)
-            for expert in [0u32, 383u32] {
+            // Supply the full fanout while exercising sparse IDs up to 383.
+            for expert in (0u32..31).chain([383]) {
                 add(
                     &format!("model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"),
                     TensorDtype::F4,
@@ -946,6 +946,8 @@ fn frontier_2026_hybrid_mhc_engram_mxfp4_mxfp8_roundtrip_and_negatives() {
         assert!(st.is_moe);
         assert!(st.attention_bytes > 0);
         assert!(st.moe_routed_bytes > 0);
+        let indexed = st.layer_index % 2 == 0;
+        assert_eq!(st.num_routed_experts_present, if indexed { 32 } else { 0 });
     }
     assert!(manifest.per_layer_stats[2].engram_bytes > 0);
     assert_eq!(

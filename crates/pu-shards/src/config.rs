@@ -328,6 +328,69 @@ impl TryFrom<ConfigDocument> for HfModelConfig {
     }
 }
 
+/// V1 has a single MLA cache width. Every standard projection in every
+/// layer must agree with it, including when the source omits the RoPE width.
+pub(crate) struct MlaLayout {
+    hidden_size: u32,
+    rank: Option<u32>,
+    pub(crate) rope_dim: Option<u32>,
+}
+
+impl MlaLayout {
+    pub(crate) fn new(hidden_size: u32, rank: Option<u32>, rope_dim: Option<u32>) -> Self {
+        let rank = rank.filter(|&r| r > 0);
+        Self {
+            hidden_size,
+            rank,
+            rope_dim: rank.and(rope_dim),
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        name: &str,
+        dtype: TensorDtype,
+        shape: &[u64],
+    ) -> std::result::Result<(), &'static str> {
+        // Only infer from ordinary, unpacked HF linear weights. Quantized
+        // storage axes, scale tensors and adapter weights are not evidence.
+        if !matches!(
+            dtype,
+            TensorDtype::F16 | TensorDtype::BF16 | TensorDtype::F32 | TensorDtype::F64
+        ) {
+            return Ok(());
+        }
+        let norm = name.ends_with(".kv_a_layernorm.weight");
+        if !norm && !name.ends_with(".kv_a_proj_with_mqa.weight") {
+            return Ok(());
+        }
+        let rank = u64::from(self.rank.ok_or("MLA weights require kv_lora_rank > 0")?);
+        if norm {
+            if shape != [rank] {
+                return Err("kv_a_layernorm width contradicts kv_lora_rank");
+            }
+            return Ok(());
+        }
+        let [rows, cols] = shape else {
+            return Err("kv_a_proj_with_mqa must be a matrix");
+        };
+        if *cols != u64::from(self.hidden_size) {
+            return Err("kv_a_proj_with_mqa input width contradicts hidden_size");
+        }
+        // HF concatenates the latent KV and RoPE key coordinates along
+        // the output axis of a [out_features, in_features] matrix.
+        let rope = rows
+            .checked_sub(rank)
+            .and_then(|width| u32::try_from(width).ok())
+            .ok_or("invalid kv_a_proj_with_mqa output width for kv_lora_rank")?;
+        if self.rope_dim.is_some_and(|dim| dim != rope) {
+            return Err("kv_a_proj_with_mqa output width contradicts qk_rope_head_dim");
+        }
+        self.rope_dim = Some(rope);
+        Ok(())
+    }
+}
+
 impl HfModelConfig {
     /// Parse `config.json` raw bytes and validate required structural fields.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
@@ -591,7 +654,9 @@ impl HfModelConfig {
     pub fn kv_bytes_per_token_per_layer(&self, dtype: TensorDtype) -> Result<u64> {
         let elem_bits = dtype.bit_size();
         let total_bits = if let Some(lora_rank) = self.kv_lora_rank.filter(|&r| r > 0) {
-            let rope_dim = self.qk_rope_head_dim.unwrap_or(0);
+            let rope_dim = self.qk_rope_head_dim.ok_or_else(|| {
+                ShardError::InvalidConfig("unresolved MLA qk_rope_head_dim".into())
+            })?;
             let total_dim = u64::from(lora_rank)
                 .checked_add(u64::from(rope_dim))
                 .ok_or(ShardError::ArithmeticOverflow("MLA kv dim"))?;
@@ -662,6 +727,25 @@ pub(crate) fn validate_layer_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mla_sizing_requires_resolved_width_and_consistent_projection_axes() {
+        let cfg = HfModelConfig::from_json_bytes(
+            br#"{"num_hidden_layers":2,"hidden_size":12,"vocab_size":20,"kv_lora_rank":6}"#,
+        )
+        .unwrap();
+        assert!(cfg.kv_bytes_per_token_per_layer(TensorDtype::BF16).is_err());
+        let mut layout = MlaLayout::new(cfg.hidden_size, cfg.kv_lora_rank, None);
+        let name = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight";
+        layout.observe(name, TensorDtype::U8, &[8, 6]).unwrap();
+        assert_eq!(layout.rope_dim, None);
+        for shape in [&[5, 12][..], &[8, 13], &[8], &[u64::MAX, 12]] {
+            assert!(layout.observe(name, TensorDtype::BF16, shape).is_err());
+        }
+        layout.observe(name, TensorDtype::BF16, &[8, 12]).unwrap();
+        assert_eq!(layout.rope_dim, Some(2));
+        assert!(layout.observe(name, TensorDtype::F32, &[9, 12]).is_err());
+    }
 
     #[test]
     fn text_config_accepts_equivalent_aliases_but_not_conflicting_or_repeated_keys() {

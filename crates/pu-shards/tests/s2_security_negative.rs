@@ -4676,16 +4676,15 @@ fn s2_f3_contradictory_moe_declarations_rejected_and_controls_accepted() {
         );
         ft.insert(
             "model.layers.1.mlp.gate.weight".to_string(),
-            (TensorDtype::BF16, vec![2, 2], vec![0x20u8; 8]),
+            (TensorDtype::BF16, vec![512, 4], vec![0x20u8; 4096]),
         );
-        ft.insert(
-            "model.layers.1.mlp.experts.0.gate_proj.weight".to_string(),
-            (TensorDtype::BF16, vec![2, 2], vec![0x30u8; 8]),
-        );
-        ft.insert(
-            "model.layers.1.mlp.experts.511.gate_proj.weight".to_string(),
-            (TensorDtype::BF16, vec![2, 2], vec![0x40u8; 8]),
-        );
+        // Exactly enough distinct experts, including both ends of the ID space.
+        for expert in (0..31).chain([511]) {
+            ft.insert(
+                format!("model.layers.1.mlp.experts.{expert}.gate_proj.weight"),
+                (TensorDtype::BF16, vec![2, 4], vec![0x30u8; 16]),
+            );
+        }
         write_safetensors_from_slices(&f_hf.join("model.safetensors"), &ft, &BTreeMap::new())
             .unwrap();
 
@@ -4700,6 +4699,7 @@ fn s2_f3_contradictory_moe_declarations_rejected_and_controls_accepted() {
         .unwrap();
         assert_eq!(m.num_routed_experts, 512);
         assert_eq!(m.num_experts_per_tok, 32);
+        assert_eq!(m.per_layer_stats[1].num_routed_experts_present, 32);
         assert_eq!(m.first_k_dense_replace, 1);
         verify_manifest_file(&f_out.join("manifest.json")).unwrap();
         verify_stage_range(&f_out.join("manifest.json"), LayerRange::new(1, 2).unwrap()).unwrap();

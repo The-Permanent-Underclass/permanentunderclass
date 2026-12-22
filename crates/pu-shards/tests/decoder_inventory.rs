@@ -3,7 +3,7 @@ use std::path::Path;
 
 use pu_shards::{
     load_manifest_file, reassemble_model, split_model, verify_manifest_file, verify_stage_range,
-    HfModelConfig, LayerRange, ModelManifest, ShardError, SplitOptions,
+    HfModelConfig, LayerRange, ModelManifest, ShardError, ShardKind, SplitOptions,
     MAX_SAFETENSORS_HEADER_BYTES,
 };
 use safetensors::tensor::{serialize, Dtype, SafeTensors, TensorView};
@@ -212,6 +212,180 @@ fn undeclared_expert_pool_cannot_borrow_ids_from_another_layer() {
     manifest.num_experts_per_tok = 2;
     for err in rejection_errors(&options, &manifest) {
         assert!(matches!(err, ShardError::ManifestValidation(msg) if msg.contains("layer 1")));
+    }
+}
+
+#[test]
+fn declared_pool_does_not_supply_missing_experts() {
+    let dir = tempdir().unwrap();
+    let names = [
+        "model.layers.0.mlp.gate.weight",
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.layers.0.mlp.experts.0.up_proj.weight",
+        "model.layers.0.mlp.experts.0.down_proj.weight",
+        "model.layers.0.mlp.shared_experts.down_proj.weight",
+        "model.layers.1.mlp.experts.0.up_proj.weight",
+        "model.layers.1.mlp.experts.1.up_proj.weight",
+    ];
+    let mut cfg = json!({
+        "num_hidden_layers": 2, "hidden_size": 4, "vocab_size": 16,
+        "n_routed_experts": 2, "num_experts_per_tok": 2
+    });
+    let options = input(dir.path(), &cfg, &names);
+    assert!(
+        matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+        if msg.contains("observed routed expert count (1) at layer 0"))
+    );
+    assert!(!options.output_dir.exists());
+
+    // The same on-disk tensors and hashes are sufficient for top-1 only.
+    cfg["num_experts_per_tok"] = json!(1);
+    let options = input(dir.path(), &cfg, &names);
+    let mut manifest = split_model(&options).unwrap();
+    assert_eq!(manifest.num_routed_experts, 2);
+    assert_eq!(manifest.per_layer_stats[0].num_routed_experts_present, 1);
+    verify_manifest_file(&options.output_dir.join("manifest.json")).unwrap();
+    manifest.num_experts_per_tok = 2;
+    for err in rejection_errors(&options, &manifest) {
+        assert!(matches!(err, ShardError::ManifestValidation(msg)
+            if msg.contains("observed routed expert count (1) at layer 0")));
+    }
+}
+
+#[test]
+fn supplemental_experts_count_toward_the_same_layers_fanout() {
+    let dir = tempdir().unwrap();
+    let cfg = json!({
+        "num_hidden_layers": 2, "hidden_size": 4, "vocab_size": 16,
+        "num_local_experts": 2, "num_experts_per_tok": 2
+    });
+    let first = "model.layers.0.mlp.experts.0.gate_proj.weight";
+    let second = "model.layers.0.mlp.experts.1.gate_proj.weight";
+    let dense = "model.layers.1.mlp.up_proj.weight";
+    let options = input(dir.path(), &cfg, &[first, second, dense]);
+    let mut manifest = split_model(&options).unwrap();
+    // Repackage the same payloads as two individually hashed shards. Keep
+    // the original per-layer counts, totals and top-2 routing contract.
+    let mut single = cfg;
+    single["num_experts_per_tok"] = json!(1);
+    manifest.shards.remove(0);
+    for (label, name) in [("primary", first), ("extra", second)] {
+        let mut part = input(dir.path(), &single, &[name, dense]);
+        part.output_dir = options.output_dir.join(label);
+        let mut shard = split_model(&part).unwrap().shards.remove(0);
+        shard.relative_path = format!("{label}/{}", shard.relative_path);
+        shard.chunks_index_path = format!("{label}/{}", shard.chunks_index_path);
+        if name == second {
+            shard.shard_id = "expert_1".into();
+            shard.kind = ShardKind::RoutedExpert;
+        }
+        manifest.shards.push(shard);
+    }
+    let path = options.output_dir.join("supplemented.json");
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(verify_manifest_file(&path).unwrap().verified_tensors, 3);
+    let report = verify_stage_range(&path, options.ranges[0]).unwrap();
+    assert_eq!(report.verified_shards, 2);
+    assert_eq!(report.verified_tensors, 2);
+}
+
+#[test]
+fn mla_projection_resolves_omitted_width_and_binds_verified_capacity() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = json!({
+        "model_type": "deepseek", "num_hidden_layers": 1, "hidden_size": 16,
+        "vocab_size": 32, "num_attention_heads": 4, "torch_dtype": "float16",
+        "kv_lora_rank": 512
+    });
+    let options = SplitOptions::new(
+        root,
+        root.join("store"),
+        vec![LayerRange::new(0, 1).unwrap()],
+    );
+    let weights = [
+        (
+            "model.layers.0.self_attn.kv_a_layernorm.weight",
+            TensorView::new(Dtype::F16, vec![512], &[1; 1024]).unwrap(),
+        ),
+        (
+            "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
+            TensorView::new(Dtype::F16, vec![576, 16], &[2; 576 * 16 * 2]).unwrap(),
+        ),
+    ];
+    let set_source = |cfg: &Value, count: usize| {
+        fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+        fs::write(
+            root.join("model.safetensors"),
+            serialize(weights.iter().take(count).cloned(), None).unwrap(),
+        )
+        .unwrap();
+    };
+    // The norm establishes rank only, not the width of the RoPE component.
+    set_source(&cfg, 1);
+    assert!(
+        matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+        if msg.contains("qk_rope_head_dim"))
+    );
+    assert!(!options.output_dir.exists());
+    let mut missing_rank = cfg.clone();
+    missing_rank.as_object_mut().unwrap().remove("kv_lora_rank");
+    missing_rank["qk_rope_head_dim"] = json!(64);
+    set_source(&missing_rank, 2);
+    assert!(
+        matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+        if msg.contains("kv_lora_rank"))
+    );
+    assert!(!options.output_dir.exists());
+    for bad in [0, 32, 128] {
+        let mut contradictory = cfg.clone();
+        contradictory["qk_rope_head_dim"] = json!(bad);
+        set_source(&contradictory, 2);
+        assert!(
+            matches!(split_model(&options), Err(ShardError::InvalidConfig(msg))
+            if msg.contains("qk_rope_head_dim"))
+        );
+        assert!(!options.output_dir.exists());
+    }
+
+    set_source(&cfg, 2);
+    let inferred = split_model(&options).unwrap();
+    cfg["qk_rope_head_dim"] = json!(64);
+    set_source(&cfg, 2);
+    let mut explicit = options.clone();
+    explicit.output_dir = root.join("explicit");
+    let control = split_model(&explicit).unwrap();
+    assert_eq!(inferred.shards, control.shards);
+    for (opts, manifest) in [(&options, &inferred), (&explicit, &control)] {
+        let path = opts.output_dir.join("manifest.json");
+        assert_eq!(manifest.qk_rope_head_dim, Some(64));
+        assert_eq!(manifest.kv_bytes_per_token_per_layer, 1_152);
+        assert_eq!(
+            manifest.stage_state_bytes(opts.ranges[0], 4096).unwrap(),
+            4_718_592
+        );
+        assert_eq!(verify_manifest_file(&path).unwrap().verified_tensors, 2);
+        verify_stage_range(&path, opts.ranges[0]).unwrap();
+    }
+    // Replacing the MLA reservation with a smaller GQA reservation must
+    // also fail even if the GQA arithmetic is internally consistent.
+    let mut disguised = inferred.clone();
+    disguised.has_mla = false;
+    disguised.kv_lora_rank = None;
+    disguised.qk_rope_head_dim = None;
+    disguised.kv_bytes_per_token_per_layer = 2 * 4 * 4 * 2;
+    for err in rejection_errors(&options, &disguised) {
+        assert!(matches!(err, ShardError::ManifestValidation(msg) if msg.contains("kv_lora_rank")));
+    }
+    // Both forged tuples pass the arithmetic check, but not the weight shapes.
+    for (rank, rope) in [(512, 0), (480, 96)] {
+        let mut bad = inferred.clone();
+        bad.kv_lora_rank = Some(rank);
+        bad.qk_rope_head_dim = Some(rope);
+        bad.kv_bytes_per_token_per_layer = u64::from(rank + rope) * 2;
+        for err in rejection_errors(&options, &bad) {
+            assert!(matches!(err, ShardError::ManifestValidation(msg) if msg.contains("kv_a_")));
+        }
     }
 }
 

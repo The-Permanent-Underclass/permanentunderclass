@@ -14,7 +14,7 @@ use crate::classify::{
     classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
     TensorPlacement,
 };
-use crate::config::{validate_layer_types, BoundedLayerTypesVec, LayerState};
+use crate::config::{validate_layer_types, BoundedLayerTypesVec, LayerState, MlaLayout};
 use crate::error::{Result, ShardError};
 use crate::json_bounds::JsonObject;
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
@@ -1413,10 +1413,10 @@ impl LayerInventory {
                     "layer {idx} lies within first_k_dense_replace ({dense_prefix}) dense prefix but contains MoE tensors"
                 )));
             }
-            // Without an explicit pool, a wider layer cannot supply another
-            // layer's experts. Fused-only projections do not expose numeric IDs.
+            // The declared pool bounds IDs, not availability. Only distinct
+            // IDs in this layer count; fused-only projections expose no IDs.
             let present = stat.num_routed_experts_present;
-            if pool == 0 && present != 0 && top_k > present {
+            if present != 0 && top_k > present {
                 return Err(invalid(format!(
                     "num_experts_per_tok ({top_k}) exceeds observed routed expert count ({present}) at layer {idx}"
                 )));
@@ -2160,6 +2160,7 @@ impl ModelManifest {
             })?;
 
         let mut inventory = LayerInventory::new(n_layers)?;
+        let mut mla = MlaLayout::new(self.hidden_size, self.kv_lora_rank, self.qk_rope_head_dim);
 
         let mut computed_embed: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_norm: Vec<&ExpectedTensor> = Vec::new();
@@ -2211,6 +2212,10 @@ impl ModelManifest {
                         computed_engram.push(t);
                     }
                     TensorPlacement::Layer { layer_idx, role } => {
+                        if role == LayerTensorRole::Attention {
+                            mla.observe(&t.name, t.dtype, &t.shape)
+                                .map_err(|msg| ShardError::ManifestValidation(msg.into()))?;
+                        }
                         inventory.record(layer_idx, role, t.byte_len)?;
                     }
                 }

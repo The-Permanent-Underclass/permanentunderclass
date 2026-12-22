@@ -9,9 +9,10 @@ use serde::{Deserialize, Deserializer};
 
 use crate::binary_manifest::{ShardKind, NONE_U16};
 use crate::classify::{
-    classify_tensor, validate_layer_ranges, LayerRange, SharedBoundaryKind, TensorPlacement,
+    classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
+    TensorPlacement,
 };
-use crate::config::HfModelConfig;
+use crate::config::{HfModelConfig, MlaLayout};
 use crate::error::{Result, ShardError};
 use crate::json_bounds::{BoundedJsonReader, JsonObject, JsonPolicy};
 use crate::manifest::{
@@ -824,6 +825,11 @@ where
         crate::try_default_vec(options.ranges.len(), "range buckets")?;
 
     let mut inventory = LayerInventory::new(n_layers)?;
+    let mut mla = MlaLayout::new(
+        loaded.config.hidden_size,
+        loaded.config.kv_lora_rank,
+        loaded.config.qk_rope_head_dim,
+    );
     let mut storage_total_bytes: u64 = 0;
 
     let mut first_dtype: Option<TensorDtype> = None;
@@ -851,6 +857,10 @@ where
                 engram_tensors.push(tidx);
             }
             TensorPlacement::Layer { layer_idx, role } => {
+                if role == LayerTensorRole::Attention {
+                    mla.observe(name, tref.descriptor.dtype, &tref.descriptor.shape)
+                        .map_err(|msg| ShardError::InvalidConfig(msg.into()))?;
+                }
                 inventory.record(layer_idx, role, byte_len)?;
 
                 // Ranges are validated, contiguous and sorted, and layer_idx < num_layers.
@@ -859,6 +869,9 @@ where
             }
         }
     }
+
+    // Use one resolved value for both the cache reservation and the manifest.
+    loaded.config.qk_rope_head_dim = mla.rope_dim;
 
     // Reject incomplete models and MoE routing contradictions BEFORE creating `output_dir` (`INV-2`, `S2`).
     let declared_routed_experts = loaded.config.routed_experts().unwrap_or(0);
@@ -1341,11 +1354,7 @@ where
         is_moe: preflight_is_moe,
         has_mla: loaded.config.has_mla(),
         kv_lora_rank: loaded.config.kv_lora_rank.filter(|&r| r > 0),
-        qk_rope_head_dim: if loaded.config.has_mla() {
-            Some(loaded.config.qk_rope_head_dim.unwrap_or(0))
-        } else {
-            None
-        },
+        qk_rope_head_dim: loaded.config.qk_rope_head_dim,
         state_width_multiplier: loaded.config.state_width_multiplier(),
         attn_res_blocks: loaded.config.attn_res_blocks,
         recurrent_state_bytes_per_layer: loaded.config.recurrent_state_bytes_per_layer.unwrap_or(0),
