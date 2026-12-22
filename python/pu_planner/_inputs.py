@@ -9,15 +9,19 @@ from pathlib import Path
 _MAX_JSON_BYTES = 100_000_000
 
 
+class InputError(ValueError):
+    """CLI-safe validation failure. Use only fixed text and schema field names."""
+
+
 def integer(value, field, minimum=0):
     if type(value) is not int or value < minimum:
-        raise ValueError(f"{field} must be an integer >= {minimum}")
+        raise InputError(f"{field} must be an integer >= {minimum}")
     return value
 
 
 def mapping(value, field):
     if not isinstance(value, dict):
-        raise ValueError(f"{field} must be an object")
+        raise InputError(f"{field} must be an object")
     return value
 
 
@@ -25,7 +29,7 @@ def _unique(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("duplicate JSON key")
+            raise InputError("duplicate JSON key")
         result[key] = value
     return result
 
@@ -33,7 +37,7 @@ def _unique(pairs):
 def _finite(value):
     number = float(value)
     if not math.isfinite(number):
-        raise ValueError("non-finite JSON number")
+        raise InputError("non-finite JSON number")
     return number
 
 
@@ -46,17 +50,17 @@ def read_json(path):
     with Path(path).open("rb") as stream:
         length = os.fstat(stream.fileno()).st_size
         if length > _MAX_JSON_BYTES:
-            raise ValueError("JSON exceeds metadata size limit")
+            raise InputError("JSON exceeds metadata size limit")
         # Bound the read even if the file grows after fstat.
         data = stream.read(length)
         if len(data) != length or stream.read(1):
-            raise ValueError("JSON size changed during read")
+            raise InputError("JSON size changed during read")
     return _decode(data)
 
 
 def elements(shape):
     if not isinstance(shape, list):
-        raise ValueError("expected tensor shape array")
+        raise InputError("expected tensor shape array")
     return math.prod(integer(dim, "tensor dimension", 1) for dim in shape)
 
 
@@ -72,11 +76,11 @@ def _header(path):
     with path.open("rb") as stream:
         prefix = stream.read(8)
         if len(prefix) != 8:
-            raise ValueError("truncated safetensors prefix")
+            raise InputError("truncated safetensors prefix")
         length, = struct.unpack("<Q", prefix)
         payload = os.fstat(stream.fileno()).st_size - 8 - length
         if length > _MAX_JSON_BYTES or payload < 0:
-            raise ValueError("invalid safetensors header length")
+            raise InputError("invalid safetensors header length")
         header = mapping(_decode(stream.read(length)), "safetensors header")
 
     header.pop("__metadata__", None)
@@ -85,31 +89,31 @@ def _header(path):
         info = mapping(info, "tensor descriptor")
         offsets = info.get("data_offsets")
         if not isinstance(offsets, list) or len(offsets) != 2:
-            raise ValueError("invalid safetensors offsets")
+            raise InputError("invalid safetensors offsets")
         start, end = (integer(i, "offset") for i in offsets)
         bits = _BITS.get(str(info.get("dtype")))
         if not bits or elements(info.get("shape")) * bits != (end - start) * 8:
-            raise ValueError("inconsistent safetensors dtype, shape or offsets")
+            raise InputError("inconsistent safetensors dtype, shape or offsets")
         spans.append((start, end, name))
     cursor = 0
     sizes = {}
     for start, end, name in sorted(spans):
         if start != cursor:
-            raise ValueError("overlap or hole in safetensors payload")
+            raise InputError("overlap or hole in safetensors payload")
         sizes[name] = end - start
         cursor = end
     if cursor != payload:
-        raise ValueError("safetensors payload length mismatch")
+        raise InputError("safetensors payload length mismatch")
     return sizes
 
 
 def _local(directory, filename):
     # A weight_map is data, not authority to open arbitrary paths or URLs.
     if not isinstance(filename, str) or not filename or any(c in filename for c in "/\\:\0"):
-        raise ValueError("expected a local shard filename")
+        raise InputError("expected a local shard filename")
     path = directory / filename
     if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError("expected regular file beside index")
+        raise InputError("expected regular file beside index")
     return path
 
 
@@ -117,7 +121,7 @@ def tensor_metadata(index_path):
     index = mapping(read_json(index_path), "index")
     weights = mapping(index.get("weight_map"), "weight_map")
     if not weights:
-        raise ValueError("empty weight_map")
+        raise InputError("empty weight_map")
     metadata = mapping(index.get("metadata", {}), "metadata")
     if "total_size" in metadata:
         integer(metadata["total_size"], "total_size", 1)
@@ -128,13 +132,13 @@ def tensor_metadata(index_path):
             values = index.get(key, metadata.get(key))
             if isinstance(values, str):
                 if not values.endswith(".json"):
-                    raise ValueError("expected a JSON tensor sidecar")
+                    raise InputError("expected a JSON tensor sidecar")
                 values = read_json(_local(directory, values))
         else:
             path = _local(directory, key + ".json")
             values = read_json(path) if path.exists() else {}
         if mapping(values, key).keys() - weights.keys():
-            raise ValueError("sidecar contains unknown tensors")
+            raise InputError("sidecar contains unknown tensors")
         return values
 
     sizes = {k: integer(v, "tensor_bytes", 1) for k, v in sidecar("tensor_bytes").items()}
@@ -144,11 +148,11 @@ def tensor_metadata(index_path):
     active = {k: integer(v, "tensor_active_bytes") for k, v in sidecar("tensor_active_bytes").items()}
     dtypes = sidecar("tensor_dtypes")
     if not all(isinstance(v, str) for v in dtypes.values()):
-        raise ValueError("invalid tensor dtype")
+        raise InputError("invalid tensor dtype")
     shards = {}
     for name, filename in weights.items():
         if not isinstance(filename, str):
-            raise ValueError("invalid shard name")
+            raise InputError("invalid shard name")
         shards.setdefault(filename, []).append(name)
     for filename, names in shards.items():
         path = _local(directory, filename)
@@ -156,6 +160,6 @@ def tensor_metadata(index_path):
             header = _header(path)
             for name in names:
                 if name not in header or sizes.get(name, header[name]) != header[name]:
-                    raise ValueError("index disagrees with safetensors header")
+                    raise InputError("index disagrees with safetensors header")
                 sizes[name] = header[name]
     return weights, sizes, shapes, active, dtypes

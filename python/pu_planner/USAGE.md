@@ -74,4 +74,4 @@ If none fits, a capacity DP tries alternative orders. It drops inventories that 
 
 `largest-remainder` apportions layers by net capacity across the full histogram. It expands at most `L` slots, largest available capacity first, breaking ties in input order. It then minimizes deviations from those quotas under byte and cut constraints. If that order cannot fit, it retries with the ring planner.
 
-Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no byte-feasible legal split found, `2` invalid input.
+Both commands emit JSON; `--json` removes indentation. Stage ranges are half-open. Exit codes: `0` success, `1` no byte-feasible legal split found, `2` invalid input. On failure, stdout stays empty. CLI diagnostics omit tensor names, file paths and rejected argument values.

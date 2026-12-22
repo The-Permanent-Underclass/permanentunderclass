@@ -614,6 +614,35 @@ class PlannerTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 load_fleet(self.fleet)
 
+    def test_tensor_validation_errors_do_not_include_manifest_names(self):
+        self.small((40,))
+        for name, hint in (
+            ("model.layers.0.canary.weight", "projection width"),
+            ("model.layers.0.self_attn.canary.weight", "tensor shape"),
+            ("model.layers.0.canary", "tensor suffix"),
+            ("model.canary.weight", "boundary tensor"),
+        ):
+            with self.subTest(hint=hint):
+                self.index.write_text(json.dumps({"weight_map": {name: "m.safetensors"}}))
+                with self.assertRaisesRegex(ValueError, hint) as caught:
+                    load_model(self.config, self.index)
+                self.assertNotIn("canary", str(caught.exception))
+                self.cli(code=2)
+
+    def test_cli_does_not_echo_paths_or_rejected_arguments(self):
+        self.small((40,))
+        # The CLI helper checks empty stdout, no traceback and no canary in stderr.
+        for flags in (("--canary",), ("--weight-dtype", "canary"), ("--ctx-len", "canary"),
+                      ("--forbidden-cuts", "canary"), ("--index", self.root / "canary.json")):
+            with self.subTest(flags=flags):
+                self.cli(*flags, code=2)
+        index = json.loads(self.index.read_text())
+        index["tensor_bytes"] = "missing-canary.json"
+        self.index.write_text(json.dumps(index))
+        for command in ("size", "plan"):
+            with self.subTest(command=command):
+                self.cli(command=command, code=2)
+
     def test_bad_args_and_malformed_or_incomplete_manifests(self):
         self.small()
         for flag, value in (("--ctx-len", "-1"), ("--batch-size", "0"), ("--forbidden-cuts", "4"),

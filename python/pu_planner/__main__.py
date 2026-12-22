@@ -6,7 +6,14 @@ import sys
 from pathlib import Path
 
 from . import Infeasible, load_fleet, load_model, plan
+from ._inputs import InputError
 from .model import KV_BYTES, RATES
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes rejected values and unknown flags in its message.
+        super().error("invalid arguments; see --help for supported options")
 
 
 def _cuts(text):
@@ -14,7 +21,7 @@ def _cuts(text):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="pu_planner", description=__doc__)
+    parser = _Parser(prog="pu_planner", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     size = commands.add_parser("size", help="report weight, boundary and KV bytes")
     split = commands.add_parser("plan", help="choose contiguous cuts on an aggregate fleet")
@@ -44,10 +51,18 @@ def main(argv=None):
     except Infeasible as error:
         print(f"infeasible: {error}", file=sys.stderr)
         return 1
-    except (ValueError, OSError, OverflowError, RecursionError) as error:
+    except InputError as error:
         print(f"invalid input: {error}", file=sys.stderr)
-        return 2
-    return 0
+    # Standard exceptions can include filenames or fragments of untrusted input.
+    except OSError:
+        print("invalid input: cannot access local file", file=sys.stderr)
+    except json.JSONDecodeError as error:
+        print(f"invalid input: malformed JSON at line {error.lineno}, column {error.colno}", file=sys.stderr)
+    except (ValueError, OverflowError, RecursionError):
+        print("invalid input: check encoding, numeric range and nesting depth", file=sys.stderr)
+    else:
+        return 0
+    return 2
 
 
 if __name__ == "__main__":

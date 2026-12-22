@@ -4,7 +4,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from ._inputs import integer, mapping, read_json, tensor_metadata
+from ._inputs import InputError, integer, mapping, read_json, tensor_metadata
 
 # Effective bytes per 64 parameters, including group metadata. Round each
 # inferred tensor up to a whole byte without converting counts to floats.
@@ -29,18 +29,18 @@ def _dtype(config, requested):
             dtype = "fp8"
         elif method in ("int4", "int4_g128") or bits == 4 or quant.get("load_in_4bit") is True:
             if quant.get("group_size", 128) != 128:
-                raise ValueError("expected int4 group_size 128")
+                raise InputError("expected int4 group_size 128")
             dtype = "int4_g128"
         elif method == "int8" or bits == 8 or quant.get("load_in_8bit") is True:
             dtype = "int8"
         else:
-            raise ValueError("unsupported quantization_config; specify --weight-dtype")
+            raise InputError("unsupported quantization_config; specify --weight-dtype")
     else:
         name = str(config.get("torch_dtype", config.get("dtype", "bf16"))).lower()
         dtype = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32",
                  "float8_e4m3fn": "fp8", "float8_e5m2": "fp8"}.get(name, name)
     if dtype not in RATES:
-        raise ValueError("unsupported weight dtype")
+        raise InputError("unsupported weight dtype")
     return dtype
 
 
@@ -57,16 +57,16 @@ class _Dimensions:
         heads = dim("num_attention_heads")
         kv_heads = dim("num_key_value_heads", heads)
         if heads % kv_heads:
-            raise ValueError("KV heads must divide attention heads")
+            raise InputError("KV heads must divide attention heads")
         self.experts = dim("n_routed_experts", config.get("num_local_experts", config.get("num_experts", 0)), 0)
         self.shared = dim("n_shared_experts", 0, 0)
         self.prefix = dim("first_k_dense_replace", 0, 0)
         if self.prefix > self.layers:
-            raise ValueError("invalid dense prefix")
+            raise InputError("invalid dense prefix")
         # HF top_k can also mean sampling. Prefer the explicit router field.
         self.top_k = config.get("num_experts_per_tok", config.get("top_k") if self.experts else None)
         if self.top_k is not None and integer(self.top_k, "num_experts_per_tok", 1) > min(32, self.experts):
-            raise ValueError("router top_k exceeds expert count or 32")
+            raise InputError("router top_k exceeds expert count or 32")
         self.ffn = dim("intermediate_size") if "intermediate_size" in config else None
         self.moe_ffn = dim("moe_intermediate_size") if "moe_intermediate_size" in config else self.ffn
         self.norms = {"input_layernorm": d, "post_attention_layernorm": d}
@@ -95,7 +95,7 @@ class _Dimensions:
                 if "layer_states" in options:
                     self.kv_elements = None  # Each layer supplies its own layout.
                     return
-                raise ValueError("cannot derive head_dim")
+                raise InputError("cannot derive head_dim")
             head = dim("head_dim", d // heads)
             self.kv_elements = 2 * kv_heads * head
             self.attention.update(q_proj=(heads * head, d), k_proj=(kv_heads * head, d),
@@ -109,7 +109,7 @@ class _Dimensions:
         if part not in ("weight", "bias"):
             if name == "mlp.gate.e_score_correction_bias" and self.experts and layer >= self.prefix:
                 return (self.experts,)
-            raise ValueError(f"unsupported tensor {name}; supply tensor_bytes or tensor_shapes")
+            raise InputError("unsupported tensor suffix; supply tensor_bytes or tensor_shapes")
         if stem in self.norms:
             return (self.norms[stem],)
         if stem.startswith("self_attn."):
@@ -122,7 +122,7 @@ class _Dimensions:
             packed = 1
             if match := _EXPERT.fullmatch(group):
                 if layer < self.prefix or int(match[1]) >= self.experts:
-                    raise ValueError("expert outside configured MoE range")
+                    raise InputError("expert outside configured MoE range")
                 width = self.moe_ffn
             elif group == "mlp.shared_experts" and self.shared and self.experts and layer >= self.prefix:
                 width = (self.moe_ffn or 0) * self.shared
@@ -131,13 +131,13 @@ class _Dimensions:
             elif group != "mlp":
                 width = None
             if not width:
-                raise ValueError(f"cannot infer {name}; supply dimensions or tensor_bytes")
+                raise InputError("cannot infer projection width; supply dimensions or tensor_bytes")
             dims = {"gate_proj": (width, self.d), "up_proj": (width, self.d),
                     "down_proj": (self.d, width), "gate_up_proj": (2 * width, self.d)}.get(proj)
             if dims and packed > 1:
                 dims = (packed, *dims)
         if not dims:
-            raise ValueError(f"cannot infer {name}; supply tensor_bytes or tensor_shapes")
+            raise InputError("cannot infer tensor shape; supply tensor_bytes or tensor_shapes")
         return dims[:-1] if part == "bias" else dims
 
 
@@ -153,12 +153,12 @@ def _states(options, dims, kv_dtype):
         return (_State(dims.kv_elements * KV_BYTES[kv_dtype]),) * dims.layers
     rows = options["layer_states"]
     if not isinstance(rows, list) or len(rows) != dims.layers:
-        raise ValueError("expected one state layout per layer")
+        raise InputError("expected one state layout per layer")
     states = []
     fields = {"kv_elements_per_token", "recurrent_bytes_per_sequence", "window_tokens"}
     for row in rows:
         if mapping(row, "layer state").keys() - fields:
-            raise ValueError("unknown layer state field")
+            raise InputError("unknown layer state field")
         elements = integer(row.get("kv_elements_per_token"), "kv_elements_per_token")
         recurrent = integer(row.get("recurrent_bytes_per_sequence", 0), "recurrent_bytes_per_sequence")
         window = integer(row["window_tokens"], "window_tokens", 1) if "window_tokens" in row else None
@@ -221,7 +221,7 @@ def _shape(dims, layer, suffix, config):
     shape = dims.shape(layer, suffix.removesuffix("_scale_inv"))
     block = config.get("quantization_config", {}).get("weight_block_size")
     if not isinstance(block, list) or len(block) != len(shape):
-        raise ValueError("invalid weight_block_size")
+        raise InputError("invalid weight_block_size")
     return tuple((n - 1) // integer(b, "block size", 1) + 1 for n, b in zip(shape, block))
 
 
@@ -244,21 +244,21 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
     config = {name: value for name, value in config.items() if value is not None}
     options = mapping(config.get("pu_planner", {}), "pu_planner")
     if options.keys() - {"layer_states", "boundary_bytes_per_token"}:
-        raise ValueError("unknown pu_planner field")
+        raise InputError("unknown pu_planner field")
     dims = _Dimensions(config, options)
     dtype = _dtype(config, weight_dtype)
     if kv_dtype not in KV_BYTES:
-        raise ValueError("unsupported KV dtype")
+        raise InputError("unsupported KV dtype")
     weights, sizes, shapes, active, dtypes = tensor_metadata(index_path)
     if len(weights) < dims.layers:
-        raise ValueError("index missing layers")
+        raise InputError("index missing layers")
     if any(value not in RATES for value in dtypes.values()):
-        raise ValueError("unsupported tensor dtype")
+        raise InputError("unsupported tensor dtype")
     states = _states(options, dims, kv_dtype)
     boundaries = options.get("boundary_bytes_per_token", 2 * dims.d)
     if isinstance(boundaries, list):
         if len(boundaries) != dims.layers + 1:
-            raise ValueError("expected one payload size per boundary")
+            raise InputError("expected one payload size per boundary")
         boundaries = tuple(integer(b, "boundary_bytes_per_token", 1) for b in boundaries)
     else:
         boundaries = (integer(boundaries, "boundary_bytes_per_token", 1),) * (dims.layers + 1)
@@ -271,12 +271,12 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
         if match:
             layer, suffix = int(match[1]), match[2]
             if layer >= dims.layers:
-                raise ValueError("layer outside configured range")
+                raise InputError("layer outside configured range")
         else:
             layer = None
             suffix = _SHARED.get(key.removeprefix("model."))
             if not suffix:
-                raise ValueError(f"unknown model boundary: {name}")
+                raise InputError("unknown model boundary tensor")
 
         if name in sizes:
             size = sizes[name]
@@ -286,15 +286,15 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
             size = _tensor_bytes(shape, dtypes.get(name, default))
         if layer is not None:
             if active.get(name, size) > size:
-                raise ValueError("active bytes exceed tensor storage")
+                raise InputError("active bytes exceed tensor storage")
             layers[layer] += size
             resident[layer] += active.get(name, size)
         else:
             if name in active:
-                raise ValueError("shared tensors must be fully resident")
+                raise InputError("shared tensors must be fully resident")
             shared[suffix] += size
     if not all(layers):
-        raise ValueError("index missing layers")
+        raise InputError("index missing layers")
     per_token = _uniform([s.kv_bytes_per_token for s in states])
     return Model(dims.d, dtype, kv_dtype, tuple(layers), per_token, shared,
                  layer_active_weight_bytes=tuple(resident), layer_states=states,

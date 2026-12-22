@@ -7,6 +7,7 @@ from heapq import nlargest, nsmallest
 from itertools import accumulate, islice, pairwise
 from math import isfinite
 
+from ._inputs import InputError
 from .fleet import Slot
 from .model import RATES, Model
 
@@ -24,7 +25,7 @@ _GUARD_MBPS = 10.0
 
 def _finite_time(value):
     if not isfinite(value):
-        raise ValueError("timing exceeds finite range")
+        raise InputError("timing exceeds finite range")
     return value
 
 
@@ -48,7 +49,7 @@ class _Problem:
     def __init__(self, model, summary, remote, forbidden):
         self.length = len(model.layer_weight_bytes)
         if any(type(c) is not int or not 0 < c < self.length for c in forbidden):
-            raise ValueError("forbidden cuts must be internal layer boundaries")
+            raise InputError("forbidden cuts must be internal layer boundaries")
         self.cuts = [c for c in range(self.length + 1) if c not in forbidden]
         weights = list(summary["layer_active_weight_bytes"])
         self.offloaded = list(accumulate((s - w for s, w in zip(model.layer_weight_bytes, weights)), initial=0))
@@ -396,7 +397,7 @@ def plan(model: Model, fleet, *, ctx_len=4096, batch_size=1, strategy="dp",
     for slot in fleet:
         slot.validate_rates()
     if strategy not in ("dp", "largest-remainder"):
-        raise ValueError("unknown strategy")
+        raise InputError("unknown strategy")
     fleet = {s: n for s, n in fleet.items() if s.available > 0 and n > 0}
     # Fully offloaded layers can require zero resident bytes but still need a slot.
     if not fleet:
