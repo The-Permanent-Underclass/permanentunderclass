@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import resource
 
 import numpy as np
 from safetensors import safe_open
@@ -13,6 +14,13 @@ if __package__:
     from .execution import Execution
 else:
     from execution import Execution
+
+
+def host_memory_limit():
+    # The sandbox installs both soft limits before exec. A standalone worker
+    # without either limit still gets the default CPU sandbox ceiling.
+    limits = (resource.getrlimit(key)[0] for key in (resource.RLIMIT_AS, resource.RLIMIT_DATA))
+    return min((n for n in limits if n != resource.RLIM_INFINITY), default=4 << 30)
 
 
 def read_weights(paths):
@@ -241,6 +249,7 @@ class DecoderLayer:
         width, inner = cfg['hidden_size'], cfg['intermediate_size']
 
         self.weight_bytes = 0
+        self.mapped_bytes = 0
         self.dtype = execution.torch_dtype
 
         def take(name, *shape):
@@ -249,10 +258,14 @@ class DecoderLayer:
             self.weight_bytes += math.prod(shape) * dtype.itemsize
             if remaining is not None and self.weight_bytes > remaining:
                 raise ValueError('ERR_VRAM_LIMIT')
+            source = weights[prefix + name]
             weight = take_weight(weights, prefix + name, *shape)
             # A synchronous cross-device dtype conversion may run the copy
             # kernel on the host. Cast first, then transfer exactly the charge.
-            return cast(weight, dtype).to(device=execution.device)
+            result = cast(weight, dtype).to(device=execution.device)
+            if result is source:
+                self.mapped_bytes += result.nbytes
+            return result
 
         self.pre = take('input_layernorm.weight', width)
         self.post = take('post_attention_layernorm.weight', width)
@@ -328,7 +341,13 @@ class DecoderStage:
                 or not 0 < theta < math.inf or not 0 < cfg['rms_norm_eps'] < math.inf
                 or not dim or dim % 2 or not heads or not kv_heads or heads % kv_heads):
             raise ValueError
-        weights = read_weights(root / name for name in plan['ro_shard_paths'])
+        if not self.cuda:
+            # Snapshot before loading this stage. Linux reports peak RSS in KiB;
+            # keep at least 1 GiB for Python, shared mappings and native scratch
+            # since unfaulted virtual mappings are not reflected in RSS.
+            self.runtime_bytes = max(1 << 30, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)
+        paths = [root / name for name in plan['ro_shard_paths']]
+        weights = read_weights(paths)
         self.storage_bytes = plan['storage_bytes']
         self.active_vram_bytes = plan['active_vram_bytes']
         if (sum(t.nbytes for t in weights.values()) != self.storage_bytes
@@ -351,6 +370,15 @@ class DecoderStage:
         # Include allocator rounding for all resident model tensors.
         self.resident_bytes = (max(self.weight_bytes, torch.cuda.memory_allocated(self.device))
                                if self.cuda else self.weight_bytes)
+        if not self.cuda:
+            # Even one unconverted norm can retain a whole safetensors mmap.
+            # Charge host-only mapping overhead separately from tensor storage.
+            mapped = sum(layer.mapped_bytes for layer in self.layers)
+            self.mapping_overhead = 0
+            if mapped:
+                page = resource.getpagesize()
+                files = sum((path.stat().st_size + page - 1) // page * page for path in paths)
+                self.mapping_overhead = files - mapped
         self.inner = max(cfg['intermediate_size'], cfg.get('moe_intermediate_size', 0))
         self.experts = plan['experts']
         self.top_k = plan['top_k']
@@ -404,14 +432,38 @@ class DecoderStage:
         end = self.pos + length
         if batch != self.batch or width != self.width or not 0 < length or end > self.capacity:
             return False
-        if not self.cuda:
-            return True
-        return self.forward_bytes(batch, length) <= self.max_vram_bytes
+        limit = self.max_vram_bytes if self.cuda else host_memory_limit()
+        return self.forward_bytes(batch, length) <= limit
+
+    def _cpu_workspace(self, batch, length, end):
+        rows = batch * length
+        size = self.dtype.itemsize
+        # PU01 stays FP32/int32. The request backing array and output coexist
+        # with the per-array bytes and joined frame during response encoding.
+        buffers = 4 * rows * (self.width + 1) * 4
+        # Layers and experts run serially. A single expert can receive every
+        # row. Charge gate, SiLU, up and product at the actual projection dtype.
+        projections = size * rows * (3 * self.width + 3 * self.projected
+                                     + 2 * self.kv_projected + 4 * self.inner)
+        # FP32 residuals, RMSNorm, RoPE, casts, gathered rows and accumulation;
+        # router logits, top-k scratch, scores, int64 IDs and selection indices.
+        fp32 = 4 * rows * (12 * self.width + 16 * self.projected)
+        routing = rows * (24 * self.experts + 64 * self.top_k)
+        # PagedCache may concatenate K/V. CPU SDPA's math path can then widen
+        # both to FP32 and repeat/pack them at query-head width for GQA.
+        prefix = batch * end * (2 * (size + 4) * self.kv_projected + 4 * 4 * self.projected)
+        # Scores, scaled/masked scores, softmax, masks and int64 key positions.
+        attention = 20 * rows * self.heads * end + 8 * end
+        return buffers + projections + fp32 + routing + prefix + attention
 
     def forward_bytes(self, batch, length):
-        """CUDA live-storage upper bound, before reading a cut's tensor bytes."""
+        """Charge live storage before reading a cut's tensor bytes."""
         rows = batch * length
         end = self.pos + length
+        if not self.cuda:
+            return (self.runtime_bytes + self.resident_bytes + self.mapping_overhead
+                    + self.reserved_kv_bytes + len(self.anchors)
+                    + self._cpu_workspace(batch, length, end))
         # One default stream: :4096:8 cuBLAS plus 4096 KiB cuBLASLt.
         # Allow 512-byte allocator rounding for each KV page and temporary.
         pages = (self.capacity + PagedCache.PAGE - 1) // PagedCache.PAGE

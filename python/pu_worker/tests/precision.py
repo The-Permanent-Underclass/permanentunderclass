@@ -15,7 +15,14 @@ class MeasuredSplit(SplitModel):
         reply = super()._rpc(op, frame)
         if op == w.FORWARD:
             self.boundary = reply.hidden
+            self.returned_anchor = reply.anchor
         return reply
+
+    def snapshot(self, logits):
+        # Copy now: a rewind overwrites cursor history. Compare bytes rather
+        # than float values so a change in the sign of zero is visible too.
+        assert self.boundary.dtype == logits.dtype == torch.float32
+        return self.boundary.numpy().tobytes(), logits.numpy().tobytes(), self.returned_anchor
 
 
 def evidence(position, hidden, logits, *, expert_ids=None):

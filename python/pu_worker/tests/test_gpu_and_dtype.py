@@ -103,18 +103,21 @@ def check_split(store, verifier, dtype, device, profile, **options):
         for _ in range(9):
             actual, sample = measure(client, ref, prefix, ids)
             samples.append(sample)
-            replay.append((ids, actual, client.anchors[client.pos]))
+            replay.append((ids, actual, client.snapshot(actual)))
             ids = actual[:, -1].argmax(-1, keepdim=True)
             prefix = torch.cat((prefix, ids), 1)
         for pin in pins:
             result = run_verifier(verifier, 'verify', pair, samples, pin)
             assert result.returncode == 0, result.stderr
-        client.rewind(PROMPT.size(1))
-        for ids, logits, anchor in replay[1:]:
-            assert torch.equal(client.forward(ids), logits)
-            assert client.anchors[client.pos] == anchor
-        client.rewind(0)
-        assert torch.equal(client.forward(PROMPT), replay[0][1])
+        # Replay the cached suffix, then rebuild from the same prefill and
+        # all eight original inputs. Compare every measured FP32 bit and anchor.
+        for position, calls in [(PROMPT.size(1), replay[1:]), (0, replay)]:
+            client.rewind(position)
+            for ids, logits, snapshot in calls:
+                actual = client.forward(ids)
+                assert torch.equal(actual, logits)
+                assert client.anchors[client.pos] == snapshot[2]
+                assert client.snapshot(actual) == snapshot
         client.free()
         assert (client.active_sessions, client.free_acks) == (0, 3)
     assert all(not Path(f'/proc/{pid}').exists() for pid in client.pids)
