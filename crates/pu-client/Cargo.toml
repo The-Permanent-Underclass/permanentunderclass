@@ -1,0 +1,19 @@
+[package]
+name = "pu-client"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Verified split inference, durable token commits and onion stage recovery"
+
+[dependencies]
+blake3 = "1"
+crc32c = "0.6"
+getrandom = "0.4"
+pu-net = { path = "../pu-net" }
+pu-proto = { path = "../pu-proto" }
+pu-verify = { path = "../pu-verify" }
+rustix = { version = "1", features = ["fs", "process"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
