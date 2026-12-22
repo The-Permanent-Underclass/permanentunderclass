@@ -1,4 +1,9 @@
-# Permanent Underclass
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/readme-dark.svg">
+    <img src="docs/brand/readme-light.svg" alt="Permanent Underclass" width="420">
+  </picture>
+</h1>
 
 > To democratize frontier open-weight AI by building a secure, anonymous distributed network that turns ordinary computers people already own into shared infrastructure for inference and training.
 
