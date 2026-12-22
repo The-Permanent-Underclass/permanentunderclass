@@ -33,7 +33,8 @@ pub use manifest::{
 pub use merkle::{
     compute_merkle_root, decode_chunks_index, encode_chunks_index, hash_chunk_leaf,
     hash_internal_node, proof_for_chunk, validate_chunk_size, verify_chunk_proof, ChunkMerkleProof,
-    StreamingChunkHasher, StreamingMerkleRoot, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
+    StreamingChunkHasher, StreamingMerkleRoot, StreamingShardOutput, StreamingShardWriter,
+    DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE,
 };
 pub use path_safety::{check_no_symlinks, validate_safe_rel_path};
 pub use reassembler::{reassemble_model, ReassembleReport};

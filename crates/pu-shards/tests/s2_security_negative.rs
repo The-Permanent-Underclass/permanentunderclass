@@ -8,13 +8,17 @@ use pu_shards::{
     compute_merkle_root, encode_chunks_index, hash_chunk_leaf, load_manifest_file,
     parse_safetensors_header, reassemble_model, split_model, validate_safe_rel_path,
     verify_manifest_file, verify_shard_entry, verify_stage_range, write_safetensors_from_slices,
-    LayerRange, ModelManifest, ShardError, ShardKind, SplitOptions, TensorDtype, MAX_CHUNK_SIZE,
-    MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_MODEL_LAYERS,
-    MAX_SAFETENSORS_HEADER_BYTES,
+    ExpectedTensor, LayerRange, ModelManifest, ShardEntry, ShardError, ShardKind, SplitOptions,
+    TensorDtype, MAX_CHUNK_SIZE, MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES,
+    MAX_MANIFEST_JSON_BYTES, MAX_MODEL_LAYERS, MAX_SAFETENSORS_HEADER_BYTES,
 };
 use tempfile::tempdir;
 
 fn make_small_model(dir: &Path) {
+    make_small_model_with_seed(dir, 0);
+}
+
+fn make_small_model_with_seed(dir: &Path, seed: u8) {
     let config = serde_json::json!({
         "architectures": ["LlamaForCausalLM"],
         "model_type": "llama",
@@ -36,7 +40,7 @@ fn make_small_model(dir: &Path) {
     let mut add = |name: &str, dtype: TensorDtype, shape: Vec<u64>, fill: u8| {
         let len = dtype.checked_byte_len(&shape).unwrap() as usize;
         let data: Vec<u8> = (0..len)
-            .map(|i| fill.wrapping_add((i % 251) as u8))
+            .map(|i| fill.wrapping_add(seed).wrapping_add((i % 251) as u8))
             .collect();
         tensors.insert(name.to_string(), (dtype, shape, data));
     };
@@ -1099,11 +1103,11 @@ fn s2_failed_or_repeat_split_preserves_existing_immutable_store_without_part_fil
     fs::create_dir_all(&hf_b_bad_kv).unwrap();
     fs::create_dir_all(&hf_b_valid).unwrap();
 
-    make_small_model(&hf_a);
-    make_small_model(&hf_b_bad_kv);
-    make_small_model(&hf_b_valid);
+    make_small_model_with_seed(&hf_a, 0);
+    make_small_model_with_seed(&hf_b_bad_kv, 17);
+    make_small_model_with_seed(&hf_b_valid, 42);
 
-    // Mutate weights in hf_b_bad_kv and set KV heads/head_dim so kv_bytes exceeds u32::MAX.
+    // Set KV heads/head_dim in hf_b_bad_kv so kv_bytes exceeds u32::MAX.
     let bad_cfg = serde_json::json!({
         "architectures": ["LlamaForCausalLM"],
         "model_type": "llama",
@@ -1275,12 +1279,26 @@ fn s2_duplicate_source_tensors_and_duplicate_json_keys_rejected() {
         );
     }
 
-    // 3. Duplicate key inside `model.safetensors.index.json` `weight_map` rejected.
+    // 3. Duplicate key inside `model.safetensors.index.json` `weight_map` rejected on an
+    //    otherwise complete, valid index (so silent key collapse would have succeeded).
     {
         let hf_dir = tmp.path().join("dup_index_json_hf");
         fs::create_dir_all(&hf_dir).unwrap();
         make_small_model(&hf_dir);
-        let dup_index = r#"{"weight_map":{"model.layers.0.self_attn.q_proj.weight":"model.safetensors","model.layers.0.self_attn.q_proj.weight":"model.safetensors"}}"#;
+        let dup_index = r#"{"weight_map":{
+            "lm_head.weight":"model.safetensors",
+            "model.embed_tokens.weight":"model.safetensors",
+            "model.layers.0.mlp.gate_proj.weight":"model.safetensors",
+            "model.layers.0.self_attn.q_proj.weight":"model.safetensors",
+            "model.layers.0.self_attn.q_proj.weight":"model.safetensors",
+            "model.layers.1.mlp.gate_proj.weight":"model.safetensors",
+            "model.layers.1.self_attn.q_proj.weight":"model.safetensors",
+            "model.layers.2.mlp.gate_proj.weight":"model.safetensors",
+            "model.layers.2.self_attn.q_proj.weight":"model.safetensors",
+            "model.layers.3.mlp.gate_proj.weight":"model.safetensors",
+            "model.layers.3.self_attn.q_proj.weight":"model.safetensors",
+            "model.norm.weight":"model.safetensors"
+        }}"#;
         fs::write(hf_dir.join("model.safetensors.index.json"), dup_index).unwrap();
 
         let opts = SplitOptions::new(
@@ -1288,6 +1306,568 @@ fn s2_duplicate_source_tensors_and_duplicate_json_keys_rejected() {
             tmp.path().join("dup_index_json_out"),
             vec![LayerRange::new(0, 4).unwrap()],
         );
-        assert!(split_model(&opts).is_err());
+        let err = split_model(&opts).unwrap_err();
+        assert!(
+            matches!(err, ShardError::Json { .. })
+                && err.to_string().contains("duplicate JSON key"),
+            "expected duplicate JSON key error on complete weight_map, got: {err}"
+        );
     }
+}
+
+#[test]
+fn s2_stage_verification_covers_exact_and_overlapping_supplemental_shards() {
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    // Build a 2-layer model where each layer has attention + MLP tensors.
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "hidden_size": 8,
+        "vocab_size": 16,
+        "num_attention_heads": 2,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "model.embed_tokens.weight".to_string(),
+        (TensorDtype::F32, vec![16, 8], vec![0x01u8; 512]),
+    );
+    tensors.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![8, 8], vec![0x10u8; 256]),
+    );
+    tensors.insert(
+        "model.layers.0.mlp.gate_proj.weight".to_string(),
+        (TensorDtype::F32, vec![8, 8], vec![0x11u8; 256]),
+    );
+    tensors.insert(
+        "model.layers.1.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![8, 8], vec![0x20u8; 256]),
+    );
+    tensors.insert(
+        "model.layers.1.mlp.gate_proj.weight".to_string(),
+        (TensorDtype::F32, vec![8, 8], vec![0x21u8; 256]),
+    );
+    write_safetensors_from_slices(
+        &hf_dir.join("model.safetensors"),
+        &tensors,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let mut opts = SplitOptions::new(
+        &hf_dir,
+        &store_dir,
+        vec![
+            LayerRange::new(0, 1).unwrap(),
+            LayerRange::new(1, 2).unwrap(),
+        ],
+    );
+    opts.chunk_size = 64;
+    let mut manifest = split_model(&opts).unwrap();
+
+    // Repackage layer 0 and layer 1 so:
+    // - `layers_0000_0001` (LayerRange [0, 1)) holds layer 0 MLP only,
+    // - `layers_0001_0002` (LayerRange [1, 2)) holds layer 1 MLP only,
+    // - `attn_0000_0002` (supplemental Attn [0, 2)) holds BOTH layer 0 & layer 1 attention tensors
+    //   (testing overlapping supplemental ranges across stages 0-1 and 1-2!).
+    let write_hashed_shard = |rel_path: &str,
+                              idx_path: &str,
+                              shard_tensors: &BTreeMap<
+        String,
+        (TensorDtype, Vec<u64>, Vec<u8>),
+    >,
+                              chunk_size: usize| {
+        write_safetensors_from_slices(&store_dir.join(rel_path), shard_tensors, &BTreeMap::new())
+            .unwrap();
+        let raw = fs::read(store_dir.join(rel_path)).unwrap();
+        let leaves: Vec<[u8; 32]> = raw
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(i, c)| hash_chunk_leaf(i as u32, c))
+            .collect();
+        let root = compute_merkle_root(&leaves).unwrap();
+        fs::write(store_dir.join(idx_path), encode_chunks_index(&leaves)).unwrap();
+        let expected: Vec<ExpectedTensor> = shard_tensors
+            .iter()
+            .map(|(name, (dtype, shape, data))| ExpectedTensor {
+                name: name.clone(),
+                dtype: *dtype,
+                shape: shape.clone(),
+                byte_len: data.len() as u64,
+            })
+            .collect();
+        (
+            raw.len() as u64,
+            leaves.len() as u32,
+            hex::encode(root),
+            expected,
+        )
+    };
+
+    let mut l0_mlp = BTreeMap::new();
+    l0_mlp.insert(
+        "model.layers.0.mlp.gate_proj.weight".to_string(),
+        tensors["model.layers.0.mlp.gate_proj.weight"].clone(),
+    );
+    let mut l1_mlp = BTreeMap::new();
+    l1_mlp.insert(
+        "model.layers.1.mlp.gate_proj.weight".to_string(),
+        tensors["model.layers.1.mlp.gate_proj.weight"].clone(),
+    );
+    let mut attn_both = BTreeMap::new();
+    attn_both.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        tensors["model.layers.0.self_attn.q_proj.weight"].clone(),
+    );
+    attn_both.insert(
+        "model.layers.1.self_attn.q_proj.weight".to_string(),
+        tensors["model.layers.1.self_attn.q_proj.weight"].clone(),
+    );
+
+    let l0_idx = manifest
+        .shards
+        .iter()
+        .position(|s| s.shard_id == "layers_0000_0001")
+        .unwrap();
+    let (tb0, nc0, rt0, exp0) = write_hashed_shard(
+        &manifest.shards[l0_idx].relative_path,
+        &manifest.shards[l0_idx].chunks_index_path,
+        &l0_mlp,
+        64,
+    );
+    manifest.shards[l0_idx].total_bytes = tb0;
+    manifest.shards[l0_idx].n_chunks = nc0;
+    manifest.shards[l0_idx].chunk_root = rt0;
+    manifest.shards[l0_idx].expected_tensors = exp0;
+
+    let l1_idx = manifest
+        .shards
+        .iter()
+        .position(|s| s.shard_id == "layers_0001_0002")
+        .unwrap();
+    let (tb1, nc1, rt1, exp1) = write_hashed_shard(
+        &manifest.shards[l1_idx].relative_path,
+        &manifest.shards[l1_idx].chunks_index_path,
+        &l1_mlp,
+        64,
+    );
+    manifest.shards[l1_idx].total_bytes = tb1;
+    manifest.shards[l1_idx].n_chunks = nc1;
+    manifest.shards[l1_idx].chunk_root = rt1;
+    manifest.shards[l1_idx].expected_tensors = exp1;
+
+    let attn_rel = "shards/attn_0000_0002.safetensors";
+    let attn_idx_rel = "shards/attn_0000_0002.chunks.idx";
+    let (tba, nca, rta, expa) = write_hashed_shard(attn_rel, attn_idx_rel, &attn_both, 64);
+    manifest.shards.push(ShardEntry {
+        shard_id: "attn_0000_0002".to_string(),
+        kind: ShardKind::Attn,
+        layer_range: Some(LayerRange::new(0, 2).unwrap()),
+        relative_path: attn_rel.to_string(),
+        chunks_index_path: attn_idx_rel.to_string(),
+        total_bytes: tba,
+        n_chunks: nca,
+        chunk_root: rta,
+        expected_tensors: expa,
+    });
+
+    let manifest_path = store_dir.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Baseline: full verify and both stage verifications must pass and include the supplemental Attn shard.
+    verify_manifest_file(&manifest_path).unwrap();
+    let stage0 = verify_stage_range(&manifest_path, LayerRange::new(0, 1).unwrap()).unwrap();
+    assert_eq!(stage0.verified_shards, 2);
+    let stage1 = verify_stage_range(&manifest_path, LayerRange::new(1, 2).unwrap()).unwrap();
+    assert_eq!(stage1.verified_shards, 2);
+
+    // 1. Flip 1 bit in the overlapping supplemental Attn shard -> BOTH stage 0-1 and stage 1-2 MUST fail!
+    let attn_path = store_dir.join(attn_rel);
+    let orig_attn = fs::read(&attn_path).unwrap();
+    let mut corrupted_attn = orig_attn.clone();
+    let last = corrupted_attn.len() - 1;
+    corrupted_attn[last] ^= 0x01;
+    fs::write(&attn_path, &corrupted_attn).unwrap();
+
+    let err0 = verify_stage_range(&manifest_path, LayerRange::new(0, 1).unwrap()).unwrap_err();
+    assert!(
+        matches!(err0, ShardError::ChunkHashMismatch { ref shard_id, .. } if shard_id == "attn_0000_0002"),
+        "expected ChunkHashMismatch on corrupt supplemental Attn shard for stage 0-1, got: {err0}"
+    );
+    let err1 = verify_stage_range(&manifest_path, LayerRange::new(1, 2).unwrap()).unwrap_err();
+    assert!(
+        matches!(err1, ShardError::ChunkHashMismatch { ref shard_id, .. } if shard_id == "attn_0000_0002"),
+        "expected ChunkHashMismatch on corrupt supplemental Attn shard for stage 1-2, got: {err1}"
+    );
+
+    // 2. Delete the supplemental Attn shard -> stage 0-1 MUST fail!
+    fs::remove_file(&attn_path).unwrap();
+    let err_missing =
+        verify_stage_range(&manifest_path, LayerRange::new(0, 1).unwrap()).unwrap_err();
+    assert!(
+        matches!(err_missing, ShardError::Io { .. }),
+        "expected I/O NotFound error on missing supplemental Attn shard, got: {err_missing}"
+    );
+}
+
+#[test]
+fn s2_reassemble_refuses_to_clobber_immutable_store_files_and_aliases() {
+    let (_tmp, store_dir, manifest) = split_fixture(512);
+    let manifest_path = store_dir.join("manifest.json");
+
+    // Snapshot every file in the verified store.
+    let orig_manifest_bytes = fs::read(&manifest_path).unwrap();
+    let mut orig_files = BTreeMap::new();
+    for s in &manifest.shards {
+        orig_files.insert(
+            s.relative_path.clone(),
+            fs::read(store_dir.join(&s.relative_path)).unwrap(),
+        );
+        orig_files.insert(
+            s.chunks_index_path.clone(),
+            fs::read(store_dir.join(&s.chunks_index_path)).unwrap(),
+        );
+    }
+
+    let embed_shard = manifest
+        .shards
+        .iter()
+        .find(|s| s.kind == ShardKind::Embed)
+        .unwrap();
+
+    // Target all three immutable store file types plus a dot-dot path alias.
+    let targets = [
+        store_dir.join(&embed_shard.relative_path),
+        store_dir.join(&embed_shard.chunks_index_path),
+        manifest_path.clone(),
+        store_dir.join("shards/../shards/embed.safetensors"),
+    ];
+
+    for target in &targets {
+        let err = reassemble_model(&manifest_path, target).unwrap_err();
+        assert!(
+            matches!(err, ShardError::AlreadyExists(_)),
+            "expected AlreadyExists when reassembling onto '{}', got: {err}",
+            target.display()
+        );
+    }
+
+    // Store must remain 100% byte-identical and pass full verification.
+    assert_eq!(fs::read(&manifest_path).unwrap(), orig_manifest_bytes);
+    for (rel, expected) in &orig_files {
+        assert_eq!(fs::read(store_dir.join(rel)).unwrap(), *expected);
+    }
+    verify_manifest_file(&manifest_path).unwrap();
+
+    // Zero leftover staging directories or `.part` files.
+    for dir in [&store_dir, &store_dir.join("shards")] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".pu-stage") && !name.ends_with(".part"),
+                "leftover staging artifact: {name}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn s2_unix_fifo_nonregular_files_rejected_immediately_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn make_fifo(path: &Path) {
+        let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+    }
+
+    for target_kind in ["shard", "chunks_idx", "manifest"] {
+        let (_tmp, store_dir, manifest) = split_fixture(512);
+        let manifest_path = store_dir.join("manifest.json");
+        let target = match target_kind {
+            "shard" => store_dir.join(&manifest.shards[0].relative_path),
+            "chunks_idx" => store_dir.join(&manifest.shards[0].chunks_index_path),
+            "manifest" => manifest_path.clone(),
+            _ => unreachable!(),
+        };
+        fs::remove_file(&target).unwrap();
+        make_fifo(&target);
+
+        let (tx, rx) = mpsc::channel();
+        let mp = manifest_path.clone();
+        std::thread::spawn(move || {
+            let res = verify_manifest_file(&mp);
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("verify_manifest_file hung on FIFO ({target_kind})"));
+        let err = res.unwrap_err();
+        assert!(
+            matches!(err, ShardError::NotARegularFile(_)),
+            "expected NotARegularFile for FIFO ({target_kind}), got: {err}"
+        );
+    }
+}
+
+#[test]
+fn s2_unicode_control_characters_rejected_in_shard_and_index_paths() {
+    // Direct unit checks on ASCII + Unicode C1 control characters (`U+0085` NEXT LINE, etc.).
+    for bad in [
+        "shards/a\u{0085}b.safetensors",
+        "shards/a\u{0080}b.safetensors",
+        "shards/a\u{009f}b.safetensors",
+        "shards/a\u{0085}b.chunks.idx",
+    ] {
+        let err = validate_safe_rel_path(bad).unwrap_err();
+        assert!(
+            matches!(err, ShardError::UnsafePath { .. }),
+            "expected UnsafePath for '{bad:?}', got: {err}"
+        );
+    }
+
+    // End-to-end verification rejects renamed shard AND renamed chunks.idx containing U+0085.
+    for field in ["relative_path", "chunks_index_path"] {
+        let (_tmp, store_dir, mut manifest) = split_fixture(512);
+        let orig_rel = if field == "relative_path" {
+            manifest.shards[0].relative_path.clone()
+        } else {
+            manifest.shards[0].chunks_index_path.clone()
+        };
+        let bad_rel = if field == "relative_path" {
+            "shards/a\u{0085}b.safetensors".to_string()
+        } else {
+            "shards/a\u{0085}b.chunks.idx".to_string()
+        };
+        fs::rename(store_dir.join(&orig_rel), store_dir.join(&bad_rel)).unwrap();
+        if field == "relative_path" {
+            manifest.shards[0].relative_path = bad_rel;
+        } else {
+            manifest.shards[0].chunks_index_path = bad_rel;
+        }
+        let manifest_path = store_dir.join("manifest.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let err = verify_manifest_file(&manifest_path).unwrap_err();
+        assert!(
+            matches!(err, ShardError::UnsafePath { .. }),
+            "expected UnsafePath for U+0085 in {field}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn s2_aggregate_source_metadata_exceeding_manifest_limit_rejected_before_publish() {
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("large_meta_hf");
+    let store_dir = tmp.path().join("large_meta_out");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "hidden_size": 8,
+        "vocab_size": 16,
+        "num_attention_heads": 2,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    // Two valid safetensors source files, each with a distinct 50,000,000-byte metadata value.
+    // Each file's own header is strictly <= MAX_SAFETENSORS_HEADER_BYTES (100,000,000),
+    // but their merged manifest would exceed MAX_MANIFEST_JSON_BYTES (100,000,000).
+    let half_val = "A".repeat(50_000_000);
+    let mut meta1 = BTreeMap::new();
+    meta1.insert("k1".to_string(), half_val.clone());
+    let mut t1 = BTreeMap::new();
+    t1.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![8, 8], vec![0x11u8; 256]),
+    );
+    write_safetensors_from_slices(&hf_dir.join("part1.safetensors"), &t1, &meta1).unwrap();
+    drop(meta1);
+
+    let mut meta2 = BTreeMap::new();
+    meta2.insert("k2".to_string(), half_val);
+    let mut t2 = BTreeMap::new();
+    t2.insert(
+        "model.layers.1.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![8, 8], vec![0x22u8; 256]),
+    );
+    write_safetensors_from_slices(&hf_dir.join("part2.safetensors"), &t2, &meta2).unwrap();
+    drop(meta2);
+
+    let index = serde_json::json!({
+        "weight_map": {
+            "model.layers.0.self_attn.q_proj.weight": "part1.safetensors",
+            "model.layers.1.self_attn.q_proj.weight": "part2.safetensors"
+        }
+    });
+    fs::write(
+        hf_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&index).unwrap(),
+    )
+    .unwrap();
+
+    let opts = SplitOptions::new(
+        &hf_dir,
+        &store_dir,
+        vec![
+            LayerRange::new(0, 1).unwrap(),
+            LayerRange::new(1, 2).unwrap(),
+        ],
+    );
+    let err = split_model(&opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ShardError::FileTooLarge {
+                max: MAX_MANIFEST_JSON_BYTES,
+                ..
+            }
+        ),
+        "expected FileTooLarge when merged metadata exceeds MAX_MANIFEST_JSON_BYTES, got: {err}"
+    );
+    assert!(
+        !store_dir.exists(),
+        "output store must not be created when aggregate metadata exceeds manifest limit"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_split_streams_chunk_index_under_tight_rlimit_as_without_abort_or_leftover_parts() {
+    use std::os::unix::process::CommandExt;
+
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("small_hf");
+    let store_dir = tmp.path().join("small_store");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 1,
+        "hidden_size": 16,
+        "vocab_size": 32,
+        "num_attention_heads": 4,
+        "torch_dtype": "uint8"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    // 256 KiB tensor with chunk_size=1 -> >262,000 chunks (>8 MiB chunks.idx if buffered once,
+    // >16 MiB if buffered twice, and 2 MiB under 64 MiB RLIMIT_AS previously SIGABRT'd).
+    // Use 1 MiB tensor with chunk_size=1 (>1,048,576 chunks = >32 MiB raw leaves, >64 MiB double-buffered)
+    // under a strict 64 MiB virtual address space limit (`RLIMIT_AS`).
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::U8, vec![1024, 1024], vec![0x5Au8; 1024 * 1024]),
+    );
+    write_safetensors_from_slices(
+        &hf_dir.join("model.safetensors"),
+        &tensors,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pu-shards");
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "split",
+        "--input",
+        hf_dir.to_str().unwrap(),
+        "--output",
+        store_dir.to_str().unwrap(),
+        "--ranges",
+        "0-1",
+        "--chunk-size",
+        "1",
+    ]);
+
+    // Enforce a strict 64 MiB RLIMIT_AS and disable core dumps in the child process.
+    // SAFETY: `setrlimit` is async-signal-safe and called inside `pre_exec` right before `exec`.
+    unsafe {
+        cmd.pre_exec(|| {
+            let as_lim = libc::rlimit {
+                rlim_cur: 64 * 1024 * 1024,
+                rlim_max: 64 * 1024 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &as_lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let core_lim = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &core_lim);
+            Ok(())
+        });
+    }
+
+    let output = cmd.output().unwrap();
+    // Must NEVER be killed by a signal (e.g. SIGABRT on OOM).
+    assert!(
+        output.status.code().is_some(),
+        "child process terminated by signal {:?}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "expected streaming split to succeed under 64 MiB RLIMIT_AS, got {:?}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Zero leftover staging directories or `.part` files.
+    for dir in [&store_dir, &store_dir.join("shards")] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".pu-stage") && !name.ends_with(".part"),
+                "leftover staging artifact: {name}"
+            );
+        }
+    }
+
+    // Store produced under tight memory cap must pass full fail-closed verification.
+    let report = verify_manifest_file(&store_dir.join("manifest.json")).unwrap();
+    assert_eq!(report.verified_shards, 1);
+    assert!(report.verified_chunks > 1_048_576);
 }

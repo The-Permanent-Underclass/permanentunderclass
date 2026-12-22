@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -14,18 +14,17 @@ use crate::config::HfModelConfig;
 use crate::error::{Result, ShardError};
 use crate::manifest::{
     ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
-    MANIFEST_JSON_VERSION, MAX_SHARDS,
+    MANIFEST_JSON_VERSION, MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
 };
-use crate::merkle::{
-    encode_chunks_index, validate_chunk_size, StreamingMerkleRoot, TeeChunkWriter, CHUNK_DOMAIN,
-    DEFAULT_CHUNK_SIZE,
+use crate::merkle::{validate_chunk_size, StreamingShardWriter, DEFAULT_CHUNK_SIZE};
+use crate::path_safety::{
+    read_file_bounded, validate_safe_rel_path, CheckedDir, EntryKind, PrivateStagingDir, StagedFile,
 };
-use crate::path_safety::{read_file_bounded, validate_safe_rel_path, CheckedDir, EntryKind};
 use crate::safetensors_io::{
     build_canonical_safetensors_header, copy_exact_range, parse_safetensors_header,
     SafetensorsHeader, TensorDescriptor, TensorDtype, WriteTensorSpec,
 };
-use crate::verifier::verify_expected_tensors_against_header;
+use crate::verifier::verify_open_shard_files;
 
 /// Maximum permitted `config.json` byte size (`16 MiB`).
 pub const MAX_CONFIG_JSON_BYTES: u64 = 16 * 1024 * 1024;
@@ -33,8 +32,8 @@ pub const MAX_CONFIG_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum permitted `model.safetensors.index.json` byte size (`100,000,000` bytes).
 pub const MAX_INDEX_JSON_BYTES: u64 = 100_000_000;
 
-/// Fixed streaming read buffer for verifying staged files (`64 KiB`).
-const STAGED_VERIFY_BUF_BYTES: usize = 64 * 1024;
+/// Fixed streaming buffer for staged shard and index writes (`64 KiB`).
+const STAGE_IO_BUF_BYTES: usize = 64 * 1024;
 
 /// Options controlling `split_model`.
 #[derive(Debug, Clone)]
@@ -88,7 +87,42 @@ struct LoadedHfModel {
     metadata: BTreeMap<String, String>,
 }
 
-fn load_hf_model_sources(input_dir_path: &Path) -> Result<LoadedHfModel> {
+fn merge_metadata_budgeted(
+    dst: &mut BTreeMap<String, String>,
+    src: BTreeMap<String, String>,
+    budget_bytes: &mut u64,
+    max_manifest_bytes: u64,
+    manifest_path: &Path,
+) -> Result<()> {
+    for (k, v) in src {
+        if dst.contains_key(&k) {
+            continue;
+        }
+        // Every JSON entry contributes at least `"k":"v"` (quotes + colon + delimiter >= 5 bytes).
+        let entry_cost = (k.len() as u64)
+            .checked_add(v.len() as u64)
+            .and_then(|n| n.checked_add(5))
+            .ok_or(ShardError::ArithmeticOverflow("source_metadata size"))?;
+        *budget_bytes = budget_bytes
+            .checked_add(entry_cost)
+            .ok_or(ShardError::ArithmeticOverflow("source_metadata size"))?;
+        if *budget_bytes >= max_manifest_bytes {
+            return Err(ShardError::FileTooLarge {
+                path: manifest_path.to_path_buf(),
+                size: *budget_bytes,
+                max: max_manifest_bytes,
+            });
+        }
+        dst.insert(k, v);
+    }
+    Ok(())
+}
+
+fn load_hf_model_sources(
+    input_dir_path: &Path,
+    max_manifest_bytes: u64,
+    manifest_path: &Path,
+) -> Result<LoadedHfModel> {
     // Walk ALL ancestors of input_dir without following any symlink (`INV-7`, `S2`).
     let input_dir = CheckedDir::open_existing(input_dir_path)?;
 
@@ -107,6 +141,7 @@ fn load_hf_model_sources(input_dir_path: &Path) -> Result<LoadedHfModel> {
     let mut files: Vec<SourceFileEntry> = Vec::new();
     let mut tensors = BTreeMap::new();
     let mut metadata = BTreeMap::new();
+    let mut metadata_budget_bytes: u64 = 0;
 
     match input_dir.exists_no_follow("model.safetensors.index.json")? {
         Some(EntryKind::File) => {
@@ -135,10 +170,14 @@ fn load_hf_model_sources(input_dir_path: &Path) -> Result<LoadedHfModel> {
                 validate_safe_rel_path(rel_file)?;
                 if !rel_to_idx.contains_key(rel_file) {
                     let (full_path, mut file, _) = input_dir.open_regular_rel(rel_file)?;
-                    let header = parse_safetensors_header(&mut file, &full_path)?;
-                    for (k, v) in &header.metadata {
-                        metadata.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
+                    let mut header = parse_safetensors_header(&mut file, &full_path)?;
+                    merge_metadata_budgeted(
+                        &mut metadata,
+                        std::mem::take(&mut header.metadata),
+                        &mut metadata_budget_bytes,
+                        max_manifest_bytes,
+                        manifest_path,
+                    )?;
                     let idx = files.len();
                     for tensor_name in header.tensors.keys() {
                         if let Some(&prev_file_idx) = seen_physical_tensors.get(tensor_name) {
@@ -213,8 +252,14 @@ fn load_hf_model_sources(input_dir_path: &Path) -> Result<LoadedHfModel> {
         }
         None => {
             let (full_path, mut file, _) = input_dir.open_regular_name("model.safetensors")?;
-            let header = parse_safetensors_header(&mut file, &full_path)?;
-            metadata = header.metadata.clone();
+            let mut header = parse_safetensors_header(&mut file, &full_path)?;
+            merge_metadata_budgeted(
+                &mut metadata,
+                std::mem::take(&mut header.metadata),
+                &mut metadata_budget_bytes,
+                max_manifest_bytes,
+                manifest_path,
+            )?;
             for (name, descriptor) in &header.tensors {
                 tensors.insert(
                     name.clone(),
@@ -253,37 +298,46 @@ struct PlannedShard {
     kind: ShardKind,
     layer_range: Option<LayerRange>,
     tensor_names: Vec<String>,
+    expected_total_bytes: u64,
+    expected_n_chunks: u32,
 }
 
-struct StagedFile {
+struct StagedArtifact {
     in_shards_dir: bool,
-    part_name: String,
+    staged: StagedFile,
     final_name: String,
 }
 
-/// RAII guard that removes every staged `.part` file and rolls back any final files published
-/// during a failed split run, preserving any pre-existing store untouched (`INV-2`, `INV-7`).
+/// RAII guard that removes every staged `.part` file in the private staging directory,
+/// rolls back any final files published during a failed split run, and removes the private
+/// staging directory itself so pre-existing stores remain untouched (`INV-2`, `INV-7`).
 struct SplitRollbackGuard<'a> {
     output_dir: &'a CheckedDir,
     shards_dir: &'a CheckedDir,
-    staged_parts: Vec<(bool, String)>,
+    stage: &'a PrivateStagingDir,
+    staged_parts: Vec<String>,
     published_finals: Vec<(bool, String)>,
     committed: bool,
 }
 
 impl<'a> SplitRollbackGuard<'a> {
-    fn new(output_dir: &'a CheckedDir, shards_dir: &'a CheckedDir) -> Self {
+    fn new(
+        output_dir: &'a CheckedDir,
+        shards_dir: &'a CheckedDir,
+        stage: &'a PrivateStagingDir,
+    ) -> Self {
         Self {
             output_dir,
             shards_dir,
+            stage,
             staged_parts: Vec::new(),
             published_finals: Vec::new(),
             committed: false,
         }
     }
 
-    fn track_part(&mut self, in_shards_dir: bool, part_name: String) {
-        self.staged_parts.push((in_shards_dir, part_name));
+    fn track_part(&mut self, part_name: String) {
+        self.staged_parts.push(part_name);
     }
 
     fn track_published(&mut self, in_shards_dir: bool, final_name: String) {
@@ -300,13 +354,8 @@ impl Drop for SplitRollbackGuard<'_> {
         if self.committed {
             return;
         }
-        for (in_shards_dir, part_name) in &self.staged_parts {
-            let dir = if *in_shards_dir {
-                self.shards_dir
-            } else {
-                self.output_dir
-            };
-            let _ = dir.unlink_name(part_name);
+        for part_name in &self.staged_parts {
+            let _ = self.stage.dir.unlink_name(part_name);
         }
         for (in_shards_dir, final_name) in &self.published_finals {
             let dir = if *in_shards_dir {
@@ -316,17 +365,74 @@ impl Drop for SplitRollbackGuard<'_> {
             };
             let _ = dir.unlink_name(final_name);
         }
+        let _ = self.output_dir.remove_empty_subdir(&self.stage.dir_name);
+    }
+}
+
+/// Streaming JSON writer that hashes bytes with BLAKE3 and strictly aborts if output exceeds
+/// `max_bytes` BEFORE writing or buffering past the limit (`INV-2`, `INV-7`).
+struct BoundedManifestWriter<'a> {
+    inner: BufWriter<&'a mut File>,
+    hasher: blake3::Hasher,
+    written: u64,
+    max_bytes: u64,
+    exceeded: bool,
+}
+
+impl<'a> BoundedManifestWriter<'a> {
+    fn new(file: &'a mut File, max_bytes: u64) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(STAGE_IO_BUF_BYTES, file),
+            hasher: blake3::Hasher::new(),
+            written: 0,
+            max_bytes,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedManifestWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let len = buf.len() as u64;
+        if len > self.max_bytes.saturating_sub(self.written) {
+            self.exceeded = true;
+            self.written = self.written.saturating_add(len);
+            return Err(std::io::Error::other(
+                "serialized manifest exceeds maximum allowed size",
+            ));
+        }
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.written += len;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
 /// Split a Hugging Face `safetensors` model directory into immutable layer-range and
 /// shared-boundary shards indexed by a deterministic chunked BLAKE3 Merkle manifest (`INV-2`, `S2`).
 pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
+    split_model_internal(options, MAX_MANIFEST_JSON_BYTES, |_| Ok(()))
+}
+
+pub(crate) fn split_model_internal<F>(
+    options: &SplitOptions,
+    max_manifest_bytes: u64,
+    before_publish_hook: F,
+) -> Result<ModelManifest>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
     validate_chunk_size(options.chunk_size)?;
     // Check existing ancestors of output_dir for symlinks BEFORE doing any work or creating dirs.
     CheckedDir::check_existing_ancestors_no_symlink(&options.output_dir)?;
 
-    let mut loaded = load_hf_model_sources(&options.input_dir)?;
+    let manifest_final_path = options.output_dir.join("manifest.json");
+    let mut loaded =
+        load_hf_model_sources(&options.input_dir, max_manifest_bytes, &manifest_final_path)?;
     let num_layers = loaded.config.num_hidden_layers;
     validate_layer_ranges(&options.ranges, num_layers)?;
 
@@ -445,6 +551,8 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
             kind: ShardKind::Embed,
             layer_range: None,
             tensor_names: embed_tensors,
+            expected_total_bytes: 0,
+            expected_n_chunks: 0,
         });
     }
     if !norm_tensors.is_empty() {
@@ -454,6 +562,8 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
             kind: ShardKind::Norm,
             layer_range: None,
             tensor_names: norm_tensors,
+            expected_total_bytes: 0,
+            expected_n_chunks: 0,
         });
     }
     if !lm_head_tensors.is_empty() {
@@ -463,6 +573,8 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
             kind: ShardKind::LmHead,
             layer_range: None,
             tensor_names: lm_head_tensors,
+            expected_total_bytes: 0,
+            expected_n_chunks: 0,
         });
     }
 
@@ -479,6 +591,8 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
             kind: ShardKind::LayerRange,
             layer_range: Some(range),
             tensor_names: names,
+            expected_total_bytes: 0,
+            expected_n_chunks: 0,
         });
     }
 
@@ -506,7 +620,42 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
         )));
     }
 
-    // Validate metadata & binary V1 representability BEFORE touching output_dir (`INV-2`, `INV-7`).
+    // Preflight exact shard sizes, representable chunk counts (`<= u32::MAX`), chunks.idx byte
+    // lengths, total model bytes, and binary V1 representability BEFORE touching output_dir (`INV-2`, `INV-7`).
+    let mut planned_total_model_bytes: u64 = 0;
+    for plan in &mut planned {
+        let mut write_specs = Vec::with_capacity(plan.tensor_names.len());
+        for name in &plan.tensor_names {
+            let desc = &loaded.tensors[name].descriptor;
+            write_specs.push(WriteTensorSpec {
+                name: desc.name.clone(),
+                dtype: desc.dtype,
+                shape: desc.shape.clone(),
+                byte_len: desc.byte_len(),
+            });
+        }
+        let (header_bytes, data_bytes) =
+            build_canonical_safetensors_header(&write_specs, &BTreeMap::new())?;
+        let total_bytes = 8u64
+            .checked_add(header_bytes.len() as u64)
+            .and_then(|v| v.checked_add(data_bytes))
+            .ok_or(ShardError::ArithmeticOverflow("planned shard total_bytes"))?;
+        let n_chunks_u64 = total_bytes.div_ceil(u64::from(options.chunk_size));
+        let n_chunks = u32::try_from(n_chunks_u64)
+            .map_err(|_| ShardError::ArithmeticOverflow("planned shard n_chunks"))?;
+        let _idx_bytes =
+            u64::from(n_chunks)
+                .checked_mul(32)
+                .ok_or(ShardError::ArithmeticOverflow(
+                    "planned chunks.idx byte length",
+                ))?;
+        planned_total_model_bytes = planned_total_model_bytes
+            .checked_add(total_bytes)
+            .ok_or(ShardError::ArithmeticOverflow("total_model_bytes"))?;
+        plan.expected_total_bytes = total_bytes;
+        plan.expected_n_chunks = n_chunks;
+    }
+
     let resolved_dtype = loaded
         .config
         .resolved_dtype(first_dtype.unwrap_or(TensorDtype::BF16));
@@ -557,12 +706,15 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
         }
     }
 
-    let mut rollback = SplitRollbackGuard::new(&output_dir, &shards_dir);
-    let mut staged_to_publish = Vec::with_capacity(planned.len() * 2 + 1);
+    // Isolate all staged shards, indices, and manifest inside a private `0o700` staging directory.
+    let stage = output_dir.create_private_staging_dir("pu-stage")?;
+    let mut rollback = SplitRollbackGuard::new(&output_dir, &shards_dir, &stage);
+    let mut staged_to_publish = Vec::with_capacity(planned.len() * 2);
     let mut shard_entries = Vec::with_capacity(planned.len());
     let mut shared_summary = SharedTensorsSummary::default();
 
-    // Phase 1: Stage every shard + chunks.idx as exclusive `.part` files and verify before publishing anything.
+    // Phase 1: Stream every shard + `chunks.idx` directly into private staged `O_RDWR` files
+    // with O(log N) memory, verify directly on the open descriptors, and pin verified inodes.
     for plan in planned {
         let shard_file_name = format!("{}.safetensors", plan.shard_id);
         let idx_file_name = format!("{}.chunks.idx", plan.shard_id);
@@ -600,17 +752,27 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
         let (header_bytes, _) = build_canonical_safetensors_header(&write_specs, &BTreeMap::new())?;
         let chunk_size = options.chunk_size;
 
-        let (shard_part_name, shard_part_path, mut shard_part_file) =
-            shards_dir.create_exclusive_part(&shard_file_name)?;
-        rollback.track_part(true, shard_part_name.clone());
+        let mut shard_staged = stage.dir.create_exclusive_staged(&shard_file_name)?;
+        rollback.track_part(shard_staged.part_name.clone());
 
-        let (total_bytes, leaves, chunk_root) = {
-            let buffered = BufWriter::new(&mut shard_part_file);
-            let mut tee = TeeChunkWriter::new(buffered, chunk_size)?;
-            tee.write_all(&(header_bytes.len() as u64).to_le_bytes())
-                .map_err(|e| ShardError::io(&shard_part_path, e))?;
-            tee.write_all(&header_bytes)
-                .map_err(|e| ShardError::io(&shard_part_path, e))?;
+        let mut idx_staged = stage.dir.create_exclusive_staged(&idx_file_name)?;
+        rollback.track_part(idx_staged.part_name.clone());
+
+        let (total_bytes, n_chunks, chunk_root) = {
+            let shard_buf = BufWriter::with_capacity(STAGE_IO_BUF_BYTES, &mut shard_staged.file);
+            let idx_buf = BufWriter::with_capacity(STAGE_IO_BUF_BYTES, &mut idx_staged.file);
+            let mut stream = StreamingShardWriter::new(shard_buf, idx_buf, chunk_size)?;
+
+            if let Err(e) = stream.write_all(&(header_bytes.len() as u64).to_le_bytes()) {
+                return Err(stream
+                    .take_error()
+                    .unwrap_or_else(|| ShardError::io(&shard_staged.path, e)));
+            }
+            if let Err(e) = stream.write_all(&header_bytes) {
+                return Err(stream
+                    .take_error()
+                    .unwrap_or_else(|| ShardError::io(&shard_staged.path, e)));
+            }
 
             for name in &plan.tensor_names {
                 let tref = &loaded.tensors[name];
@@ -620,29 +782,44 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
                     .data_start
                     .checked_add(tref.descriptor.data_offsets.0)
                     .ok_or(ShardError::ArithmeticOverflow("source tensor offset"))?;
-                copy_exact_range(
+                if let Err(e) = copy_exact_range(
                     &mut src_entry.file,
                     &src_entry.path,
                     abs_offset,
                     tref.descriptor.byte_len(),
-                    &mut tee,
-                    &shard_part_path,
-                )?;
+                    &mut stream,
+                    &shard_staged.path,
+                ) {
+                    return Err(stream.take_error().unwrap_or(e));
+                }
             }
 
-            let mut out = tee.into_inner_and_finalize()?;
-            out.inner
-                .flush()
-                .map_err(|e| ShardError::io(&shard_part_path, e))?;
-            (out.total_bytes, out.leaves, out.root)
+            let out = stream.into_inner_and_finalize()?;
+            (out.total_bytes, out.n_chunks, out.root)
         };
-        shard_part_file
-            .sync_all()
-            .map_err(|e| ShardError::io(&shard_part_path, e))?;
-        drop(shard_part_file);
 
-        let n_chunks =
-            u32::try_from(leaves.len()).map_err(|_| ShardError::ArithmeticOverflow("n_chunks"))?;
+        if total_bytes != plan.expected_total_bytes {
+            return Err(ShardError::FileSizeMismatch {
+                path: shard_staged.path.clone(),
+                expected: plan.expected_total_bytes,
+                actual: total_bytes,
+            });
+        }
+        if n_chunks != plan.expected_n_chunks {
+            return Err(ShardError::ManifestValidation(format!(
+                "staged shard '{}' produced {n_chunks} chunks, preflight expected {}",
+                plan.shard_id, plan.expected_n_chunks
+            )));
+        }
+
+        shard_staged
+            .file
+            .sync_all()
+            .map_err(|e| ShardError::io(&shard_staged.path, e))?;
+        idx_staged
+            .file
+            .sync_all()
+            .map_err(|e| ShardError::io(&idx_staged.path, e))?;
 
         let shard_entry = ShardEntry {
             shard_id: plan.shard_id,
@@ -656,44 +833,35 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
             expected_tensors,
         };
 
-        // Reopen staged `.part` anchored to `shards_dir` with `O_NOFOLLOW` and verify chunks,
-        // Merkle root, exact byte length, and exact safetensors tensor list.
-        verify_staged_part_file(
-            &shards_dir,
-            &shard_part_name,
+        // Verify BOTH staged files directly on their open descriptors in bounded streaming passes
+        // (O(1) buffers + O(log N) Merkle frontier), then lock and pin both verified inodes (`R14`).
+        verify_open_shard_files(
+            &mut shard_staged.file,
+            &shard_staged.path,
+            &mut idx_staged.file,
+            &idx_staged.path,
             &shard_entry,
             chunk_size,
-            &leaves,
-            &chunk_root,
+            false,
         )?;
+        shard_staged.pin_verified(&stage.dir)?;
+        idx_staged.pin_verified(&stage.dir)?;
 
-        // Stage `chunks.idx` as an exclusive `.part` file.
-        let idx_bytes = encode_chunks_index(&leaves);
-        let (idx_part_name, idx_part_path, mut idx_part_file) =
-            shards_dir.create_exclusive_part(&idx_file_name)?;
-        rollback.track_part(true, idx_part_name.clone());
-        idx_part_file
-            .write_all(&idx_bytes)
-            .map_err(|e| ShardError::io(&idx_part_path, e))?;
-        idx_part_file
-            .sync_all()
-            .map_err(|e| ShardError::io(&idx_part_path, e))?;
-        drop(idx_part_file);
-
-        staged_to_publish.push(StagedFile {
+        staged_to_publish.push(StagedArtifact {
             in_shards_dir: true,
-            part_name: shard_part_name,
+            staged: shard_staged,
             final_name: shard_file_name,
         });
-        staged_to_publish.push(StagedFile {
+        staged_to_publish.push(StagedArtifact {
             in_shards_dir: true,
-            part_name: idx_part_name,
+            staged: idx_staged,
             final_name: idx_file_name,
         });
         shard_entries.push(shard_entry);
     }
 
-    // Phase 2: Assemble and validate complete ModelManifest + binary V1 BEFORE publishing ANY file.
+    // Phase 2: Assemble, validate, stream-serialize (strictly enforcing `max_manifest_bytes`),
+    // verify directly on the open descriptor, and pin `manifest.json` BEFORE publishing ANY file.
     let mut per_layer_stats = Vec::with_capacity(n_layers);
     let mut observed_moe = false;
     for idx in 0..n_layers {
@@ -751,124 +919,118 @@ pub fn split_model(options: &SplitOptions) -> Result<ModelManifest> {
     manifest.validate()?;
     let _ = manifest.to_binary_v1()?;
 
-    // Stage `manifest.json` as an exclusive `.part` file.
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| ShardError::json("serialize manifest.json", e))?;
-    let (manifest_part_name, manifest_part_path, mut manifest_part_file) =
-        output_dir.create_exclusive_part("manifest.json")?;
-    rollback.track_part(false, manifest_part_name.clone());
-    manifest_part_file
-        .write_all(&manifest_bytes)
-        .map_err(|e| ShardError::io(&manifest_part_path, e))?;
-    manifest_part_file
-        .sync_all()
-        .map_err(|e| ShardError::io(&manifest_part_path, e))?;
-    drop(manifest_part_file);
+    let mut manifest_staged = stage.dir.create_exclusive_staged("manifest.json")?;
+    rollback.track_part(manifest_staged.part_name.clone());
 
-    // Phase 3: Atomic no-clobber publication of all shards/indices first, then `manifest.json` last.
-    for item in staged_to_publish {
+    let (manifest_len, manifest_digest) = {
+        let mut writer = BoundedManifestWriter::new(&mut manifest_staged.file, max_manifest_bytes);
+        if let Err(e) = serde_json::to_writer_pretty(&mut writer, &manifest) {
+            if writer.exceeded {
+                return Err(ShardError::FileTooLarge {
+                    path: output_dir.path().join("manifest.json"),
+                    size: writer.written,
+                    max: max_manifest_bytes,
+                });
+            }
+            return Err(ShardError::json("serialize manifest.json", e));
+        }
+        writer
+            .flush()
+            .map_err(|e| ShardError::io(&manifest_staged.path, e))?;
+        (writer.written, *writer.hasher.finalize().as_bytes())
+    };
+    manifest_staged
+        .file
+        .sync_all()
+        .map_err(|e| ShardError::io(&manifest_staged.path, e))?;
+
+    verify_open_exact_digest(
+        &mut manifest_staged.file,
+        &manifest_staged.path,
+        manifest_len,
+        &manifest_digest,
+        "manifest.json",
+    )?;
+    manifest_staged.pin_verified(&stage.dir)?;
+
+    // Hook used by deterministic regression tests to mutate/replace staged entries between
+    // verification and publication.
+    before_publish_hook(stage.dir.path())?;
+
+    // Phase 3: Atomic descriptor-bound NO-CLOBBER publication of all shards/indices first,
+    // then `manifest.json` last.
+    for item in &staged_to_publish {
         let dir = if item.in_shards_dir {
             &shards_dir
         } else {
             &output_dir
         };
-        dir.publish_part_noclobber(&item.part_name, &item.final_name)?;
-        rollback.track_published(item.in_shards_dir, item.final_name);
+        dir.publish_staged_noclobber(&stage.dir, &item.staged, &item.final_name)?;
+        rollback.track_published(item.in_shards_dir, item.final_name.clone());
     }
 
-    output_dir.publish_part_noclobber(&manifest_part_name, "manifest.json")?;
+    output_dir.publish_staged_noclobber(&stage.dir, &manifest_staged, "manifest.json")?;
+    rollback.track_published(false, "manifest.json".to_string());
+
+    drop(staged_to_publish);
+    drop(manifest_staged);
     rollback.commit();
+    let _ = output_dir.remove_empty_subdir(&stage.dir_name);
 
     Ok(manifest)
 }
 
-/// Re-read and verify a staged `.part` file anchored to `shards_dir` (no symlinks)
-/// using a fixed 64 KiB buffer and O(log N) Merkle accumulator BEFORE publication (`R14`).
-fn verify_staged_part_file(
-    shards_dir: &CheckedDir,
-    part_name: &str,
-    shard: &ShardEntry,
-    chunk_size: u32,
-    expected_leaves: &[[u8; 32]],
-    expected_root: &[u8; 32],
+/// Verify an open staged file's exact byte length and full BLAKE3 digest in bounded 64 KiB reads.
+fn verify_open_exact_digest(
+    file: &mut File,
+    path: &Path,
+    expected_len: u64,
+    expected_digest: &[u8; 32],
+    label: &str,
 ) -> Result<()> {
-    let (part_path, mut file, actual_len) = shards_dir.open_regular_name(part_name)?;
-    if actual_len != shard.total_bytes {
+    let actual_len = file.metadata().map_err(|e| ShardError::io(path, e))?.len();
+    if actual_len != expected_len {
         return Err(ShardError::FileSizeMismatch {
-            path: part_path,
-            expected: shard.total_bytes,
+            path: path.to_path_buf(),
+            expected: expected_len,
             actual: actual_len,
         });
     }
-
-    let mut read_buf = vec![0u8; STAGED_VERIFY_BUF_BYTES];
-    let mut merkle = StreamingMerkleRoot::new();
-    let mut bytes_remaining = shard.total_bytes;
-
-    for (idx_usize, expected_leaf) in expected_leaves.iter().enumerate() {
-        let chunk_idx = u32::try_from(idx_usize)
-            .map_err(|_| ShardError::ArithmeticOverflow("staged chunk_idx"))?;
-        let mut chunk_rem = bytes_remaining.min(u64::from(chunk_size));
-        if chunk_rem == 0 {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| ShardError::io(path, e))?;
+    let mut buf = vec![0u8; STAGE_IO_BUF_BYTES];
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = expected_len;
+    while remaining > 0 {
+        let want = (buf.len() as u64).min(remaining) as usize;
+        let n = read_up_to(file, &mut buf[..want], path)?;
+        if n < want {
             return Err(ShardError::FileSizeMismatch {
-                path: part_path,
-                expected: shard.total_bytes,
-                actual: shard.total_bytes - bytes_remaining,
+                path: path.to_path_buf(),
+                expected: expected_len,
+                actual: expected_len - remaining + (n as u64),
             });
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(CHUNK_DOMAIN);
-        hasher.update(&chunk_idx.to_le_bytes());
-
-        while chunk_rem > 0 {
-            let want = (read_buf.len() as u64).min(chunk_rem) as usize;
-            let n = read_up_to(&mut file, &mut read_buf[..want], &part_path)?;
-            if n < want {
-                return Err(ShardError::FileSizeMismatch {
-                    path: part_path,
-                    expected: shard.total_bytes,
-                    actual: shard.total_bytes - bytes_remaining + (n as u64),
-                });
-            }
-            hasher.update(&read_buf[..n]);
-            chunk_rem -= n as u64;
-            bytes_remaining -= n as u64;
-        }
-
-        let leaf = *hasher.finalize().as_bytes();
-        if &leaf != expected_leaf {
-            return Err(ShardError::ChunkHashMismatch {
-                shard_id: shard.shard_id.clone(),
-                chunk_index: chunk_idx,
-                expected: hex::encode(expected_leaf),
-                actual: hex::encode(leaf),
-            });
-        }
-        merkle.push_leaf(leaf)?;
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
     }
-
-    // Confirm EOF (no concurrent growth).
     let mut extra = [0u8; 1];
-    if read_up_to(&mut file, &mut extra, &part_path)? != 0 {
+    if read_up_to(file, &mut extra, path)? != 0 {
         return Err(ShardError::FileSizeMismatch {
-            path: part_path,
-            expected: shard.total_bytes,
-            actual: shard.total_bytes.saturating_add(1),
+            path: path.to_path_buf(),
+            expected: expected_len,
+            actual: expected_len.saturating_add(1),
         });
     }
-
-    let actual_root = merkle.finalize()?;
-    if &actual_root != expected_root {
-        return Err(ShardError::MerkleRootMismatch {
-            shard_id: shard.shard_id.clone(),
-            expected: hex::encode(expected_root),
-            actual: hex::encode(actual_root),
+    let actual_digest = *hasher.finalize().as_bytes();
+    if &actual_digest != expected_digest {
+        return Err(ShardError::PayloadIntegrityMismatch {
+            shard_id: label.to_string(),
+            tensor: "<staged-file>".to_string(),
+            expected: hex::encode(expected_digest),
+            actual: hex::encode(actual_digest),
         });
     }
-
-    let header = parse_safetensors_header(&mut file, &part_path)?;
-    verify_expected_tensors_against_header(shard, &header)?;
-
     Ok(())
 }
 
@@ -883,4 +1045,188 @@ pub(crate) fn read_up_to(file: &mut File, buf: &mut [u8], path: &Path) -> Result
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::safetensors_io::write_safetensors_from_slices;
+
+    fn make_two_layer_fixture(dir: &Path) {
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.embed_tokens.weight".to_string(),
+            (TensorDtype::F32, vec![16, 8], vec![0x11u8; 512]),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0x22u8; 256]),
+        );
+        tensors.insert(
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![8, 8], vec![0x33u8; 256]),
+        );
+        write_safetensors_from_slices(&dir.join("model.safetensors"), &tensors, &BTreeMap::new())
+            .unwrap();
+    }
+
+    fn assert_store_has_zero_published_or_staged_artifacts(store_dir: &Path) {
+        assert!(
+            !store_dir.join("manifest.json").exists(),
+            "manifest.json must not be committed after rollback"
+        );
+        if store_dir.exists() {
+            for entry in fs::read_dir(store_dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().to_string();
+                assert!(
+                    !name.starts_with(".pu-stage") && !name.ends_with(".part"),
+                    "leftover staging entry in store_dir: {name}"
+                );
+            }
+        }
+        let shards_dir = store_dir.join("shards");
+        if shards_dir.exists() {
+            let entries: Vec<_> = fs::read_dir(&shards_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "shards/ must be empty after rollback, found: {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_staging_manifest_size_overflow_rolls_back_all_staged_files_cleanly() {
+        let tmp = tempdir().unwrap();
+        let hf_dir = tmp.path().join("hf");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&hf_dir).unwrap();
+        make_two_layer_fixture(&hf_dir);
+
+        let opts = SplitOptions::new(
+            &hf_dir,
+            &store_dir,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+
+        // Set manifest limit small enough that loading & staging succeed, while full
+        // serialized `manifest.json` exceeds the limit during Phase 2 serialization.
+        let err = split_model_internal(&opts, 512, |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(err, ShardError::FileTooLarge { max: 512, .. }),
+            "expected FileTooLarge on manifest serialization overflow, got: {err}"
+        );
+        assert_store_has_zero_published_or_staged_artifacts(&store_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_shard_index_and_manifest_substitution_between_verify_and_publish_rejected() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        for target_kind in [
+            "shard_replace_regular",
+            "index_replace_symlink",
+            "manifest_replace_regular",
+            "manifest_replace_symlink",
+        ] {
+            let tmp = tempdir().unwrap();
+            let hf_dir = tmp.path().join("hf");
+            let store_dir = tmp.path().join("store");
+            fs::create_dir_all(&hf_dir).unwrap();
+            make_two_layer_fixture(&hf_dir);
+
+            let opts = SplitOptions::new(
+                &hf_dir,
+                &store_dir,
+                vec![
+                    LayerRange::new(0, 1).unwrap(),
+                    LayerRange::new(1, 2).unwrap(),
+                ],
+            );
+
+            let decoy_path = tmp.path().join("decoy.bin");
+            fs::write(&decoy_path, b"substituted-evil-payload").unwrap();
+
+            let err = split_model_internal(&opts, MAX_MANIFEST_JSON_BYTES, |stage_dir| {
+                // Verify private staging directory is owner-only `0o700`.
+                let mode = fs::metadata(stage_dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "private staging dir must be 0700");
+
+                let entries: Vec<PathBuf> = fs::read_dir(stage_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+
+                let match_entry = |needle: &str| -> PathBuf {
+                    entries
+                        .iter()
+                        .find(|p| p.file_name().unwrap().to_string_lossy().contains(needle))
+                        .unwrap()
+                        .clone()
+                };
+
+                match target_kind {
+                    "shard_replace_regular" => {
+                        let p = match_entry(".safetensors.");
+                        let evil = stage_dir.join("evil.tmp");
+                        fs::write(&evil, b"attacker-shard-bytes").unwrap();
+                        fs::rename(&evil, &p).unwrap();
+                    }
+                    "index_replace_symlink" => {
+                        let p = match_entry(".chunks.idx.");
+                        fs::remove_file(&p).unwrap();
+                        symlink(&decoy_path, &p).unwrap();
+                    }
+                    "manifest_replace_regular" => {
+                        let p = match_entry("manifest.json.");
+                        let evil = stage_dir.join("evil_manifest.tmp");
+                        fs::write(&evil, b"{\"evil\":true}").unwrap();
+                        fs::rename(&evil, &p).unwrap();
+                    }
+                    "manifest_replace_symlink" => {
+                        let p = match_entry("manifest.json.");
+                        fs::remove_file(&p).unwrap();
+                        symlink(&decoy_path, &p).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap_err();
+
+            assert!(
+                matches!(
+                    err,
+                    ShardError::PayloadIntegrityMismatch { .. } | ShardError::SymlinkNotAllowed(_)
+                ),
+                "case {target_kind}: expected integrity or symlink error, got: {err}"
+            );
+            assert_store_has_zero_published_or_staged_artifacts(&store_dir);
+        }
+    }
 }

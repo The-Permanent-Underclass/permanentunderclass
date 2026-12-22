@@ -108,7 +108,7 @@ pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
         });
     }
 
-    if rel.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+    if rel.chars().any(char::is_control) {
         return Err(ShardError::UnsafePath {
             path: rel.to_string(),
             reason: "path contains NUL or control characters".to_string(),
@@ -184,6 +184,39 @@ pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+/// Cryptographic/OS identity snapshot pinning an open verified staged file descriptor
+/// between verification and atomic publication (`INV-2`, `INV-7`, `R14`).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedInode {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) ctime_sec: i64,
+    pub(crate) ctime_nsec: i64,
+}
+
+/// Exclusive staged file kept open across write -> sync -> verify -> pin -> publish (`INV-2`, `R14`).
+#[derive(Debug)]
+pub(crate) struct StagedFile {
+    pub(crate) part_name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) file: File,
+    #[cfg(unix)]
+    pub(crate) pinned: Option<VerifiedInode>,
+    #[cfg(not(unix))]
+    pub(crate) pinned_size: Option<u64>,
+}
+
+/// Owner-isolated (`0o700` on Unix) per-run staging directory anchored inside a `CheckedDir`.
+#[derive(Debug)]
+pub(crate) struct PrivateStagingDir {
+    pub(crate) dir_name: String,
+    pub(crate) dir: CheckedDir,
+}
+
 /// Directory handle anchored after walking EVERY path component without following symlinks (`INV-7`, `S2`).
 ///
 /// On Unix, holds an `OwnedFd` opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and performs
@@ -211,10 +244,86 @@ mod imp {
     use std::path::{Component, Path, PathBuf};
 
     use super::{
-        validate_safe_rel_path, validate_single_component_name, CheckedDir, EntryKind, TEMP_COUNTER,
+        validate_safe_rel_path, validate_single_component_name, CheckedDir, EntryKind,
+        PrivateStagingDir, StagedFile, VerifiedInode, TEMP_COUNTER,
     };
     use crate::error::{Result, ShardError};
     use std::sync::atomic::Ordering;
+
+    fn fstat_fd(fd: &File, path: &Path) -> Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a valid open descriptor and `st` is valid writable memory.
+        let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
+        if rc < 0 {
+            return Err(ShardError::io(path, std::io::Error::last_os_error()));
+        }
+        Ok(st)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn stat_to_verified_inode(st: &libc::stat) -> VerifiedInode {
+        VerifiedInode {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            size: st.st_size as u64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+        }
+    }
+
+    impl StagedFile {
+        /// Lock permissions on the verified open file descriptor (`0o400`), verify that the
+        /// staging directory entry still points to this exact regular inode, and pin its
+        /// kernel identity before publication (`INV-2`, `INV-7`, `R14`).
+        pub(crate) fn pin_verified(&mut self, stage_dir: &CheckedDir) -> Result<()> {
+            // SAFETY: `self.file` is a valid open descriptor owned exclusively by us.
+            let rc = unsafe { libc::fchmod(self.file.as_raw_fd(), 0o400) };
+            if rc < 0 {
+                return Err(ShardError::io(&self.path, std::io::Error::last_os_error()));
+            }
+            let fd_stat = fstat_fd(&self.file, &self.path)?;
+            if (fd_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(ShardError::NotARegularFile(self.path.clone()));
+            }
+            if fd_stat.st_nlink != 1 {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: self.part_name.clone(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: "nlink=1".to_string(),
+                    actual: format!("nlink={}", fd_stat.st_nlink),
+                });
+            }
+            let pinned = stat_to_verified_inode(&fd_stat);
+
+            let c_part = os_str_to_cstring(OsStr::new(&self.part_name), &self.path)?;
+            let Some(path_stat) = fstatat_nofollow(&stage_dir.fd, &c_part, &self.path)? else {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: self.part_name.clone(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: "present staged entry".to_string(),
+                    actual: "missing staged entry".to_string(),
+                });
+            };
+            if is_symlink_stat(&path_stat) {
+                return Err(ShardError::SymlinkNotAllowed(self.path.clone()));
+            }
+            if (path_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || stat_to_verified_inode(&path_stat) != pinned
+            {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: self.part_name.clone(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: format!("dev={} ino={}", pinned.dev, pinned.ino),
+                    actual: format!("dev={} ino={}", path_stat.st_dev, path_stat.st_ino),
+                });
+            }
+
+            self.pinned = Some(pinned);
+            Ok(())
+        }
+    }
 
     fn os_str_to_cstring(s: &OsStr, ctx: &Path) -> Result<CString> {
         CString::new(s.as_bytes()).map_err(|_| ShardError::UnsafePath {
@@ -532,27 +641,68 @@ mod imp {
             }
         }
 
-        /// Open an immediate child regular file anchored to this directory with `O_NOFOLLOW`.
+        /// Open an immediate child regular file anchored to this directory with `O_NOFOLLOW`
+        /// and non-blocking guards so FIFOs/devices cannot block (`INV-7`, `S2`).
         pub fn open_regular_name(&self, name: &str) -> Result<(PathBuf, File, u64)> {
             let full = self.path.join(name);
             validate_single_component_name(name, &full)?;
             let c = os_str_to_cstring(OsStr::new(name), &full)?;
-            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+            // 1. Reject non-regular entries and symlinks BEFORE opening so FIFOs/devices
+            //    cannot block or trigger open side effects.
+            let Some(st) = fstatat_nofollow(&self.fd, &c, &full)? else {
+                return Err(ShardError::io(
+                    &full,
+                    std::io::Error::from_raw_os_error(libc::ENOENT),
+                ));
+            };
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFLNK => return Err(ShardError::SymlinkNotAllowed(full)),
+                libc::S_IFREG => {}
+                _ => return Err(ShardError::NotARegularFile(full)),
+            }
+
+            // 2. Open with O_NOFOLLOW | O_NONBLOCK to prevent blocking on TOCTOU replacement.
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
             // SAFETY: `self.fd` is valid and `c` is NUL-terminated.
             let raw = unsafe { libc::openat(self.fd.as_raw_fd(), c.as_ptr(), flags) };
             if raw < 0 {
                 let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ELOOP) {
+                let errno = err.raw_os_error();
+                if errno == Some(libc::ELOOP) {
                     return Err(ShardError::SymlinkNotAllowed(full));
+                }
+                if matches!(errno, Some(libc::ENXIO | libc::EOPNOTSUPP)) {
+                    if let Ok(Some(st2)) = fstatat_nofollow(&self.fd, &c, &full) {
+                        if (st2.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                            return Err(ShardError::NotARegularFile(full));
+                        }
+                    }
                 }
                 return Err(ShardError::io(&full, err));
             }
             // SAFETY: `raw` is a newly opened valid descriptor owned exclusively by us.
             let file = unsafe { File::from_raw_fd(raw) };
+
+            // 3. Recheck the opened descriptor via fstat to defend against TOCTOU swaps.
             let meta = file.metadata().map_err(|e| ShardError::io(&full, e))?;
             if !meta.is_file() {
                 return Err(ShardError::NotARegularFile(full));
             }
+
+            // 4. Clear O_NONBLOCK now that the descriptor is confirmed to be a regular file.
+            // SAFETY: `file` owns a valid open file descriptor.
+            let cur_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            if cur_flags >= 0 && (cur_flags & libc::O_NONBLOCK) != 0 {
+                let _ = unsafe {
+                    libc::fcntl(
+                        file.as_raw_fd(),
+                        libc::F_SETFL,
+                        cur_flags & !libc::O_NONBLOCK,
+                    )
+                };
+            }
+
             Ok((full, file, meta.len()))
         }
 
@@ -591,8 +741,71 @@ mod imp {
             cur.open_regular_name(file_name)
         }
 
-        /// Create an exclusive `.part` staging file anchored inside this directory.
-        pub fn create_exclusive_part(&self, base_name: &str) -> Result<(String, PathBuf, File)> {
+        /// Create an owner-only (`0o700`) per-run private staging directory anchored inside `self`
+        /// so concurrent writers from other users cannot inspect or tamper with staged files (`INV-7`, `R14`).
+        pub(crate) fn create_private_staging_dir(&self, prefix: &str) -> Result<PrivateStagingDir> {
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir_name = format!(".{prefix}.{pid}.{seq}");
+                let full = self.path.join(&dir_name);
+                validate_single_component_name(&dir_name, &full)?;
+                let c = os_str_to_cstring(OsStr::new(&dir_name), &full)?;
+                // SAFETY: `self.fd` is valid and `c` is NUL-terminated.
+                let rc = unsafe { libc::mkdirat(self.fd.as_raw_fd(), c.as_ptr(), 0o700) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EEXIST) {
+                        continue;
+                    }
+                    return Err(ShardError::io(&full, err));
+                }
+                let fd = openat_dir_nofollow(&self.fd, &c, &full)?;
+                // Enforce exact 0o700 permissions regardless of process umask.
+                // SAFETY: `fd` is a valid open directory descriptor.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let st_rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
+                if st_rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    let _ = unsafe {
+                        libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    return Err(ShardError::io(&full, err));
+                }
+                let euid = unsafe { libc::geteuid() };
+                if st.st_uid != euid || (st.st_mode & 0o777) != 0o700 {
+                    let _ = unsafe {
+                        libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    return Err(ShardError::UnsafePath {
+                        path: full.display().to_string(),
+                        reason: "private staging directory failed owner/mode verification"
+                            .to_string(),
+                    });
+                }
+                return Ok(PrivateStagingDir {
+                    dir_name,
+                    dir: CheckedDir { path: full, fd },
+                });
+            }
+            Err(ShardError::AlreadyExists(self.path.join(prefix)))
+        }
+
+        /// Remove an empty immediate child directory anchored to `self`.
+        pub(crate) fn remove_empty_subdir(&self, name: &str) -> Result<()> {
+            let full = self.path.join(name);
+            validate_single_component_name(name, &full)?;
+            let c = os_str_to_cstring(OsStr::new(name), &full)?;
+            // SAFETY: `self.fd` is valid and `c` is NUL-terminated.
+            let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) };
+            if rc < 0 {
+                return Err(ShardError::io(&full, std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        /// Create an exclusive `O_RDWR` staged file (`0o600`) anchored inside this staging directory.
+        pub(crate) fn create_exclusive_staged(&self, base_name: &str) -> Result<StagedFile> {
             let ctx = self.path.join(base_name);
             validate_single_component_name(base_name, &ctx)?;
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -601,14 +814,14 @@ mod imp {
             let full = self.path.join(&part_name);
             let c = os_str_to_cstring(OsStr::new(&part_name), &full)?;
             let flags =
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-            // SAFETY: `self.fd` is valid, `c` is NUL-terminated, mode `0o644` passed for O_CREAT.
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `self.fd` is valid, `c` is NUL-terminated, mode `0o600` passed for O_CREAT.
             let raw = unsafe {
                 libc::openat(
                     self.fd.as_raw_fd(),
                     c.as_ptr(),
                     flags,
-                    0o644 as libc::c_uint,
+                    0o600 as libc::c_uint,
                 )
             };
             if raw < 0 {
@@ -620,7 +833,12 @@ mod imp {
             }
             // SAFETY: `raw` is a newly opened valid descriptor owned exclusively by us.
             let file = unsafe { File::from_raw_fd(raw) };
-            Ok((part_name, full, file))
+            Ok(StagedFile {
+                part_name,
+                path: full,
+                file,
+                pinned: None,
+            })
         }
 
         /// Unlink an immediate child file anchored to this directory.
@@ -636,79 +854,201 @@ mod imp {
             Ok(())
         }
 
-        /// Atomically publish `part_name` -> `final_name` with strict NO-CLOBBER semantics (`INV-2`, `INV-7`).
-        ///
-        /// Refuses to overwrite any existing regular file, directory, or symlink.
-        /// Uses POSIX `linkat` + `unlinkat` anchored to `self.fd`.
-        pub fn publish_part_noclobber(&self, part_name: &str, final_name: &str) -> Result<()> {
+        /// Atomically publish a verified, pinned `StagedFile` from `stage_dir` into `self/final_name`
+        /// with strict NO-CLOBBER semantics, bound directly to the verified open file descriptor (`INV-2`, `INV-7`, `R14`).
+        pub(crate) fn publish_staged_noclobber(
+            &self,
+            stage_dir: &CheckedDir,
+            staged: &StagedFile,
+            final_name: &str,
+        ) -> Result<()> {
             let target = self.path.join(final_name);
-            validate_single_component_name(part_name, &self.path.join(part_name))?;
+            validate_single_component_name(&staged.part_name, &staged.path)?;
             validate_single_component_name(final_name, &target)?;
 
+            let pinned = staged
+                .pinned
+                .ok_or_else(|| ShardError::PayloadIntegrityMismatch {
+                    shard_id: staged.part_name.clone(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: "pinned verified staged file".to_string(),
+                    actual: "unpinned staged file".to_string(),
+                })?;
+
+            // 1. Verify destination does not already exist (no-clobber, symlink-rejecting).
             if self.exists_no_follow(final_name)?.is_some() {
                 return Err(ShardError::AlreadyExists(target));
             }
 
-            let c_part = os_str_to_cstring(OsStr::new(part_name), &self.path.join(part_name))?;
+            // 2. Verify BOTH the open descriptor and the staging directory entry still match
+            //    the exact verified inode, mode (0o400), link count, size, and timestamps.
+            let fd_stat = fstat_fd(&staged.file, &staged.path)?;
+            if (fd_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || (fd_stat.st_mode & 0o777) != 0o400
+                || fd_stat.st_nlink != 1
+                || stat_to_verified_inode(&fd_stat) != pinned
+            {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: final_name.to_string(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: format!(
+                        "dev={} ino={} size={} mode=0400 nlink=1",
+                        pinned.dev, pinned.ino, pinned.size
+                    ),
+                    actual: format!(
+                        "dev={} ino={} size={} mode={:04o} nlink={}",
+                        fd_stat.st_dev,
+                        fd_stat.st_ino,
+                        fd_stat.st_size,
+                        fd_stat.st_mode & 0o777,
+                        fd_stat.st_nlink
+                    ),
+                });
+            }
+
+            let c_part = os_str_to_cstring(OsStr::new(&staged.part_name), &staged.path)?;
+            let Some(path_stat) = fstatat_nofollow(&stage_dir.fd, &c_part, &staged.path)? else {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: final_name.to_string(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: "intact staged entry".to_string(),
+                    actual: "staged entry removed before publication".to_string(),
+                });
+            };
+            if is_symlink_stat(&path_stat) {
+                return Err(ShardError::SymlinkNotAllowed(staged.path.clone()));
+            }
+            if (path_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || (path_stat.st_mode & 0o777) != 0o400
+                || path_stat.st_nlink != 1
+                || stat_to_verified_inode(&path_stat) != pinned
+            {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: final_name.to_string(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: format!("dev={} ino={} size={}", pinned.dev, pinned.ino, pinned.size),
+                    actual: format!(
+                        "dev={} ino={} size={} mode={:04o} nlink={}",
+                        path_stat.st_dev,
+                        path_stat.st_ino,
+                        path_stat.st_size,
+                        path_stat.st_mode & 0o777,
+                        path_stat.st_nlink
+                    ),
+                });
+            }
+
             let c_final = os_str_to_cstring(OsStr::new(final_name), &target)?;
 
-            // SAFETY: `self.fd` is valid and both C strings are NUL-terminated.
-            let rc = unsafe {
-                libc::linkat(
-                    self.fd.as_raw_fd(),
-                    c_part.as_ptr(),
-                    self.fd.as_raw_fd(),
-                    c_final.as_ptr(),
-                    0,
-                )
-            };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EEXIST) {
-                    // Distinguish symlink vs existing file/dir cleanly.
-                    if self.exists_no_follow(final_name)?.is_some() {
+            // 3. Link directly from the verified open descriptor on Linux via `/proc/self/fd/<fd>`
+            //    so even a concurrent swap of `part_name` cannot publish a substituted inode.
+            #[cfg(target_os = "linux")]
+            let linked_via_fd = {
+                let proc_fd = format!("/proc/self/fd/{}", staged.file.as_raw_fd());
+                let c_proc_fd = CString::new(proc_fd).unwrap();
+                // SAFETY: `self.fd` is valid and both C strings are NUL-terminated.
+                let rc = unsafe {
+                    libc::linkat(
+                        libc::AT_FDCWD,
+                        c_proc_fd.as_ptr(),
+                        self.fd.as_raw_fd(),
+                        c_final.as_ptr(),
+                        libc::AT_SYMLINK_FOLLOW,
+                    )
+                };
+                if rc == 0 {
+                    true
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    let errno = err.raw_os_error();
+                    if errno == Some(libc::EEXIST) {
+                        if self.exists_no_follow(final_name)?.is_some() {
+                            return Err(ShardError::AlreadyExists(target));
+                        }
                         return Err(ShardError::AlreadyExists(target));
                     }
-                    return Err(ShardError::AlreadyExists(target));
+                    if errno == Some(libc::ENOENT) && Path::new("/proc/self/fd").is_dir() {
+                        // `/proc/self/fd` exists, so ENOENT means the staged inode lost its link
+                        // (e.g., concurrently unlinked/replaced before linkat).
+                        return Err(ShardError::PayloadIntegrityMismatch {
+                            shard_id: final_name.to_string(),
+                            tensor: "<staged-file>".to_string(),
+                            expected: "linked verified inode".to_string(),
+                            actual: "staged entry unlinked concurrently".to_string(),
+                        });
+                    }
+                    // Only fall back when `/proc/self/fd` is unavailable or restricted by container policy.
+                    if matches!(
+                        errno,
+                        Some(libc::ENOENT | libc::EPERM | libc::EACCES | libc::ENOSYS)
+                    ) {
+                        false
+                    } else {
+                        return Err(ShardError::io(&target, err));
+                    }
                 }
+            };
+
+            #[cfg(not(target_os = "linux"))]
+            let linked_via_fd = false;
+
+            if !linked_via_fd {
+                // SAFETY: `stage_dir.fd` and `self.fd` are valid and C strings are NUL-terminated.
+                let rc = unsafe {
+                    libc::linkat(
+                        stage_dir.fd.as_raw_fd(),
+                        c_part.as_ptr(),
+                        self.fd.as_raw_fd(),
+                        c_final.as_ptr(),
+                        0,
+                    )
+                };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EEXIST) {
+                        if self.exists_no_follow(final_name)?.is_some() {
+                            return Err(ShardError::AlreadyExists(target));
+                        }
+                        return Err(ShardError::AlreadyExists(target));
+                    }
+                    return Err(ShardError::io(&target, err));
+                }
+
+                // Post-link identity check: confirm published entry matches the exact verified inode.
+                let Some(pub_stat) = fstatat_nofollow(&self.fd, &c_final, &target)? else {
+                    return Err(ShardError::PayloadIntegrityMismatch {
+                        shard_id: final_name.to_string(),
+                        tensor: "<published-file>".to_string(),
+                        expected: "published entry".to_string(),
+                        actual: "missing".to_string(),
+                    });
+                };
+                let pub_id = stat_to_verified_inode(&pub_stat);
+                if is_symlink_stat(&pub_stat)
+                    || (pub_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || pub_id.dev != pinned.dev
+                    || pub_id.ino != pinned.ino
+                {
+                    let _ = self.unlink_name(final_name);
+                    return Err(ShardError::PayloadIntegrityMismatch {
+                        shard_id: final_name.to_string(),
+                        tensor: "<published-file>".to_string(),
+                        expected: format!("dev={} ino={}", pinned.dev, pinned.ino),
+                        actual: format!("dev={} ino={}", pub_stat.st_dev, pub_stat.st_ino),
+                    });
+                }
+            }
+
+            // 4. Restore standard regular permissions on the published inode and unlink staging name.
+            // SAFETY: `staged.file` is a valid open descriptor to the exact published inode.
+            let chmod_rc = unsafe { libc::fchmod(staged.file.as_raw_fd(), 0o644) };
+            if chmod_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = self.unlink_name(final_name);
                 return Err(ShardError::io(&target, err));
             }
 
-            self.unlink_name(part_name)?;
-            self.sync_dir();
-            Ok(())
-        }
-
-        /// Atomically publish `part_name` -> `final_name`, allowing replacement of an existing
-        /// regular file while strictly refusing symlinks or non-regular files.
-        pub fn publish_part_replace(&self, part_name: &str, final_name: &str) -> Result<()> {
-            let target = self.path.join(final_name);
-            validate_single_component_name(part_name, &self.path.join(part_name))?;
-            validate_single_component_name(final_name, &target)?;
-
-            match self.exists_no_follow(final_name)? {
-                None | Some(EntryKind::File) => {}
-                Some(EntryKind::Dir | EntryKind::Other) => {
-                    return Err(ShardError::NotARegularFile(target));
-                }
-            }
-
-            let c_part = os_str_to_cstring(OsStr::new(part_name), &self.path.join(part_name))?;
-            let c_final = os_str_to_cstring(OsStr::new(final_name), &target)?;
-
-            // SAFETY: `self.fd` is valid and both C strings are NUL-terminated.
-            let rc = unsafe {
-                libc::renameat(
-                    self.fd.as_raw_fd(),
-                    c_part.as_ptr(),
-                    self.fd.as_raw_fd(),
-                    c_final.as_ptr(),
-                )
-            };
-            if rc < 0 {
-                return Err(ShardError::io(&target, std::io::Error::last_os_error()));
-            }
-
+            let _ = stage_dir.unlink_name(&staged.part_name);
             self.sync_dir();
             Ok(())
         }
@@ -728,7 +1068,8 @@ mod imp {
     use std::sync::atomic::Ordering;
 
     use super::{
-        validate_safe_rel_path, validate_single_component_name, CheckedDir, EntryKind, TEMP_COUNTER,
+        validate_safe_rel_path, validate_single_component_name, CheckedDir, EntryKind,
+        PrivateStagingDir, StagedFile, TEMP_COUNTER,
     };
     use crate::error::{Result, ShardError};
 
@@ -738,6 +1079,29 @@ mod imp {
             return Err(ShardError::SymlinkNotAllowed(path.to_path_buf()));
         }
         Ok(meta)
+    }
+
+    impl StagedFile {
+        pub(crate) fn pin_verified(&mut self, _stage_dir: &CheckedDir) -> Result<()> {
+            let meta = reject_symlink(&self.path)?;
+            if !meta.is_file() {
+                return Err(ShardError::NotARegularFile(self.path.clone()));
+            }
+            let fd_meta = self
+                .file
+                .metadata()
+                .map_err(|e| ShardError::io(&self.path, e))?;
+            if !fd_meta.is_file() || fd_meta.len() != meta.len() {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: self.part_name.clone(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: fd_meta.len().to_string(),
+                    actual: meta.len().to_string(),
+                });
+            }
+            self.pinned_size = Some(fd_meta.len());
+            Ok(())
+        }
     }
 
     impl CheckedDir {
@@ -914,7 +1278,32 @@ mod imp {
             cur.open_regular_name(file_name)
         }
 
-        pub fn create_exclusive_part(&self, base_name: &str) -> Result<(String, PathBuf, File)> {
+        pub(crate) fn create_private_staging_dir(&self, prefix: &str) -> Result<PrivateStagingDir> {
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir_name = format!(".{prefix}.{pid}.{seq}");
+                let full = self.path.join(&dir_name);
+                validate_single_component_name(&dir_name, &full)?;
+                match fs::create_dir(&full) {
+                    Ok(()) => {
+                        let dir = Self::open_existing(&full)?;
+                        return Ok(PrivateStagingDir { dir_name, dir });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(ShardError::io(&full, e)),
+                }
+            }
+            Err(ShardError::AlreadyExists(self.path.join(prefix)))
+        }
+
+        pub(crate) fn remove_empty_subdir(&self, name: &str) -> Result<()> {
+            let full = self.path.join(name);
+            validate_single_component_name(name, &full)?;
+            fs::remove_dir(&full).map_err(|e| ShardError::io(&full, e))
+        }
+
+        pub(crate) fn create_exclusive_staged(&self, base_name: &str) -> Result<StagedFile> {
             let ctx = self.path.join(base_name);
             validate_single_component_name(base_name, &ctx)?;
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -922,11 +1311,17 @@ mod imp {
             let part_name = format!(".{base_name}.{pid}.{seq}.part");
             let full = self.path.join(&part_name);
             let file = OpenOptions::new()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&full)
                 .map_err(|e| ShardError::io(&full, e))?;
-            Ok((part_name, full, file))
+            Ok(StagedFile {
+                part_name,
+                path: full,
+                file,
+                pinned_size: None,
+            })
         }
 
         pub fn unlink_name(&self, name: &str) -> Result<()> {
@@ -935,31 +1330,43 @@ mod imp {
             fs::remove_file(&full).map_err(|e| ShardError::io(&full, e))
         }
 
-        pub fn publish_part_noclobber(&self, part_name: &str, final_name: &str) -> Result<()> {
+        pub(crate) fn publish_staged_noclobber(
+            &self,
+            stage_dir: &CheckedDir,
+            staged: &StagedFile,
+            final_name: &str,
+        ) -> Result<()> {
             let target = self.path.join(final_name);
             if self.exists_no_follow(final_name)?.is_some() {
                 return Err(ShardError::AlreadyExists(target));
             }
-            fs::hard_link(self.path.join(part_name), &target).map_err(|e| {
+            let pinned_size =
+                staged
+                    .pinned_size
+                    .ok_or_else(|| ShardError::PayloadIntegrityMismatch {
+                        shard_id: final_name.to_string(),
+                        tensor: "<staged-file>".to_string(),
+                        expected: "pinned staged file".to_string(),
+                        actual: "unpinned staged file".to_string(),
+                    })?;
+            let meta = reject_symlink(&staged.path)?;
+            if !meta.is_file() || meta.len() != pinned_size {
+                return Err(ShardError::PayloadIntegrityMismatch {
+                    shard_id: final_name.to_string(),
+                    tensor: "<staged-file>".to_string(),
+                    expected: pinned_size.to_string(),
+                    actual: meta.len().to_string(),
+                });
+            }
+            fs::hard_link(&staged.path, &target).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
                     ShardError::AlreadyExists(target.clone())
                 } else {
                     ShardError::io(&target, e)
                 }
             })?;
-            self.unlink_name(part_name)?;
+            let _ = stage_dir.unlink_name(&staged.part_name);
             Ok(())
-        }
-
-        pub fn publish_part_replace(&self, part_name: &str, final_name: &str) -> Result<()> {
-            let target = self.path.join(final_name);
-            match self.exists_no_follow(final_name)? {
-                None | Some(EntryKind::File) => {}
-                Some(EntryKind::Dir | EntryKind::Other) => {
-                    return Err(ShardError::NotARegularFile(target));
-                }
-            }
-            fs::rename(self.path.join(part_name), &target).map_err(|e| ShardError::io(&target, e))
         }
 
         pub fn sync_dir(&self) {}
@@ -1021,48 +1428,54 @@ pub(crate) fn open_standalone_regular_file_anchored(
     Ok((parent_dir, full_path, file, len))
 }
 
-/// Atomically write a file inside an anchored `CheckedDir` via an exclusive `.part` staging file,
-/// `sync_all()`, verification callback anchored to the same `CheckedDir`, then atomic publication.
-/// Always removes the `.part` file on error (`INV-7`, `R14`).
-pub(crate) fn atomic_write_file_in_dir<T, W, V>(
+/// Atomically write a file inside an anchored `CheckedDir` using an owner-isolated private
+/// staging directory, an exclusive `O_RDWR` staged file descriptor kept open across write,
+/// `sync_all()`, verification, inode pinning, and atomic NO-CLOBBER descriptor-bound publication.
+/// Always cleans up the staged file and private staging directory on both success and failure (`INV-2`, `INV-7`, `R14`).
+pub(crate) fn atomic_write_staged_noclobber<T, W, V, H>(
     dir: &CheckedDir,
     file_name: &str,
-    noclobber: bool,
     writer: W,
     post_write_verify: V,
+    before_publish_hook: H,
 ) -> Result<T>
 where
     W: FnOnce(&mut File, &Path) -> Result<T>,
-    V: FnOnce(&CheckedDir, &str, &T) -> Result<()>,
+    V: FnOnce(&mut File, &Path, &T) -> Result<()>,
+    H: FnOnce(&Path) -> Result<()>,
 {
     let target = dir.path().join(file_name);
-    match dir.exists_no_follow(file_name)? {
-        None => {}
-        Some(_) if noclobber => return Err(ShardError::AlreadyExists(target)),
-        Some(EntryKind::File) => {}
-        Some(EntryKind::Dir | EntryKind::Other) => return Err(ShardError::NotARegularFile(target)),
+    if dir.exists_no_follow(file_name)?.is_some() {
+        return Err(ShardError::AlreadyExists(target));
     }
 
-    let (part_name, part_path, mut part_file) = dir.create_exclusive_part(file_name)?;
-
-    let write_res = (|| -> Result<T> {
-        let out = writer(&mut part_file, &part_path)?;
-        part_file
-            .sync_all()
-            .map_err(|e| ShardError::io(&part_path, e))?;
-        drop(part_file);
-        post_write_verify(dir, &part_name, &out)?;
-        if noclobber {
-            dir.publish_part_noclobber(&part_name, file_name)?;
-        } else {
-            dir.publish_part_replace(&part_name, file_name)?;
+    let stage = dir.create_private_staging_dir("pu-stage")?;
+    let mut staged = match stage.dir.create_exclusive_staged(file_name) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = dir.remove_empty_subdir(&stage.dir_name);
+            return Err(e);
         }
+    };
+
+    let res = (|| -> Result<T> {
+        let out = writer(&mut staged.file, &staged.path)?;
+        staged
+            .file
+            .sync_all()
+            .map_err(|e| ShardError::io(&staged.path, e))?;
+        post_write_verify(&mut staged.file, &staged.path, &out)?;
+        staged.pin_verified(&stage.dir)?;
+        before_publish_hook(&staged.path)?;
+        dir.publish_staged_noclobber(&stage.dir, &staged, file_name)?;
         Ok(out)
     })();
 
-    if write_res.is_err() {
-        let _ = dir.unlink_name(&part_name);
+    if res.is_err() {
+        let _ = stage.dir.unlink_name(&staged.part_name);
     }
+    drop(staged);
+    let _ = dir.remove_empty_subdir(&stage.dir_name);
 
-    write_res
+    res
 }

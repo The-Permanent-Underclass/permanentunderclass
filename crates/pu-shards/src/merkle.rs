@@ -408,3 +408,145 @@ impl<W: Write> Write for TeeChunkWriter<W> {
         self.inner.flush()
     }
 }
+
+/// Bounded-memory streaming writer that writes shard bytes to `shard_writer`, streams every
+/// 32-byte BLAKE3 chunk leaf digest directly to `idx_writer` (`chunks.idx`), and accumulates
+/// the binary Merkle root in O(log N) stack memory (`~1 KiB`) with zero O(N) leaf buffering (`INV-7`, `S2`).
+pub struct StreamingShardWriter<W: Write, I: Write> {
+    shard_writer: W,
+    idx_writer: I,
+    chunk_size: u32,
+    chunks_completed: u64,
+    cur_hasher: blake3::Hasher,
+    cur_len: u32,
+    total_bytes: u64,
+    merkle: StreamingMerkleRoot,
+    error: Option<ShardError>,
+}
+
+/// Output produced upon finalizing a `StreamingShardWriter`.
+pub struct StreamingShardOutput<W, I> {
+    pub shard_writer: W,
+    pub idx_writer: I,
+    pub total_bytes: u64,
+    pub n_chunks: u32,
+    pub root: [u8; 32],
+}
+
+impl<W: Write, I: Write> StreamingShardWriter<W, I> {
+    pub fn new(shard_writer: W, idx_writer: I, chunk_size: u32) -> Result<Self> {
+        validate_chunk_size(chunk_size)?;
+        Ok(Self {
+            shard_writer,
+            idx_writer,
+            chunk_size,
+            chunks_completed: 0,
+            cur_hasher: Self::init_chunk_hasher(0),
+            cur_len: 0,
+            total_bytes: 0,
+            merkle: StreamingMerkleRoot::new(),
+            error: None,
+        })
+    }
+
+    fn init_chunk_hasher(chunk_index: u32) -> blake3::Hasher {
+        let mut h = blake3::Hasher::new();
+        h.update(CHUNK_DOMAIN);
+        h.update(&chunk_index.to_le_bytes());
+        h
+    }
+
+    fn finish_chunk(&mut self) -> Result<()> {
+        if self.chunks_completed >= u64::from(u32::MAX) {
+            return Err(ShardError::ArithmeticOverflow("n_chunks"));
+        }
+        let leaf = *self.cur_hasher.finalize().as_bytes();
+        self.idx_writer
+            .write_all(&leaf)
+            .map_err(|e| ShardError::Io {
+                path: std::path::PathBuf::from("<chunks-index-writer>"),
+                source: e,
+            })?;
+        self.merkle.push_leaf(leaf)?;
+        self.chunks_completed += 1;
+        self.cur_len = 0;
+        if self.chunks_completed < u64::from(u32::MAX) {
+            self.cur_hasher = Self::init_chunk_hasher(self.chunks_completed as u32);
+        }
+        Ok(())
+    }
+
+    fn feed_hash(&mut self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            if self.cur_len == 0 && self.chunks_completed >= u64::from(u32::MAX) {
+                return Err(ShardError::ArithmeticOverflow("n_chunks"));
+            }
+            let remaining = (self.chunk_size - self.cur_len) as usize;
+            let take = remaining.min(data.len());
+            self.cur_hasher.update(&data[..take]);
+            self.cur_len += take as u32;
+            self.total_bytes = self
+                .total_bytes
+                .checked_add(take as u64)
+                .ok_or(ShardError::ArithmeticOverflow("shard total_bytes"))?;
+            data = &data[take..];
+
+            if self.cur_len == self.chunk_size {
+                self.finish_chunk()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take any captured `ShardError` recorded during `Write::write`.
+    pub fn take_error(&mut self) -> Option<ShardError> {
+        self.error.take()
+    }
+
+    /// Finalize any trailing partial chunk, flush both writers, and return the exact Merkle root.
+    pub fn into_inner_and_finalize(mut self) -> Result<StreamingShardOutput<W, I>> {
+        if let Some(err) = self.error.take() {
+            return Err(err);
+        }
+        if self.cur_len > 0 {
+            self.finish_chunk()?;
+        }
+        self.shard_writer.flush().map_err(|e| ShardError::Io {
+            path: std::path::PathBuf::from("<shard-writer>"),
+            source: e,
+        })?;
+        self.idx_writer.flush().map_err(|e| ShardError::Io {
+            path: std::path::PathBuf::from("<chunks-index-writer>"),
+            source: e,
+        })?;
+        let n_chunks = u32::try_from(self.chunks_completed)
+            .map_err(|_| ShardError::ArithmeticOverflow("n_chunks"))?;
+        let root = self.merkle.finalize()?;
+        Ok(StreamingShardOutput {
+            shard_writer: self.shard_writer,
+            idx_writer: self.idx_writer,
+            total_bytes: self.total_bytes,
+            n_chunks,
+            root,
+        })
+    }
+}
+
+impl<W: Write, I: Write> Write for StreamingShardWriter<W, I> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.shard_writer.write(buf)?;
+        if let Err(err) = self.feed_hash(&buf[..written]) {
+            let msg = err.to_string();
+            if self.error.is_none() {
+                self.error = Some(err);
+            }
+            return Err(std::io::Error::other(msg));
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.shard_writer.flush()?;
+        self.idx_writer.flush()
+    }
+}
