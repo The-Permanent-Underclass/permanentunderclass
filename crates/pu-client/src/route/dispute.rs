@@ -1,6 +1,6 @@
 //! A dispute is evidence for exclusion only. Never commit, sample, recurse
 //! into another dispute, or carry these scratch reservations into failover.
-use super::{assignment, bounded, now_ms, Expected, Fault, Link, Route, Rpc};
+use super::{assignment, bounded, copy_boundary, now_ms, Expected, Fault, Link, Route, Rpc};
 use crate::{embedded_row, ClientError, Donor, LocalModel, Snapshot, StagePool};
 use pu_net::{PeerId, StreamRole};
 use pu_proto::{Cut, Frame, MsgType, SessionMeta};
@@ -8,6 +8,32 @@ use pu_verify::{ExactVerifier, StepEvidence, VerifyVerdict};
 
 const UNRESOLVED: ClientError = ClientError::UnresolvedDispute;
 const SCOPE: &[u8] = b"dispute";
+
+#[cfg(test)]
+#[test]
+fn retry_rotates_witness_scope_without_advancing_the_prefix() {
+    use crate::CommitJournal;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut journal = CommitJournal::create(&path, [1; 32], [2; 32], 2, &[3]).unwrap();
+    journal.commit(4, &[[5; 32], [6; 32]]).unwrap();
+    let original = assignment(journal.snapshot(), 1, b"");
+    let first = assignment(journal.snapshot(), 1, SCOPE);
+    assert!(original.session_nonce != first.session_nonce);
+    journal.rotate(Some([7; 32])).unwrap();
+    drop(journal);
+
+    let journal = CommitJournal::recover(path).unwrap();
+    let saved = journal.snapshot();
+    let retry = assignment(saved, 1, SCOPE);
+    assert_eq!(retry.generation, first.generation + 1);
+    assert!(retry.attempt_id != first.attempt_id);
+    assert!(retry.session_nonce != first.session_nonce);
+    assert!(saved.banned_peers == [[7; 32]]);
+    assert!(saved.committed_prefix == [3, 4]);
+    assert!(saved.kv_anchors == [[5; 32], [6; 32]]);
+    assert_eq!(saved.sampler_state.draws, 1);
+}
 
 pub(crate) struct Dispute {
     pub(super) layer: u16,
@@ -18,13 +44,15 @@ pub(crate) struct Dispute {
 }
 
 impl Route {
-    pub(crate) fn resolve(
+    /// One isolated challenge. Preserve peer attribution for the coordinator
+    /// and release every scratch reservation before returning any verdict.
+    pub(crate) fn challenge(
         &mut self,
         pools: &[StagePool],
         state: &Snapshot,
         model: &impl LocalModel,
-        dispute: Dispute,
-    ) -> crate::Result<PeerId> {
+        dispute: &Dispute,
+    ) -> Rpc<PeerId> {
         let index = pools
             .iter()
             .position(|p| p.layers.contains(&dispute.layer))
@@ -35,30 +63,24 @@ impl Route {
         // capacities and removed all durable bans from the standby pool.
         let standby = &pool.standbys[pool.standby_index()?];
         let max_tokens = model.manifest().max_tokens;
-        let failure = |fault| match fault {
-            Fault::Local(error) => error,
-            Fault::Dispute(_) | Fault::Peer(_) => UNRESOLVED,
-        };
-        let mut witness = self
-            .connect(
-                standby,
-                StreamRole::Audit,
-                assignment(state, pool.layers.start, SCOPE),
-            )
-            .map_err(failure)?;
+        let mut witness = self.connect(
+            standby,
+            StreamRole::Audit,
+            assignment(state, pool.layers.start, SCOPE),
+        )?;
         let result = witness
             .reserve(max_tokens, self.timeout)
             .and_then(|()| self.open_pairs(upstream, state, max_tokens, SCOPE))
             .and_then(|()| dispute.replay(self, &mut witness, upstream, pool, state, model));
         self.links.push(witness);
         self.cancel(state.committed_prefix.len() as u32);
-        result.map_err(failure)
+        result
     }
 }
 
 impl Dispute {
     fn replay(
-        self,
+        &self,
         route: &mut Route,
         witness: &mut Link,
         upstream: &[StagePool],
@@ -94,7 +116,7 @@ impl Dispute {
                             || target.is_some_and(|a| a[j] != e.cut.kv_anchor)
                             || ExactVerifier::verify(&e, &e) != Ok(VerifyVerdict::Match)
                         {
-                            return Err(UNRESOLVED.into());
+                            return Err(Fault::Peer(e.peer));
                         }
                         anchors[j] = e.cut.kv_anchor;
                         if pos == self.position && layer == self.layer {
@@ -103,7 +125,7 @@ impl Dispute {
                         Ok(())
                     })?;
                     if expected.expired() {
-                        return Err(UNRESOLVED.into());
+                        return Err(Fault::Peer(witness.peer));
                     }
                 }
                 Ok(())
@@ -132,7 +154,7 @@ impl Dispute {
         if self.request.kv_anchor != anchors[last] {
             return Err(UNRESOLVED.into());
         }
-        audit_row(self.position, self.request, &mut anchors)?;
+        audit_row(self.position, copy_boundary(&self.request), &mut anchors)?;
         decision.ok_or(UNRESOLVED.into())
     }
 }

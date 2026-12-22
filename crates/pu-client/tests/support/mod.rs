@@ -51,8 +51,11 @@ pub fn worker() {
     };
     let listener = backend.listen(id, PORT).unwrap();
     let index: usize = env::var("PU_CLIENT_WORKER").unwrap().parse().unwrap();
-    let span = SPANS[if index == SPARE { 1 } else { index / 2 }].clone();
+    let span = SPANS[if index >= SPARE { 1 } else { index / 2 }].clone();
     let fault = env::var("PU_CLIENT_FAULT").unwrap();
+    // Both spares run the same script. Whichever wins the randomized first
+    // draw disconnects; the other must adjudicate before replacing the primary.
+    let retry_witness = matches!(fault.as_str(), "first_refuses" | "first_drops_replay");
     let mut trace = File::create(env::var_os("PU_CLIENT_TRACE").unwrap()).unwrap();
     'connections: loop {
         let Ok(mut conn) = listener.accept(&client, FrameLimits::default()) else {
@@ -71,7 +74,7 @@ pub fn worker() {
                     assert_eq!(meta.stage_id, span.start);
                     admission = Some(*meta);
                     writeln!(trace, "reserve {}", meta.generation).unwrap();
-                    if fault == "refuse" {
+                    if fault == "refuse" || (fault == "first_refuses" && meta.generation == 0) {
                         continue 'connections;
                     }
                     replies.push(Frame::ReserveKv {
@@ -97,12 +100,16 @@ pub fn worker() {
                             && active.stage_id == meta.stage_id
                     );
                     let audit = matches!(*frame, Frame::VerifyReq { .. });
-                    let adjudicating = index == SPARE && meta.generation == 0;
-                    assert_eq!(
-                        audit,
-                        adjudicating || index % 2 == 1 || fault == "replace_audit"
-                    );
+                    let expect_audit = if index < SPARE {
+                        index % 2 == 1
+                    } else {
+                        fault == "replace_audit" || meta.generation <= u32::from(retry_witness)
+                    };
+                    assert_eq!(audit, expect_audit);
                     writeln!(trace, "row {} {}", meta.generation, meta.seq_pos).unwrap();
+                    if fault == "first_drops_replay" && meta.generation == 0 && meta.seq_pos == 2 {
+                        continue 'connections;
+                    }
                     let inject = meta.generation == 0 && meta.seq_pos == FAULT_POSITION;
                     if inject && fault == "kill" {
                         std::process::exit(17);
@@ -223,6 +230,10 @@ impl Farm {
     }
 
     pub fn with_faults(middle: &str, audit: &str, spare: &str, live: bool) -> Self {
+        Self::with_standbys(middle, audit, &[spare], live)
+    }
+
+    pub fn with_standbys(middle: &str, audit: &str, spares: &[&str], live: bool) -> Self {
         let mut proxy = (!live).then(Proxy::new);
         let (socks, control, port) = if let Some(ref p) = proxy {
             let (s, c) = p.endpoints();
@@ -248,7 +259,7 @@ impl Farm {
         let dir = tempfile::tempdir().unwrap();
         let mut workers = vec![];
         let mut addresses = vec![];
-        for i in 0..=SPARE {
+        for i in 0..SPARE + spares.len() {
             let mut seed = [0; 32];
             getrandom::fill(&mut seed).unwrap();
             let address = NodeIdentity::from_seed(&seed).onion_addr(PORT).unwrap();
@@ -269,7 +280,7 @@ impl Farm {
                         "PU_CLIENT_FAULT",
                         match i {
                             MIDDLE => middle,
-                            SPARE => spare,
+                            index if index >= SPARE => spares[index - SPARE],
                             index if index == MIDDLE + 1 => audit,
                             _ => "",
                         },
@@ -435,7 +446,11 @@ fn test_plan(
             layers,
             primary: donor(2 * i),
             verifier: donor(2 * i + 1),
-            standbys: if i == 1 { vec![donor(SPARE)] } else { vec![] },
+            standbys: if i == 1 {
+                (SPARE..addresses.len()).map(donor).collect()
+            } else {
+                vec![]
+            },
         })
         .collect();
     Plan {

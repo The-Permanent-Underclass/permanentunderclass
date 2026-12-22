@@ -176,6 +176,7 @@ fn multi_process_transformer_over_tor() {
         assert!(run(Farm::new("kill", "", true), "kill") == *baseline);
         let farm = Farm::with_faults("", "tamper", "replace_audit", true);
         assert!(run(farm, "dispute_audit") == *baseline);
+        retry_dispute("first_refuses", true);
     }
 }
 
@@ -201,39 +202,119 @@ fn persistent_finite_audit_fault_bans_only_the_auditor() {
 }
 
 #[test]
-fn no_witness_or_three_way_disagreement_never_assigns_blame() {
-    for spare in [None, Some("conflict"), Some("refuse")] {
-        let farm = Farm::new("tamper", spare.unwrap_or_default(), false);
-        let mut plan = farm.plan();
-        if spare.is_none() {
-            plan.stages[1].standbys.clear();
-        }
-        let mut session = plan.start(farm.journal(), PROMPT, SEED).unwrap();
-        let count = FAULT_POSITION as usize - PROMPT.len();
-        for i in 0..count {
-            assert!(session.reveal_token().unwrap() == control().ids[i]);
-        }
-        let before = fs::read(farm.journal()).unwrap();
-        let expected = if spare.is_some() {
-            ClientError::UnresolvedDispute
-        } else {
-            ClientError::StandbysExhausted
-        };
-        assert_eq!(session.reveal_token(), Err(expected));
-        assert_eq!(session.state(), SessionState::Aborted);
-        drop(session);
-        assert!(fs::read(farm.journal()).unwrap() == before);
-        let journal = CommitJournal::recover(farm.journal()).unwrap();
-        let saved = journal.snapshot();
-        assert!(saved.banned_peers.is_empty());
-        assert_eq!(saved.generation, 0);
-        assert_eq!(saved.sampler_state.draws, count as u64);
-        assert!(saved.generated_tokens() == &control().ids[..count]);
-        assert!(saved.kv_anchors == control().anchors[count - 1]);
-        assert!(!farm
-            .trace(FINAL)
-            .contains(&format!("row 0 {FAULT_POSITION}\n")));
+fn witness_disconnect_on_reserve_retries_with_second_standby() {
+    retry_dispute("first_refuses", false);
+}
+
+#[test]
+fn witness_disconnect_during_replay_cancels_scratch_and_retries() {
+    retry_dispute("first_drops_replay", false);
+}
+
+fn retry_dispute(fault: &str, live: bool) {
+    let baseline = control();
+    let farm = Farm::with_standbys("tamper", "", &[fault; 2], live);
+    let plan = farm.plan();
+    let middle = &plan.stages[1];
+    let outlier = middle.primary.peer_id();
+    let witnesses: Vec<_> = middle.standbys.iter().map(Donor::peer_id).collect();
+    let mut session = plan.start(farm.journal(), PROMPT, SEED).unwrap();
+    let initial = session.snapshot().attempt_id;
+    for i in 0..STEPS {
+        assert!(session.reveal_token().unwrap() == baseline.ids[i]);
+        let saved = session.snapshot();
+        assert!(saved.kv_anchors == baseline.anchors[i]);
+        assert_eq!(saved.sampler_state.draws, i as u64 + 1);
+        let retried = PROMPT.len() + i >= FAULT_POSITION as usize;
+        assert_eq!(saved.generation, if retried { 2 } else { 0 });
+        assert_eq!(saved.attempt_id != initial, retried);
     }
+    drop(session);
+
+    let first = usize::from(farm.trace(SPARE + 1).starts_with("reserve 0\n"));
+    let disconnected = farm.trace(SPARE + first);
+    if fault == "first_refuses" {
+        assert_eq!(disconnected, "reserve 0\n");
+    } else {
+        assert_eq!(disconnected, "reserve 0\nrow 0 0\nrow 0 1\nrow 0 2\n");
+        for upstream in 0..MIDDLE {
+            assert!(farm
+                .trace(upstream)
+                .contains("row 0 2\ncancel 0\nreserve 1\n"));
+        }
+    }
+    let mut expected = String::from("reserve 1\n");
+    for pos in 0..=FAULT_POSITION {
+        expected.push_str(&format!("row 1 {pos}\n"));
+    }
+    expected.push_str("cancel 1\nreserve 2\n");
+    for pos in 0..PROMPT.len() + STEPS {
+        expected.push_str(&format!("row 2 {pos}\n"));
+    }
+    assert!(farm.trace(SPARE + (1 - first)).starts_with(&expected));
+    assert!(!farm.trace(MIDDLE).contains("reserve 1"));
+    assert!(!farm
+        .trace(FINAL)
+        .contains(&format!("row 0 {FAULT_POSITION}\n")));
+    let journal = CommitJournal::recover(farm.journal()).unwrap();
+    let saved = journal.snapshot();
+    assert!(saved.banned_peers == [witnesses[first], outlier]);
+    assert_eq!(saved.generation, 2);
+    assert!(saved.generated_tokens() == baseline.ids);
+    assert!(saved.kv_anchors == baseline.anchors[STEPS - 1]);
+}
+
+#[test]
+fn exhausted_witness_pool_never_blames_disputants() {
+    aborted_dispute(&[], ClientError::StandbysExhausted);
+    aborted_dispute(&["refuse"], ClientError::StandbysExhausted);
+}
+
+#[test]
+fn three_way_disagreement_never_assigns_blame_or_seeks_another_vote() {
+    aborted_dispute(&["conflict"; 2], ClientError::UnresolvedDispute);
+}
+
+fn aborted_dispute(spares: &[&str], expected: ClientError) {
+    let farm = Farm::with_standbys("tamper", "", spares, false);
+    let plan = farm.plan();
+    let bans: Vec<_> = plan.stages[1]
+        .standbys
+        .iter()
+        .zip(spares)
+        .filter(|(_, fault)| **fault == "refuse")
+        .map(|(peer, _)| peer.peer_id())
+        .collect();
+    let mut session = plan.start(farm.journal(), PROMPT, SEED).unwrap();
+    let count = FAULT_POSITION as usize - PROMPT.len();
+    for i in 0..count {
+        assert!(session.reveal_token().unwrap() == control().ids[i]);
+    }
+    let before = fs::read(farm.journal()).unwrap();
+    assert_eq!(session.reveal_token(), Err(expected));
+    assert_eq!(session.state(), SessionState::Aborted);
+    assert_eq!(
+        session.reveal_token(),
+        Err(ClientError::InvalidStateTransition)
+    );
+    drop(session);
+    if bans.is_empty() {
+        assert!(fs::read(farm.journal()).unwrap() == before);
+    }
+    let journal = CommitJournal::recover(farm.journal()).unwrap();
+    let saved = journal.snapshot();
+    assert!(saved.banned_peers == bans);
+    assert_eq!(saved.generation, bans.len() as u32);
+    assert_eq!(saved.sampler_state.draws, count as u64);
+    assert!(saved.generated_tokens() == &control().ids[..count]);
+    assert!(saved.kv_anchors == control().anchors[count - 1]);
+    assert!(!farm
+        .trace(FINAL)
+        .contains(&format!("row 0 {FAULT_POSITION}\n")));
+    let consulted = (SPARE..farm.workers.len())
+        .filter(|&i| !farm.trace(i).is_empty())
+        .count();
+    assert_eq!(consulted, spares.len().min(1));
 }
 
 #[test]

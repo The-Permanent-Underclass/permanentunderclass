@@ -15,7 +15,7 @@ use std::{
 };
 
 mod dispute;
-use dispute::Dispute;
+pub(super) use dispute::Dispute;
 
 pub(crate) enum Fault {
     Local(ClientError),
@@ -309,10 +309,7 @@ impl Route {
         })
     }
 
-    pub fn admit(&mut self, pools: &mut [StagePool], state: &Snapshot, max_tokens: u32) -> Rpc<()> {
-        for pool in pools.iter_mut() {
-            pool.replace_banned(&state.banned_peers)?;
-        }
+    pub fn admit(&mut self, pools: &[StagePool], state: &Snapshot, max_tokens: u32) -> Rpc<()> {
         self.open_pairs(pools, state, max_tokens, b"")
     }
 

@@ -16,14 +16,17 @@
 //! A finite disagreement freezes both streams. A third same-class donor
 //! independently rebuilds the span from the committed prefix and audits the
 //! disputed request. Only a unique exact match identifies an outlier. Neither
-//! disputed result is forwarded. Local Tor failures never evict a donor.
+//! disputed result is forwarded. If a witness disconnects, journal its ban
+//! and retry the same challenge on a fresh isolated attempt. Local Tor failures
+//! never evict a donor.
 //!
 //! # Testing
 //! `cargo test -p pu-client` uses process-isolated workers behind a test-only
 //! SOCKS/ControlPort relay. With `tor` installed it also checks offline onion
 //! registration. Set `PU_NET_TEST_COOKIE`, `PU_NET_TEST_CONTROL` and
 //! `PU_NET_TEST_SOCKS` as for pu-net's `two_process_exchange` to additionally
-//! run the control, middle-process kill and auditor dispute over live onions.
+//! run the control, middle-process kill, auditor dispute and witness retry over
+//! live onion circuits.
 #![forbid(unsafe_code)]
 
 mod journal;
@@ -34,7 +37,7 @@ mod tests;
 
 pub use journal::{CommitJournal, Snapshot};
 pub use model::*;
-use pu_net::TorDialer;
+use pu_net::{PeerId, TorDialer};
 use pu_proto::{Cut, DType, TensorCut};
 use route::{Fault, Route};
 use std::{path::Path, time::Duration};
@@ -265,16 +268,39 @@ impl<M: LocalModel> FailoverCoordinator<M> {
                 }
                 Err(Fault::Dispute(dispute)) => {
                     self.freeze(pos)?;
-                    self.route.resolve(
-                        &self.stages,
-                        self.journal.snapshot(),
-                        &self.model,
-                        *dispute,
-                    )?
+                    self.resolve_dispute(&dispute)?
                 }
             };
             self.journal.rotate(Some(failed))?;
         }
+    }
+
+    fn resolve_dispute(&mut self, dispute: &route::Dispute) -> Result<PeerId> {
+        // Stay frozen and retain the original evidence across retries. A lost
+        // witness is not a vote, even if the original fault was transient.
+        loop {
+            match self
+                .route
+                .challenge(&self.stages, self.journal.snapshot(), &self.model, dispute)
+            {
+                Ok(outlier) => return Ok(outlier),
+                Err(Fault::Peer(peer)) => {
+                    self.journal.rotate(Some(peer))?;
+                    self.exclude_banned()?;
+                }
+                Err(Fault::Local(error)) => return Err(error),
+                // Conflicting upstream evidence cannot settle this challenge.
+                Err(Fault::Dispute(_)) => return Err(ClientError::UnresolvedDispute),
+            }
+        }
+    }
+
+    fn exclude_banned(&mut self) -> Result<()> {
+        let bans = &self.journal.snapshot().banned_peers;
+        for pool in &mut self.stages {
+            pool.replace_banned(bans)?;
+        }
+        Ok(())
     }
 
     fn freeze(&mut self, position: u32) -> Result<()> {
@@ -292,14 +318,18 @@ impl<M: LocalModel> FailoverCoordinator<M> {
 
     fn attempt(&mut self) -> std::result::Result<Candidate, Fault> {
         use SessionState::*;
-        let manifest = self.model.manifest();
-        let snapshot = self.journal.snapshot();
         if matches!(self.state, Planned | FailoverRecovering) {
-            self.route
-                .admit(&mut self.stages, snapshot, manifest.max_tokens)?;
+            self.exclude_banned()?;
+            self.route.admit(
+                &self.stages,
+                self.journal.snapshot(),
+                self.model.manifest().max_tokens,
+            )?;
             self.state.transition(Admitted)?;
         }
         self.state.transition(Provisional)?;
+        let manifest = self.model.manifest();
+        let snapshot = self.journal.snapshot();
         let mut anchors = snapshot.kv_anchors.clone();
         let pos = snapshot.committed_prefix.len() as u32;
         let mut row = |token, position, anchors: &mut [[u8; 32]], target: Option<&[[u8; 32]]>| {
