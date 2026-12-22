@@ -1,22 +1,132 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::binary_manifest::MAX_MODEL_LAYERS;
 use crate::error::{Result, ShardError};
-use crate::safetensors_io::TensorDtype;
+use crate::safetensors_io::{deserialize_bounded_string, TensorDtype};
+
+/// Maximum permitted entries in `config.json` `architectures` array (`INV-7`, `S2`).
+pub const MAX_CONFIG_ARCHITECTURES: usize = 64;
+
+/// Maximum permitted byte length of a retained string field in `config.json` (`INV-7`, `S2`).
+pub const MAX_CONFIG_STRING_BYTES: usize = 4_096;
+
+/// Maximum cumulative string bytes across all `config.json` `architectures` entries (`INV-7`, `S2`).
+pub const MAX_CONFIG_ARCHITECTURES_BYTES: usize = 16_384;
+
+struct BoundedConfigString(String);
+
+impl<'de> Deserialize<'de> for BoundedConfigString {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_bounded_string::<D, MAX_CONFIG_STRING_BYTES>(deserializer).map(Self)
+    }
+}
+
+fn deserialize_bounded_opt_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<BoundedConfigString>::deserialize(deserializer).map(|opt| opt.map(|s| s.0))
+}
+
+struct BoundedArchitecturesVec(Vec<String>);
+
+impl<'de> Deserialize<'de> for BoundedArchitecturesVec {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ArchitecturesVisitor;
+
+        impl<'de> Visitor<'de> for ArchitecturesVisitor {
+            type Value = BoundedArchitecturesVec;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "a JSON array of at most {MAX_CONFIG_ARCHITECTURES} architecture strings"
+                )
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out: Vec<String> = Vec::new();
+                let mut total_bytes: usize = 0;
+
+                while let Some(item) = seq.next_element::<BoundedConfigString>()? {
+                    if out.len() >= MAX_CONFIG_ARCHITECTURES {
+                        return Err(de::Error::custom(format!(
+                            "config.json architectures array length exceeds maximum allowed {MAX_CONFIG_ARCHITECTURES}"
+                        )));
+                    }
+                    let s = item.0;
+                    total_bytes = total_bytes.saturating_add(s.len());
+                    if total_bytes > MAX_CONFIG_ARCHITECTURES_BYTES {
+                        return Err(de::Error::custom(format!(
+                            "config.json architectures string storage ({total_bytes} bytes) exceeds maximum allowed {MAX_CONFIG_ARCHITECTURES_BYTES} bytes"
+                        )));
+                    }
+                    if out.len() == out.capacity() {
+                        let old_cap = out.capacity();
+                        let new_cap = if old_cap == 0 {
+                            4.min(MAX_CONFIG_ARCHITECTURES)
+                        } else {
+                            old_cap.saturating_mul(2).min(MAX_CONFIG_ARCHITECTURES)
+                        };
+                        let add_elems = new_cap - old_cap;
+                        out.try_reserve_exact(add_elems).map_err(|_| {
+                            de::Error::custom(format!(
+                                "memory allocation of {} bytes failed for config.json architectures",
+                                new_cap.saturating_mul(std::mem::size_of::<String>())
+                            ))
+                        })?;
+                    }
+                    out.push(s);
+                }
+
+                Ok(BoundedArchitecturesVec(out))
+            }
+        }
+
+        deserializer.deserialize_seq(ArchitecturesVisitor)
+    }
+}
+
+fn deserialize_bounded_architectures<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<BoundedArchitecturesVec>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
+}
 
 /// Parsed Hugging Face `config.json` metadata needed for sharding and capacity planning.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HfModelConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
     pub model_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_architectures")]
     pub architectures: Option<Vec<String>>,
     #[serde(alias = "n_layer")]
     pub num_hidden_layers: u32,
     #[serde(alias = "n_embd")]
     pub hidden_size: u32,
     pub vocab_size: u32,
-    #[serde(default, alias = "dtype")]
+    #[serde(
+        default,
+        alias = "dtype",
+        deserialize_with = "deserialize_bounded_opt_string"
+    )]
     pub torch_dtype: Option<String>,
     #[serde(default, alias = "n_head")]
     pub num_attention_heads: Option<u32>,
@@ -58,6 +168,45 @@ impl HfModelConfig {
 
     /// Validate structural invariants of `config.json`.
     pub fn validate(&self) -> Result<()> {
+        if let Some(mt) = &self.model_type {
+            if mt.len() > MAX_CONFIG_STRING_BYTES {
+                return Err(ShardError::InvalidConfig(format!(
+                    "model_type length ({} bytes) exceeds maximum allowed {MAX_CONFIG_STRING_BYTES} bytes",
+                    mt.len()
+                )));
+            }
+        }
+        if let Some(td) = &self.torch_dtype {
+            if td.len() > MAX_CONFIG_STRING_BYTES {
+                return Err(ShardError::InvalidConfig(format!(
+                    "torch_dtype length ({} bytes) exceeds maximum allowed {MAX_CONFIG_STRING_BYTES} bytes",
+                    td.len()
+                )));
+            }
+        }
+        if let Some(archs) = &self.architectures {
+            if archs.len() > MAX_CONFIG_ARCHITECTURES {
+                return Err(ShardError::InvalidConfig(format!(
+                    "architectures array length ({}) exceeds maximum allowed {MAX_CONFIG_ARCHITECTURES}",
+                    archs.len()
+                )));
+            }
+            let mut total_bytes = 0usize;
+            for arch in archs {
+                if arch.len() > MAX_CONFIG_STRING_BYTES {
+                    return Err(ShardError::InvalidConfig(format!(
+                        "architecture entry length ({} bytes) exceeds maximum allowed {MAX_CONFIG_STRING_BYTES} bytes",
+                        arch.len()
+                    )));
+                }
+                total_bytes = total_bytes.saturating_add(arch.len());
+                if total_bytes > MAX_CONFIG_ARCHITECTURES_BYTES {
+                    return Err(ShardError::InvalidConfig(format!(
+                        "architectures total string storage ({total_bytes} bytes) exceeds maximum allowed {MAX_CONFIG_ARCHITECTURES_BYTES} bytes"
+                    )));
+                }
+            }
+        }
         if self.num_hidden_layers == 0 || self.num_hidden_layers > MAX_MODEL_LAYERS {
             return Err(ShardError::InvalidConfig(format!(
                 "num_hidden_layers ({}) must be in 1..={MAX_MODEL_LAYERS}",

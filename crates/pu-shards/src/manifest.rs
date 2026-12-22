@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
+use std::io::Read;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::binary_manifest::{
     ModelManifestV1, ShardKind, ShardManifestV1, MANIFEST_BINARY_VERSION_V1, MAX_MODEL_LAYERS,
@@ -15,7 +18,8 @@ use crate::error::{Result, ShardError};
 use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
 use crate::safetensors_io::{
-    deserialize_bounded_shape, deserialize_bounded_vec, TensorDtype, MAX_METADATA_ENTRIES,
+    deserialize_bounded_metadata_map, deserialize_bounded_shape, deserialize_bounded_string,
+    validate_metadata_map_budget, TensorDtype, MAX_METADATA_EXPANDED_BYTES, MAX_TENSOR_NAME_BYTES,
     MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
 };
 
@@ -28,57 +32,1083 @@ pub const MAX_MANIFEST_JSON_BYTES: u64 = 100_000_000;
 /// Maximum permitted shard entries in a single manifest.
 pub const MAX_SHARDS: usize = 65_536;
 
+/// Maximum cumulative expanded in-memory byte budget for manifest structural arrays
+/// (`shards`, `shards[*].expected_tensors`, `shared_tensors.{embed,norm,lm_head}`,
+/// per-layer tables, and manifest strings) during deserialization and validation (`INV-7`, `S2`).
+pub const MAX_MANIFEST_EXPANDED_BYTES: usize = 24 * 1024 * 1024;
+
+/// Maximum permitted byte length for manifest identifier/metadata string fields (`INV-7`, `S2`).
+pub const MAX_MANIFEST_STRING_BYTES: usize = 4_096;
+
+/// Conservative per-heap-allocation allocator overhead (chunk header + alignment) used when
+/// charging owned `String` and `Vec<u64>` allocations against `MAX_MANIFEST_EXPANDED_BYTES`.
+const HEAP_ALLOC_OVERHEAD_BYTES: usize = 32;
+
 const MAX_MODEL_LAYERS_USIZE: usize = MAX_MODEL_LAYERS as usize;
 const MAX_LEGAL_CUT_INDICES: usize = MAX_MODEL_LAYERS_USIZE + 1;
 
-fn deserialize_bounded_expected_tensors<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<ExpectedTensor>, D::Error>
+fn deserialize_bounded_tensor_name<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
-    deserialize_bounded_vec::<D, ExpectedTensor, MAX_TOTAL_TENSORS>(deserializer)
+    deserialize_bounded_string::<D, MAX_TENSOR_NAME_BYTES>(deserializer)
 }
 
-fn deserialize_bounded_layer_bytes<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_bounded_vec::<D, u64, MAX_MODEL_LAYERS_USIZE>(deserializer)
+/// Shared cumulative count and expanded-memory budget enforced across ALL arrays and strings
+/// during `ModelManifest` deserialization (`INV-7`, `S2`).
+#[derive(Debug)]
+struct ManifestDecodeBudget {
+    descriptor_count: usize,
+    expanded_bytes: usize,
+    max_descriptors: usize,
+    max_expanded_bytes: usize,
 }
 
-fn deserialize_bounded_layer_stats<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<LayerByteBreakdown>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_bounded_vec::<D, LayerByteBreakdown, MAX_MODEL_LAYERS_USIZE>(deserializer)
+impl ManifestDecodeBudget {
+    const fn new() -> Self {
+        Self {
+            descriptor_count: 0,
+            expanded_bytes: 0,
+            max_descriptors: MAX_TOTAL_TENSORS,
+            max_expanded_bytes: MAX_MANIFEST_EXPANDED_BYTES,
+        }
+    }
+
+    fn record_deferred(deferred_error: &mut Option<&mut Option<ShardError>>, err: ShardError) {
+        if let Some(slot) = deferred_error.as_deref_mut() {
+            if slot.is_none() {
+                *slot = Some(err);
+            }
+        }
+    }
+
+    fn charge_bytes<E: de::Error>(
+        &mut self,
+        bytes: usize,
+        deferred_error: &mut Option<&mut Option<ShardError>>,
+    ) -> std::result::Result<(), E> {
+        let next = self.expanded_bytes.saturating_add(bytes);
+        if next > self.max_expanded_bytes {
+            let msg = format!(
+                "manifest expanded memory budget ({next} bytes) exceeds maximum allowed {} bytes",
+                self.max_expanded_bytes
+            );
+            Self::record_deferred(deferred_error, ShardError::ManifestValidation(msg.clone()));
+            return Err(de::Error::custom(msg));
+        }
+        self.expanded_bytes = next;
+        Ok(())
+    }
+
+    fn charge_bytes_check_peak<E: de::Error>(
+        &mut self,
+        add_bytes: usize,
+        transient_peak_extra: usize,
+        deferred_error: &mut Option<&mut Option<ShardError>>,
+    ) -> std::result::Result<(), E> {
+        let next = self.expanded_bytes.saturating_add(add_bytes);
+        let peak = next.saturating_add(transient_peak_extra);
+        if next > self.max_expanded_bytes || peak > self.max_expanded_bytes {
+            let msg = format!(
+                "manifest expanded memory budget ({peak} bytes) exceeds maximum allowed {} bytes",
+                self.max_expanded_bytes
+            );
+            Self::record_deferred(deferred_error, ShardError::ManifestValidation(msg.clone()));
+            return Err(de::Error::custom(msg));
+        }
+        self.expanded_bytes = next;
+        Ok(())
+    }
+
+    fn charge_string<E: de::Error>(
+        &mut self,
+        s: &str,
+        deferred_error: &mut Option<&mut Option<ShardError>>,
+    ) -> std::result::Result<(), E> {
+        if !s.is_empty() {
+            let cost = HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(s.len());
+            self.charge_bytes(cost, deferred_error)?;
+        }
+        Ok(())
+    }
+
+    fn charge_descriptor<E: de::Error>(
+        &mut self,
+        tensor: &ExpectedTensor,
+        deferred_error: &mut Option<&mut Option<ShardError>>,
+    ) -> std::result::Result<(), E> {
+        let next_count = self.descriptor_count.saturating_add(1);
+        if next_count > self.max_descriptors {
+            let msg = format!(
+                "cumulative manifest tensor descriptor count ({next_count}) exceeds maximum allowed {}",
+                self.max_descriptors
+            );
+            Self::record_deferred(deferred_error, ShardError::ManifestValidation(msg.clone()));
+            return Err(de::Error::custom(msg));
+        }
+        self.descriptor_count = next_count;
+
+        let name_bytes = if tensor.name.is_empty() {
+            0
+        } else {
+            HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(tensor.name.capacity().max(tensor.name.len()))
+        };
+        let shape_bytes = if tensor.shape.is_empty() {
+            0
+        } else {
+            HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(
+                tensor
+                    .shape
+                    .capacity()
+                    .max(tensor.shape.len())
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+        };
+        self.charge_bytes(name_bytes.saturating_add(shape_bytes), deferred_error)
+    }
+
+    /// Grow `vec` deterministically (1.5x steps) with capacity and transient realloc peak
+    /// accounted against `self.max_expanded_bytes` BEFORE calling fallible `try_reserve_exact`.
+    fn grow_vec_for_push<T, E: de::Error>(
+        &mut self,
+        vec: &mut Vec<T>,
+        max_len: usize,
+        label: &str,
+        deferred_error: &mut Option<&mut Option<ShardError>>,
+    ) -> std::result::Result<(), E> {
+        if vec.len() >= max_len {
+            let msg = format!("{label} length exceeds maximum allowed {max_len}");
+            Self::record_deferred(deferred_error, ShardError::ManifestValidation(msg.clone()));
+            return Err(de::Error::custom(msg));
+        }
+        if vec.len() < vec.capacity() {
+            return Ok(());
+        }
+        let old_cap = vec.capacity();
+        let grow_by = if old_cap == 0 {
+            8
+        } else {
+            (old_cap / 2).max(8)
+        };
+        let new_cap = old_cap.saturating_add(grow_by).min(max_len);
+        let add_elems = new_cap - old_cap;
+        let elem_size = std::mem::size_of::<T>();
+        let add_bytes = add_elems.saturating_mul(elem_size);
+        let transient_old_bytes = old_cap.saturating_mul(elem_size);
+        self.charge_bytes_check_peak(add_bytes, transient_old_bytes, deferred_error)?;
+        vec.try_reserve_exact(add_elems).map_err(|_| {
+            let requested = new_cap.saturating_mul(elem_size) as u64;
+            let msg =
+                format!("memory allocation of {requested} bytes failed while growing {label}");
+            Self::record_deferred(
+                deferred_error,
+                ShardError::MemoryLimitExceeded {
+                    requested_bytes: requested,
+                    context: format!("manifest {label}"),
+                },
+            );
+            de::Error::custom(msg)
+        })?;
+        Ok(())
+    }
 }
 
-fn deserialize_bounded_cut_indices<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_bounded_vec::<D, u32, MAX_LEGAL_CUT_INDICES>(deserializer)
+/// Simulate the exact 1.5x growth sequence used by `ManifestDecodeBudget::grow_vec_for_push`,
+/// returning `(final_cap_bytes, last_transient_old_cap_bytes)` so `ModelManifest::validate`
+/// enforces the exact same memory budget as deserialization (`INV-2`, `INV-7`).
+fn simulated_vec_growth_bytes<T>(len: usize, max_len: usize) -> (usize, usize) {
+    let mut cap = 0usize;
+    let mut last_old_cap = 0usize;
+    while cap < len {
+        last_old_cap = cap;
+        let grow_by = if cap == 0 { 8 } else { (cap / 2).max(8) };
+        cap = cap.saturating_add(grow_by).min(max_len);
+        if cap == last_old_cap {
+            break;
+        }
+    }
+    let elem_size = std::mem::size_of::<T>();
+    (
+        cap.saturating_mul(elem_size),
+        last_old_cap.saturating_mul(elem_size),
+    )
 }
 
-fn deserialize_bounded_shards<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<ShardEntry>, D::Error>
+struct BoundedManifestStringSeed<'a, 'b> {
+    budget: &'a mut ManifestDecodeBudget,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedManifestStringSeed<'_, '_> {
+    type Value = String;
+
+    fn deserialize<D>(mut self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = deserialize_bounded_string::<D, MAX_MANIFEST_STRING_BYTES>(deserializer)?;
+        self.budget.charge_string(&s, &mut self.deferred_error)?;
+        Ok(s)
+    }
+}
+
+struct BoundedRelPathSeed<'a, 'b> {
+    budget: &'a mut ManifestDecodeBudget,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedRelPathSeed<'_, '_> {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for BoundedRelPathSeed<'_, '_> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a safe relative path string")
+    }
+
+    fn visit_str<E>(mut self, v: &str) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if let Err(err) = validate_safe_rel_path(v) {
+            let msg = err.to_string();
+            ManifestDecodeBudget::record_deferred(&mut self.deferred_error, err);
+            return Err(de::Error::custom(msg));
+        }
+        self.budget.charge_string(v, &mut self.deferred_error)?;
+        let mut s = String::new();
+        s.try_reserve_exact(v.len()).map_err(|_| {
+            let requested = v.len() as u64;
+            ManifestDecodeBudget::record_deferred(
+                &mut self.deferred_error,
+                ShardError::MemoryLimitExceeded {
+                    requested_bytes: requested,
+                    context: "manifest relative path".to_string(),
+                },
+            );
+            de::Error::custom(format!(
+                "memory allocation of {requested} bytes failed for relative path"
+            ))
+        })?;
+        s.push_str(v);
+        Ok(s)
+    }
+
+    fn visit_string<E>(mut self, v: String) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        if let Err(err) = validate_safe_rel_path(&v) {
+            let msg = err.to_string();
+            ManifestDecodeBudget::record_deferred(&mut self.deferred_error, err);
+            return Err(de::Error::custom(msg));
+        }
+        self.budget.charge_string(&v, &mut self.deferred_error)?;
+        Ok(v)
+    }
+}
+
+struct BoundedBudgetVecSeed<'a, 'b, T, const MAX: usize> {
+    budget: &'a mut ManifestDecodeBudget,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+    label: &'static str,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<'a, 'b, T, const MAX: usize> BoundedBudgetVecSeed<'a, 'b, T, MAX> {
+    fn new(
+        budget: &'a mut ManifestDecodeBudget,
+        deferred_error: Option<&'b mut Option<ShardError>>,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            budget,
+            deferred_error,
+            label,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'de, T, const MAX: usize> DeserializeSeed<'de> for BoundedBudgetVecSeed<'_, '_, T, MAX>
 where
-    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    deserialize_bounded_vec::<D, ShardEntry, MAX_SHARDS>(deserializer)
+    type Value = Vec<T>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, T, const MAX: usize> Visitor<'de> for BoundedBudgetVecSeed<'_, '_, T, MAX>
+where
+    T: Deserialize<'de>,
+{
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a JSON array of at most {MAX} elements for {}",
+            self.label
+        )
+    }
+
+    fn visit_seq<A>(mut self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out: Vec<T> = Vec::new();
+        while let Some(item) = seq.next_element::<T>()? {
+            self.budget
+                .grow_vec_for_push(&mut out, MAX, self.label, &mut self.deferred_error)?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+}
+
+struct BoundedExpectedTensorsSeed<'a, 'b> {
+    budget: &'a mut ManifestDecodeBudget,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+    label: &'static str,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedExpectedTensorsSeed<'_, '_> {
+    type Value = Vec<ExpectedTensor>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedExpectedTensorsSeed<'_, '_> {
+    type Value = Vec<ExpectedTensor>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a strictly sorted JSON array of unique ExpectedTensor entries for {}",
+            self.label
+        )
+    }
+
+    fn visit_seq<A>(mut self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out: Vec<ExpectedTensor> = Vec::new();
+        while let Some(item) = seq.next_element::<ExpectedTensor>()? {
+            if item.name.is_empty() {
+                let msg = format!("expected tensor name in {} must not be empty", self.label);
+                ManifestDecodeBudget::record_deferred(
+                    &mut self.deferred_error,
+                    ShardError::ManifestValidation(msg.clone()),
+                );
+                return Err(de::Error::custom(msg));
+            }
+            if let Some(prev) = out.last() {
+                if item.name.as_str() <= prev.name.as_str() {
+                    let msg = format!(
+                        "{} must be strictly sorted by unique name (found '{}' after '{}')",
+                        self.label, item.name, prev.name
+                    );
+                    ManifestDecodeBudget::record_deferred(
+                        &mut self.deferred_error,
+                        ShardError::ManifestValidation(msg.clone()),
+                    );
+                    return Err(de::Error::custom(msg));
+                }
+            }
+            self.budget
+                .charge_descriptor(&item, &mut self.deferred_error)?;
+            self.budget.grow_vec_for_push(
+                &mut out,
+                MAX_TOTAL_TENSORS,
+                self.label,
+                &mut self.deferred_error,
+            )?;
+            out.push(item);
+        }
+        Ok(out)
+    }
+}
+
+struct SharedTensorsSummarySeed<'a, 'b> {
+    budget: &'a mut ManifestDecodeBudget,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for SharedTensorsSummarySeed<'_, '_> {
+    type Value = SharedTensorsSummary;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SharedTensorsSummarySeed<'_, '_> {
+    type Value = SharedTensorsSummary;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a SharedTensorsSummary JSON object")
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Embed,
+            Norm,
+            LmHead,
+            #[serde(other)]
+            Ignore,
+        }
+
+        let mut embed: Option<Vec<ExpectedTensor>> = None;
+        let mut norm: Option<Vec<ExpectedTensor>> = None;
+        let mut lm_head: Option<Vec<ExpectedTensor>> = None;
+
+        while let Some(key) = map.next_key::<Field>()? {
+            match key {
+                Field::Embed => {
+                    if embed.is_some() {
+                        return Err(de::Error::duplicate_field("embed"));
+                    }
+                    embed = Some(map.next_value_seed(BoundedExpectedTensorsSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                        label: "shared_tensors.embed",
+                    })?);
+                }
+                Field::Norm => {
+                    if norm.is_some() {
+                        return Err(de::Error::duplicate_field("norm"));
+                    }
+                    norm = Some(map.next_value_seed(BoundedExpectedTensorsSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                        label: "shared_tensors.norm",
+                    })?);
+                }
+                Field::LmHead => {
+                    if lm_head.is_some() {
+                        return Err(de::Error::duplicate_field("lm_head"));
+                    }
+                    lm_head = Some(map.next_value_seed(BoundedExpectedTensorsSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                        label: "shared_tensors.lm_head",
+                    })?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(SharedTensorsSummary {
+            embed: embed.ok_or_else(|| de::Error::missing_field("embed"))?,
+            norm: norm.ok_or_else(|| de::Error::missing_field("norm"))?,
+            lm_head: lm_head.ok_or_else(|| de::Error::missing_field("lm_head"))?,
+        })
+    }
+}
+
+struct ShardEntrySeed<'a, 'b> {
+    budget: &'a mut ManifestDecodeBudget,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for ShardEntrySeed<'_, '_> {
+    type Value = ShardEntry;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ShardEntrySeed<'_, '_> {
+    type Value = ShardEntry;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a ShardEntry JSON object")
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            ShardId,
+            Kind,
+            LayerRange,
+            RelativePath,
+            ChunksIndexPath,
+            TotalBytes,
+            NChunks,
+            ChunkRoot,
+            ExpectedTensors,
+            #[serde(other)]
+            Ignore,
+        }
+
+        let mut shard_id: Option<String> = None;
+        let mut kind: Option<ShardKind> = None;
+        let mut layer_range: Option<Option<LayerRange>> = None;
+        let mut relative_path: Option<String> = None;
+        let mut chunks_index_path: Option<String> = None;
+        let mut total_bytes: Option<u64> = None;
+        let mut n_chunks: Option<u32> = None;
+        let mut chunk_root: Option<String> = None;
+        let mut expected_tensors: Option<Vec<ExpectedTensor>> = None;
+
+        while let Some(key) = map.next_key::<Field>()? {
+            match key {
+                Field::ShardId => {
+                    if shard_id.is_some() {
+                        return Err(de::Error::duplicate_field("shard_id"));
+                    }
+                    shard_id = Some(map.next_value_seed(BoundedManifestStringSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::Kind => {
+                    if kind.is_some() {
+                        return Err(de::Error::duplicate_field("kind"));
+                    }
+                    kind = Some(map.next_value()?);
+                }
+                Field::LayerRange => {
+                    if layer_range.is_some() {
+                        return Err(de::Error::duplicate_field("layer_range"));
+                    }
+                    layer_range = Some(map.next_value()?);
+                }
+                Field::RelativePath => {
+                    if relative_path.is_some() {
+                        return Err(de::Error::duplicate_field("relative_path"));
+                    }
+                    relative_path = Some(map.next_value_seed(BoundedRelPathSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::ChunksIndexPath => {
+                    if chunks_index_path.is_some() {
+                        return Err(de::Error::duplicate_field("chunks_index_path"));
+                    }
+                    chunks_index_path = Some(map.next_value_seed(BoundedRelPathSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::TotalBytes => {
+                    if total_bytes.is_some() {
+                        return Err(de::Error::duplicate_field("total_bytes"));
+                    }
+                    total_bytes = Some(map.next_value()?);
+                }
+                Field::NChunks => {
+                    if n_chunks.is_some() {
+                        return Err(de::Error::duplicate_field("n_chunks"));
+                    }
+                    n_chunks = Some(map.next_value()?);
+                }
+                Field::ChunkRoot => {
+                    if chunk_root.is_some() {
+                        return Err(de::Error::duplicate_field("chunk_root"));
+                    }
+                    chunk_root = Some(map.next_value_seed(BoundedManifestStringSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::ExpectedTensors => {
+                    if expected_tensors.is_some() {
+                        return Err(de::Error::duplicate_field("expected_tensors"));
+                    }
+                    expected_tensors = Some(map.next_value_seed(BoundedExpectedTensorsSeed {
+                        budget: &mut *self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                        label: "expected_tensors",
+                    })?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(ShardEntry {
+            shard_id: shard_id.ok_or_else(|| de::Error::missing_field("shard_id"))?,
+            kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+            layer_range: layer_range.unwrap_or(None),
+            relative_path: relative_path
+                .ok_or_else(|| de::Error::missing_field("relative_path"))?,
+            chunks_index_path: chunks_index_path
+                .ok_or_else(|| de::Error::missing_field("chunks_index_path"))?,
+            total_bytes: total_bytes.ok_or_else(|| de::Error::missing_field("total_bytes"))?,
+            n_chunks: n_chunks.ok_or_else(|| de::Error::missing_field("n_chunks"))?,
+            chunk_root: chunk_root.ok_or_else(|| de::Error::missing_field("chunk_root"))?,
+            expected_tensors: expected_tensors
+                .ok_or_else(|| de::Error::missing_field("expected_tensors"))?,
+        })
+    }
+}
+
+struct BoundedShardsSeed<'a, 'b> {
+    budget: &'a mut ManifestDecodeBudget,
+    deferred_error: Option<&'b mut Option<ShardError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedShardsSeed<'_, '_> {
+    type Value = Vec<ShardEntry>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedShardsSeed<'_, '_> {
+    type Value = Vec<ShardEntry>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a JSON array of at most {MAX_SHARDS} ShardEntry objects")
+    }
+
+    fn visit_seq<A>(mut self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out: Vec<ShardEntry> = Vec::new();
+        while let Some(shard) = seq.next_element_seed(ShardEntrySeed {
+            budget: &mut *self.budget,
+            deferred_error: self.deferred_error.as_deref_mut(),
+        })? {
+            self.budget.grow_vec_for_push(
+                &mut out,
+                MAX_SHARDS,
+                "shards",
+                &mut self.deferred_error,
+            )?;
+            out.push(shard);
+        }
+        Ok(out)
+    }
+}
+
+struct BoundedMetadataMapSeed;
+
+impl<'de> DeserializeSeed<'de> for BoundedMetadataMapSeed {
+    type Value = BTreeMap<String, String>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_bounded_metadata_map(deserializer)
+    }
+}
+
+struct ManifestDeserializeSeed<'a> {
+    budget: ManifestDecodeBudget,
+    deferred_error: Option<&'a mut Option<ShardError>>,
+}
+
+impl<'a> ManifestDeserializeSeed<'a> {
+    fn new(deferred_error: Option<&'a mut Option<ShardError>>) -> Self {
+        Self {
+            budget: ManifestDecodeBudget::new(),
+            deferred_error,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ManifestDeserializeSeed<'_> {
+    type Value = ModelManifest;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ManifestDeserializeSeed<'_> {
+    type Value = ModelManifest;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a ModelManifest JSON object")
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            ManifestVersion,
+            ModelId,
+            Architecture,
+            ArchId,
+            Dtype,
+            NumLayers,
+            HiddenSize,
+            VocabSize,
+            NumKvHeads,
+            HeadDim,
+            NumRoutedExperts,
+            NumExpertsPerTok,
+            FirstKDenseReplace,
+            IsMoe,
+            HasMla,
+            KvLoraRank,
+            QkRopeHeadDim,
+            TiedEmbeddings,
+            ChunkSize,
+            ConfigDigest,
+            PerLayerBytes,
+            PerLayerStats,
+            LegalCutIndices,
+            KvBytesPerTokenPerLayer,
+            SharedTensors,
+            Shards,
+            SourceMetadata,
+            #[serde(other)]
+            Ignore,
+        }
+
+        let mut manifest_version: Option<u32> = None;
+        let mut model_id: Option<String> = None;
+        let mut architecture: Option<String> = None;
+        let mut arch_id: Option<u16> = None;
+        let mut dtype: Option<String> = None;
+        let mut num_layers: Option<u32> = None;
+        let mut hidden_size: Option<u32> = None;
+        let mut vocab_size: Option<u32> = None;
+        let mut num_kv_heads: Option<u32> = None;
+        let mut head_dim: Option<u32> = None;
+        let mut num_routed_experts: Option<u32> = None;
+        let mut num_experts_per_tok: Option<u32> = None;
+        let mut first_k_dense_replace: Option<u32> = None;
+        let mut is_moe: Option<bool> = None;
+        let mut has_mla: Option<bool> = None;
+        let mut kv_lora_rank: Option<Option<u32>> = None;
+        let mut qk_rope_head_dim: Option<Option<u32>> = None;
+        let mut tied_embeddings: Option<bool> = None;
+        let mut chunk_size: Option<u32> = None;
+        let mut config_digest: Option<String> = None;
+        let mut per_layer_bytes: Option<Vec<u64>> = None;
+        let mut per_layer_stats: Option<Vec<LayerByteBreakdown>> = None;
+        let mut legal_cut_indices: Option<Vec<u32>> = None;
+        let mut kv_bytes_per_token_per_layer: Option<u64> = None;
+        let mut shared_tensors: Option<SharedTensorsSummary> = None;
+        let mut shards: Option<Vec<ShardEntry>> = None;
+        let mut source_metadata: Option<BTreeMap<String, String>> = None;
+
+        while let Some(key) = map.next_key::<Field>()? {
+            match key {
+                Field::ManifestVersion => {
+                    if manifest_version.is_some() {
+                        return Err(de::Error::duplicate_field("manifest_version"));
+                    }
+                    manifest_version = Some(map.next_value()?);
+                }
+                Field::ModelId => {
+                    if model_id.is_some() {
+                        return Err(de::Error::duplicate_field("model_id"));
+                    }
+                    model_id = Some(map.next_value_seed(BoundedManifestStringSeed {
+                        budget: &mut self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::Architecture => {
+                    if architecture.is_some() {
+                        return Err(de::Error::duplicate_field("architecture"));
+                    }
+                    architecture = Some(map.next_value_seed(BoundedManifestStringSeed {
+                        budget: &mut self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::ArchId => {
+                    if arch_id.is_some() {
+                        return Err(de::Error::duplicate_field("arch_id"));
+                    }
+                    arch_id = Some(map.next_value()?);
+                }
+                Field::Dtype => {
+                    if dtype.is_some() {
+                        return Err(de::Error::duplicate_field("dtype"));
+                    }
+                    dtype = Some(map.next_value_seed(BoundedManifestStringSeed {
+                        budget: &mut self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::NumLayers => {
+                    if num_layers.is_some() {
+                        return Err(de::Error::duplicate_field("num_layers"));
+                    }
+                    num_layers = Some(map.next_value()?);
+                }
+                Field::HiddenSize => {
+                    if hidden_size.is_some() {
+                        return Err(de::Error::duplicate_field("hidden_size"));
+                    }
+                    hidden_size = Some(map.next_value()?);
+                }
+                Field::VocabSize => {
+                    if vocab_size.is_some() {
+                        return Err(de::Error::duplicate_field("vocab_size"));
+                    }
+                    vocab_size = Some(map.next_value()?);
+                }
+                Field::NumKvHeads => {
+                    if num_kv_heads.is_some() {
+                        return Err(de::Error::duplicate_field("num_kv_heads"));
+                    }
+                    num_kv_heads = Some(map.next_value()?);
+                }
+                Field::HeadDim => {
+                    if head_dim.is_some() {
+                        return Err(de::Error::duplicate_field("head_dim"));
+                    }
+                    head_dim = Some(map.next_value()?);
+                }
+                Field::NumRoutedExperts => {
+                    if num_routed_experts.is_some() {
+                        return Err(de::Error::duplicate_field("num_routed_experts"));
+                    }
+                    num_routed_experts = Some(map.next_value()?);
+                }
+                Field::NumExpertsPerTok => {
+                    if num_experts_per_tok.is_some() {
+                        return Err(de::Error::duplicate_field("num_experts_per_tok"));
+                    }
+                    num_experts_per_tok = Some(map.next_value()?);
+                }
+                Field::FirstKDenseReplace => {
+                    if first_k_dense_replace.is_some() {
+                        return Err(de::Error::duplicate_field("first_k_dense_replace"));
+                    }
+                    first_k_dense_replace = Some(map.next_value()?);
+                }
+                Field::IsMoe => {
+                    if is_moe.is_some() {
+                        return Err(de::Error::duplicate_field("is_moe"));
+                    }
+                    is_moe = Some(map.next_value()?);
+                }
+                Field::HasMla => {
+                    if has_mla.is_some() {
+                        return Err(de::Error::duplicate_field("has_mla"));
+                    }
+                    has_mla = Some(map.next_value()?);
+                }
+                Field::KvLoraRank => {
+                    if kv_lora_rank.is_some() {
+                        return Err(de::Error::duplicate_field("kv_lora_rank"));
+                    }
+                    kv_lora_rank = Some(map.next_value()?);
+                }
+                Field::QkRopeHeadDim => {
+                    if qk_rope_head_dim.is_some() {
+                        return Err(de::Error::duplicate_field("qk_rope_head_dim"));
+                    }
+                    qk_rope_head_dim = Some(map.next_value()?);
+                }
+                Field::TiedEmbeddings => {
+                    if tied_embeddings.is_some() {
+                        return Err(de::Error::duplicate_field("tied_embeddings"));
+                    }
+                    tied_embeddings = Some(map.next_value()?);
+                }
+                Field::ChunkSize => {
+                    if chunk_size.is_some() {
+                        return Err(de::Error::duplicate_field("chunk_size"));
+                    }
+                    chunk_size = Some(map.next_value()?);
+                }
+                Field::ConfigDigest => {
+                    if config_digest.is_some() {
+                        return Err(de::Error::duplicate_field("config_digest"));
+                    }
+                    config_digest = Some(map.next_value_seed(BoundedManifestStringSeed {
+                        budget: &mut self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::PerLayerBytes => {
+                    if per_layer_bytes.is_some() {
+                        return Err(de::Error::duplicate_field("per_layer_bytes"));
+                    }
+                    per_layer_bytes = Some(map.next_value_seed(BoundedBudgetVecSeed::<
+                        u64,
+                        MAX_MODEL_LAYERS_USIZE,
+                    >::new(
+                        &mut self.budget,
+                        self.deferred_error.as_deref_mut(),
+                        "per_layer_bytes",
+                    ))?);
+                }
+                Field::PerLayerStats => {
+                    if per_layer_stats.is_some() {
+                        return Err(de::Error::duplicate_field("per_layer_stats"));
+                    }
+                    per_layer_stats = Some(map.next_value_seed(BoundedBudgetVecSeed::<
+                        LayerByteBreakdown,
+                        MAX_MODEL_LAYERS_USIZE,
+                    >::new(
+                        &mut self.budget,
+                        self.deferred_error.as_deref_mut(),
+                        "per_layer_stats",
+                    ))?);
+                }
+                Field::LegalCutIndices => {
+                    if legal_cut_indices.is_some() {
+                        return Err(de::Error::duplicate_field("legal_cut_indices"));
+                    }
+                    legal_cut_indices = Some(map.next_value_seed(BoundedBudgetVecSeed::<
+                        u32,
+                        MAX_LEGAL_CUT_INDICES,
+                    >::new(
+                        &mut self.budget,
+                        self.deferred_error.as_deref_mut(),
+                        "legal_cut_indices",
+                    ))?);
+                }
+                Field::KvBytesPerTokenPerLayer => {
+                    if kv_bytes_per_token_per_layer.is_some() {
+                        return Err(de::Error::duplicate_field("kv_bytes_per_token_per_layer"));
+                    }
+                    kv_bytes_per_token_per_layer = Some(map.next_value()?);
+                }
+                Field::SharedTensors => {
+                    if shared_tensors.is_some() {
+                        return Err(de::Error::duplicate_field("shared_tensors"));
+                    }
+                    shared_tensors = Some(map.next_value_seed(SharedTensorsSummarySeed {
+                        budget: &mut self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::Shards => {
+                    if shards.is_some() {
+                        return Err(de::Error::duplicate_field("shards"));
+                    }
+                    shards = Some(map.next_value_seed(BoundedShardsSeed {
+                        budget: &mut self.budget,
+                        deferred_error: self.deferred_error.as_deref_mut(),
+                    })?);
+                }
+                Field::SourceMetadata => {
+                    if source_metadata.is_some() {
+                        return Err(de::Error::duplicate_field("source_metadata"));
+                    }
+                    source_metadata = Some(map.next_value_seed(BoundedMetadataMapSeed)?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(ModelManifest {
+            manifest_version: manifest_version
+                .ok_or_else(|| de::Error::missing_field("manifest_version"))?,
+            model_id: model_id.ok_or_else(|| de::Error::missing_field("model_id"))?,
+            architecture: architecture.ok_or_else(|| de::Error::missing_field("architecture"))?,
+            arch_id: arch_id.ok_or_else(|| de::Error::missing_field("arch_id"))?,
+            dtype: dtype.ok_or_else(|| de::Error::missing_field("dtype"))?,
+            num_layers: num_layers.ok_or_else(|| de::Error::missing_field("num_layers"))?,
+            hidden_size: hidden_size.ok_or_else(|| de::Error::missing_field("hidden_size"))?,
+            vocab_size: vocab_size.ok_or_else(|| de::Error::missing_field("vocab_size"))?,
+            num_kv_heads: num_kv_heads.ok_or_else(|| de::Error::missing_field("num_kv_heads"))?,
+            head_dim: head_dim.ok_or_else(|| de::Error::missing_field("head_dim"))?,
+            num_routed_experts: num_routed_experts
+                .ok_or_else(|| de::Error::missing_field("num_routed_experts"))?,
+            num_experts_per_tok: num_experts_per_tok
+                .ok_or_else(|| de::Error::missing_field("num_experts_per_tok"))?,
+            first_k_dense_replace: first_k_dense_replace
+                .ok_or_else(|| de::Error::missing_field("first_k_dense_replace"))?,
+            is_moe: is_moe.ok_or_else(|| de::Error::missing_field("is_moe"))?,
+            has_mla: has_mla.ok_or_else(|| de::Error::missing_field("has_mla"))?,
+            kv_lora_rank: kv_lora_rank.unwrap_or(None),
+            qk_rope_head_dim: qk_rope_head_dim.unwrap_or(None),
+            tied_embeddings: tied_embeddings
+                .ok_or_else(|| de::Error::missing_field("tied_embeddings"))?,
+            chunk_size: chunk_size.ok_or_else(|| de::Error::missing_field("chunk_size"))?,
+            config_digest: config_digest
+                .ok_or_else(|| de::Error::missing_field("config_digest"))?,
+            per_layer_bytes: per_layer_bytes
+                .ok_or_else(|| de::Error::missing_field("per_layer_bytes"))?,
+            per_layer_stats: per_layer_stats
+                .ok_or_else(|| de::Error::missing_field("per_layer_stats"))?,
+            legal_cut_indices: legal_cut_indices
+                .ok_or_else(|| de::Error::missing_field("legal_cut_indices"))?,
+            kv_bytes_per_token_per_layer: kv_bytes_per_token_per_layer
+                .ok_or_else(|| de::Error::missing_field("kv_bytes_per_token_per_layer"))?,
+            shared_tensors: shared_tensors
+                .ok_or_else(|| de::Error::missing_field("shared_tensors"))?,
+            shards: shards.ok_or_else(|| de::Error::missing_field("shards"))?,
+            source_metadata: source_metadata.unwrap_or_default(),
+        })
+    }
+}
+
+/// Deserialize a `ModelManifest` from a streaming reader under the cumulative `ManifestDecodeBudget`,
+/// recording structured `ShardError` violations (such as `UnsafePath` or `ManifestValidation`) into
+/// `deferred_error` when encountered mid-stream (`INV-2`, `INV-7`, `S2`).
+pub(crate) fn deserialize_manifest_from_reader<R: Read>(
+    reader: R,
+    deferred_error: &mut Option<ShardError>,
+) -> std::result::Result<ModelManifest, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let manifest = ManifestDeserializeSeed::new(Some(deferred_error)).deserialize(&mut de)?;
+    de.end()?;
+    Ok(manifest)
 }
 
 /// Expected tensor entry recorded in `manifest.json` for exact stage verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedTensor {
+    #[serde(deserialize_with = "deserialize_bounded_tensor_name")]
     pub name: String,
     pub dtype: TensorDtype,
     #[serde(deserialize_with = "deserialize_bounded_shape")]
@@ -93,6 +1123,12 @@ impl ExpectedTensor {
             return Err(ShardError::ManifestValidation(
                 "expected tensor name must not be empty".to_string(),
             ));
+        }
+        if self.name.len() > MAX_TENSOR_NAME_BYTES {
+            return Err(ShardError::ManifestValidation(format!(
+                "expected tensor name length ({} bytes) exceeds maximum allowed {MAX_TENSOR_NAME_BYTES} bytes",
+                self.name.len()
+            )));
         }
         if self.shape.len() > MAX_TENSOR_RANK {
             return Err(ShardError::TensorRankTooLarge {
@@ -128,18 +1164,29 @@ pub struct LayerByteBreakdown {
 }
 
 /// Shared boundary tensors (`embed`, `norm`, `lm_head`) separated for client boundary hosting (`INV-4`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SharedTensorsSummary {
-    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub embed: Vec<ExpectedTensor>,
-    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub norm: Vec<ExpectedTensor>,
-    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub lm_head: Vec<ExpectedTensor>,
 }
 
+impl<'de> Deserialize<'de> for SharedTensorsSummary {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut budget = ManifestDecodeBudget::new();
+        SharedTensorsSummarySeed {
+            budget: &mut budget,
+            deferred_error: None,
+        }
+        .deserialize(deserializer)
+    }
+}
+
 /// Metadata for a single immutable content-addressed shard file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShardEntry {
     pub shard_id: String,
     pub kind: ShardKind,
@@ -149,8 +1196,21 @@ pub struct ShardEntry {
     pub total_bytes: u64,
     pub n_chunks: u32,
     pub chunk_root: String,
-    #[serde(deserialize_with = "deserialize_bounded_expected_tensors")]
     pub expected_tensors: Vec<ExpectedTensor>,
+}
+
+impl<'de> Deserialize<'de> for ShardEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut budget = ManifestDecodeBudget::new();
+        ShardEntrySeed {
+            budget: &mut budget,
+            deferred_error: None,
+        }
+        .deserialize(deserializer)
+    }
 }
 
 impl ShardEntry {
@@ -358,7 +1418,7 @@ impl ShardEntry {
 }
 
 /// Rich JSON model manifest (`manifest.json`) indexing all immutable shards (`INV-2`, `R07`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelManifest {
     pub manifest_version: u32,
     pub model_id: String,
@@ -375,31 +1435,190 @@ pub struct ModelManifest {
     pub first_k_dense_replace: u32,
     pub is_moe: bool,
     pub has_mla: bool,
-    #[serde(default)]
     pub kv_lora_rank: Option<u32>,
-    #[serde(default)]
     pub qk_rope_head_dim: Option<u32>,
     pub tied_embeddings: bool,
     pub chunk_size: u32,
     pub config_digest: String,
-    #[serde(deserialize_with = "deserialize_bounded_layer_bytes")]
     pub per_layer_bytes: Vec<u64>,
-    #[serde(deserialize_with = "deserialize_bounded_layer_stats")]
     pub per_layer_stats: Vec<LayerByteBreakdown>,
-    #[serde(deserialize_with = "deserialize_bounded_cut_indices")]
     pub legal_cut_indices: Vec<u32>,
     pub kv_bytes_per_token_per_layer: u64,
     pub shared_tensors: SharedTensorsSummary,
-    #[serde(deserialize_with = "deserialize_bounded_shards")]
     pub shards: Vec<ShardEntry>,
-    #[serde(
-        default,
-        deserialize_with = "crate::safetensors_io::deserialize_bounded_metadata_map"
-    )]
     pub source_metadata: BTreeMap<String, String>,
 }
 
+impl<'de> Deserialize<'de> for ModelManifest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        ManifestDeserializeSeed::new(None).deserialize(deserializer)
+    }
+}
+
 impl ModelManifest {
+    /// Enforce the exact same cumulative descriptor count and expanded-memory budgets as
+    /// streaming deserialization so `split` can never publish a manifest rejected on load (`INV-2`, `INV-7`, `S2`).
+    fn validate_memory_budgets(&self) -> Result<()> {
+        let mut descriptor_count: usize = 0;
+        let mut expanded_bytes: usize = 0;
+
+        let check_add = |expanded: &mut usize, add: usize, peak_extra: usize| -> Result<()> {
+            let next = expanded.saturating_add(add);
+            let peak = next.saturating_add(peak_extra);
+            if next > MAX_MANIFEST_EXPANDED_BYTES || peak > MAX_MANIFEST_EXPANDED_BYTES {
+                return Err(ShardError::ManifestValidation(format!(
+                    "manifest expanded memory budget ({peak} bytes) exceeds maximum allowed {MAX_MANIFEST_EXPANDED_BYTES} bytes"
+                )));
+            }
+            *expanded = next;
+            Ok(())
+        };
+
+        let check_string =
+            |expanded: &mut usize, s: &str, max_len: usize, field: &str| -> Result<()> {
+                if s.len() > max_len {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "{field} length ({} bytes) exceeds maximum allowed {max_len} bytes",
+                        s.len()
+                    )));
+                }
+                if !s.is_empty() {
+                    check_add(
+                        expanded,
+                        HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(s.len()),
+                        0,
+                    )?;
+                }
+                Ok(())
+            };
+
+        check_string(
+            &mut expanded_bytes,
+            &self.model_id,
+            MAX_MANIFEST_STRING_BYTES,
+            "model_id",
+        )?;
+        check_string(
+            &mut expanded_bytes,
+            &self.architecture,
+            MAX_MANIFEST_STRING_BYTES,
+            "architecture",
+        )?;
+        check_string(
+            &mut expanded_bytes,
+            &self.dtype,
+            MAX_MANIFEST_STRING_BYTES,
+            "dtype",
+        )?;
+        check_string(
+            &mut expanded_bytes,
+            &self.config_digest,
+            MAX_MANIFEST_STRING_BYTES,
+            "config_digest",
+        )?;
+
+        let (cap_b, peak_b) =
+            simulated_vec_growth_bytes::<u64>(self.per_layer_bytes.len(), MAX_MODEL_LAYERS_USIZE);
+        check_add(&mut expanded_bytes, cap_b, peak_b)?;
+        let (cap_s, peak_s) = simulated_vec_growth_bytes::<LayerByteBreakdown>(
+            self.per_layer_stats.len(),
+            MAX_MODEL_LAYERS_USIZE,
+        );
+        check_add(&mut expanded_bytes, cap_s, peak_s)?;
+        let (cap_c, peak_c) =
+            simulated_vec_growth_bytes::<u32>(self.legal_cut_indices.len(), MAX_LEGAL_CUT_INDICES);
+        check_add(&mut expanded_bytes, cap_c, peak_c)?;
+
+        let account_descriptor_slice = |descriptor_count: &mut usize,
+                                        expanded_bytes: &mut usize,
+                                        tensors: &[ExpectedTensor]|
+         -> Result<()> {
+            let (vec_cap, vec_peak) =
+                simulated_vec_growth_bytes::<ExpectedTensor>(tensors.len(), MAX_TOTAL_TENSORS);
+            for t in tensors {
+                *descriptor_count = descriptor_count.saturating_add(1);
+                if *descriptor_count > MAX_TOTAL_TENSORS {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "cumulative manifest tensor descriptor count ({}) exceeds maximum allowed {MAX_TOTAL_TENSORS}",
+                        *descriptor_count
+                    )));
+                }
+                let name_bytes = if t.name.is_empty() {
+                    0
+                } else {
+                    HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(t.name.len())
+                };
+                let shape_bytes = if t.shape.is_empty() {
+                    0
+                } else {
+                    HEAP_ALLOC_OVERHEAD_BYTES
+                        .saturating_add(t.shape.len().saturating_mul(std::mem::size_of::<u64>()))
+                };
+                check_add(expanded_bytes, name_bytes.saturating_add(shape_bytes), 0)?;
+            }
+            check_add(expanded_bytes, vec_cap, vec_peak)?;
+            Ok(())
+        };
+
+        account_descriptor_slice(
+            &mut descriptor_count,
+            &mut expanded_bytes,
+            &self.shared_tensors.embed,
+        )?;
+        account_descriptor_slice(
+            &mut descriptor_count,
+            &mut expanded_bytes,
+            &self.shared_tensors.norm,
+        )?;
+        account_descriptor_slice(
+            &mut descriptor_count,
+            &mut expanded_bytes,
+            &self.shared_tensors.lm_head,
+        )?;
+
+        let (shards_cap, shards_peak) =
+            simulated_vec_growth_bytes::<ShardEntry>(self.shards.len(), MAX_SHARDS);
+        for shard in &self.shards {
+            check_string(
+                &mut expanded_bytes,
+                &shard.shard_id,
+                MAX_MANIFEST_STRING_BYTES,
+                "shard_id",
+            )?;
+            if !shard.relative_path.is_empty() {
+                check_add(
+                    &mut expanded_bytes,
+                    HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(shard.relative_path.len()),
+                    0,
+                )?;
+            }
+            if !shard.chunks_index_path.is_empty() {
+                check_add(
+                    &mut expanded_bytes,
+                    HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(shard.chunks_index_path.len()),
+                    0,
+                )?;
+            }
+            check_string(
+                &mut expanded_bytes,
+                &shard.chunk_root,
+                MAX_MANIFEST_STRING_BYTES,
+                "chunk_root",
+            )?;
+            account_descriptor_slice(
+                &mut descriptor_count,
+                &mut expanded_bytes,
+                &shard.expected_tensors,
+            )?;
+        }
+        check_add(&mut expanded_bytes, shards_cap, shards_peak)?;
+
+        Ok(())
+    }
+
     /// Strictly validate every schema invariant, path rule, range coverage, tensor placement,
     /// KV capacity consistency, and metadata reconciliation (`INV-2`, `S2`).
     pub fn validate(&self) -> Result<()> {
@@ -516,12 +1735,7 @@ impl ModelManifest {
                 u32::MAX
             )));
         }
-        if self.source_metadata.len() > MAX_METADATA_ENTRIES {
-            return Err(ShardError::ManifestValidation(format!(
-                "source_metadata entry count ({}) exceeds maximum allowed {MAX_METADATA_ENTRIES}",
-                self.source_metadata.len()
-            )));
-        }
+        validate_metadata_map_budget(&self.source_metadata, MAX_METADATA_EXPANDED_BYTES as u64)?;
         if self.num_routed_experts > 0 && !self.is_moe {
             return Err(ShardError::ManifestValidation(
                 "manifest declares num_routed_experts > 0 with is_moe=false".to_string(),
@@ -575,9 +1789,9 @@ impl ModelManifest {
             )));
         }
 
-        let mut seen_ids = HashSet::new();
-        let mut seen_paths = HashSet::new();
-        let mut seen_tensors = HashSet::new();
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut seen_paths: HashSet<&str> = HashSet::new();
+        let mut seen_tensors: HashSet<&str> = HashSet::new();
         let mut layer_ranges = Vec::new();
 
         let mut computed_per_layer_bytes = vec![0u64; n_layers];
@@ -589,9 +1803,9 @@ impl ModelManifest {
         let mut computed_expert_ids: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_layers];
         let mut computed_layer_tensor_counts = vec![0usize; n_layers];
 
-        let mut computed_embed = Vec::new();
-        let mut computed_norm = Vec::new();
-        let mut computed_lm_head = Vec::new();
+        let mut computed_embed: Vec<&ExpectedTensor> = Vec::new();
+        let mut computed_norm: Vec<&ExpectedTensor> = Vec::new();
+        let mut computed_lm_head: Vec<&ExpectedTensor> = Vec::new();
         let mut total_model_bytes: u64 = 0;
 
         for shard in &self.shards {
@@ -600,35 +1814,35 @@ impl ModelManifest {
                 .checked_add(shard.total_bytes)
                 .ok_or(ShardError::ArithmeticOverflow("total_model_bytes"))?;
 
-            if !seen_ids.insert(shard.shard_id.clone()) {
+            if !seen_ids.insert(shard.shard_id.as_str()) {
                 return Err(ShardError::ManifestValidation(format!(
                     "duplicate shard_id '{}'",
                     shard.shard_id
                 )));
             }
-            if !seen_paths.insert(shard.relative_path.clone()) {
+            if !seen_paths.insert(shard.relative_path.as_str()) {
                 return Err(ShardError::DuplicateShardPath(shard.relative_path.clone()));
             }
-            if !seen_paths.insert(shard.chunks_index_path.clone()) {
+            if !seen_paths.insert(shard.chunks_index_path.as_str()) {
                 return Err(ShardError::DuplicateShardPath(
                     shard.chunks_index_path.clone(),
                 ));
             }
 
             for t in &shard.expected_tensors {
-                if !seen_tensors.insert(t.name.clone()) {
+                if !seen_tensors.insert(t.name.as_str()) {
                     return Err(ShardError::DuplicateTensor(t.name.clone()));
                 }
 
                 match classify_tensor(&t.name, self.num_layers)? {
                     TensorPlacement::Shared(SharedBoundaryKind::Embed) => {
-                        computed_embed.push(t.clone());
+                        computed_embed.push(t);
                     }
                     TensorPlacement::Shared(SharedBoundaryKind::Norm) => {
-                        computed_norm.push(t.clone());
+                        computed_norm.push(t);
                     }
                     TensorPlacement::Shared(SharedBoundaryKind::LmHead) => {
-                        computed_lm_head.push(t.clone());
+                        computed_lm_head.push(t);
                     }
                     TensorPlacement::Layer { layer_idx, role } => {
                         let idx = layer_idx as usize;
@@ -739,21 +1953,29 @@ impl ModelManifest {
         computed_embed.sort_by(|a, b| a.name.cmp(&b.name));
         computed_norm.sort_by(|a, b| a.name.cmp(&b.name));
         computed_lm_head.sort_by(|a, b| a.name.cmp(&b.name));
-        if self.shared_tensors.embed != computed_embed {
+        let matches_refs = |actual: &[ExpectedTensor], expected: &[&ExpectedTensor]| -> bool {
+            actual.len() == expected.len()
+                && actual.iter().zip(expected.iter()).all(|(a, b)| a == *b)
+        };
+        if !matches_refs(&self.shared_tensors.embed, &computed_embed) {
             return Err(ShardError::ManifestValidation(
                 "shared_tensors.embed does not match embed shard expected_tensors".to_string(),
             ));
         }
-        if self.shared_tensors.norm != computed_norm {
+        if !matches_refs(&self.shared_tensors.norm, &computed_norm) {
             return Err(ShardError::ManifestValidation(
                 "shared_tensors.norm does not match norm shard expected_tensors".to_string(),
             ));
         }
-        if self.shared_tensors.lm_head != computed_lm_head {
+        if !matches_refs(&self.shared_tensors.lm_head, &computed_lm_head) {
             return Err(ShardError::ManifestValidation(
                 "shared_tensors.lm_head does not match lm_head shard expected_tensors".to_string(),
             ));
         }
+
+        // Enforce the exact same cumulative descriptor count and expanded-memory budgets as
+        // streaming deserialization so `split` can never publish an unreadable manifest (`INV-2`, `INV-7`).
+        self.validate_memory_budgets()?;
 
         Ok(())
     }

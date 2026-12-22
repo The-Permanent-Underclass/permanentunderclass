@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::binary_manifest::ShardKind;
 use crate::classify::{classify_tensor, LayerRange, TensorPlacement};
 use crate::error::{Result, ShardError};
-use crate::manifest::{ModelManifest, ShardEntry, MAX_MANIFEST_JSON_BYTES};
+use crate::manifest::{
+    deserialize_manifest_from_reader, ModelManifest, ShardEntry, MAX_MANIFEST_JSON_BYTES,
+};
 use crate::merkle::{validate_chunk_size, StreamingMerkleRoot, CHUNK_DOMAIN};
 use crate::path_safety::{open_standalone_regular_file_anchored, BoundedReader, CheckedDir};
 use crate::safetensors_io::{
@@ -55,8 +57,8 @@ pub(crate) fn load_manifest_anchored(manifest_path: &Path) -> Result<(CheckedDir
         VERIFY_READ_BUF_BYTES,
         BoundedReader::new(file, MAX_MANIFEST_JSON_BYTES),
     );
-    let parsed_res: std::result::Result<ModelManifest, serde_json::Error> =
-        serde_json::from_reader(&mut reader);
+    let mut deferred_error: Option<ShardError> = None;
+    let parsed_res = deserialize_manifest_from_reader(&mut reader, &mut deferred_error);
     let bounded = reader.into_inner();
     if bounded.exceeded() {
         return Err(ShardError::FileTooLarge {
@@ -64,6 +66,9 @@ pub(crate) fn load_manifest_anchored(manifest_path: &Path) -> Result<(CheckedDir
             size: bounded.read_bytes(),
             max: MAX_MANIFEST_JSON_BYTES,
         });
+    }
+    if let Some(err) = deferred_error {
+        return Err(err);
     }
     let manifest = parsed_res.map_err(|e| ShardError::json(full_path.display().to_string(), e))?;
     manifest.validate()?;

@@ -133,63 +133,6 @@ impl<R: Read> Read for BoundedReader<R> {
     }
 }
 
-/// Read an opened file up to `max_bytes` fail-closed with fallible allocation (`INV-7`, `S2`).
-///
-/// Checks `opened_len > max_bytes` BEFORE reading or allocating, uses `try_reserve_exact` so
-/// tight memory limits return a controlled error instead of aborting, and caps reads at
-/// `max_bytes + 1` so concurrent file growth cannot cause unbounded memory use.
-pub(crate) fn read_file_bounded(
-    file: &mut File,
-    opened_len: u64,
-    max_bytes: u64,
-    path: &Path,
-) -> Result<Vec<u8>> {
-    if opened_len > max_bytes {
-        return Err(ShardError::FileTooLarge {
-            path: path.to_path_buf(),
-            size: opened_len,
-            max: max_bytes,
-        });
-    }
-    let opened_usize = usize::try_from(opened_len)
-        .map_err(|_| ShardError::ArithmeticOverflow("bounded read opened_len usize"))?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(opened_usize)
-        .map_err(|_| ShardError::MemoryLimitExceeded {
-            requested_bytes: opened_len,
-            context: format!("reading {}", path.display()),
-        })?;
-
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let n = match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(ShardError::io(path, e)),
-        };
-        let new_len = (buf.len() as u64)
-            .checked_add(n as u64)
-            .ok_or(ShardError::ArithmeticOverflow("bounded read total"))?;
-        if new_len > max_bytes {
-            return Err(ShardError::FileTooLarge {
-                path: path.to_path_buf(),
-                size: new_len,
-                max: max_bytes,
-            });
-        }
-        if buf.capacity() < buf.len() + n {
-            buf.try_reserve_exact(n)
-                .map_err(|_| ShardError::MemoryLimitExceeded {
-                    requested_bytes: new_len,
-                    context: format!("growing buffer for {}", path.display()),
-                })?;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok(buf)
-}
-
 /// Validate a manifest-supplied relative path against traversal, absolute paths,
 /// backslashes, control characters, NUL bytes, Windows reserved device names, and
 /// path byte-length / component-length / nesting-depth bounds BEFORE allocating (`INV-7`, `S2`).

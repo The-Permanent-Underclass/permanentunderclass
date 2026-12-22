@@ -20,14 +20,14 @@ use crate::manifest::{
 };
 use crate::merkle::{validate_chunk_size, StreamingShardWriter, DEFAULT_CHUNK_SIZE};
 use crate::path_safety::{
-    read_file_bounded, validate_safe_rel_path, BoundedReader, CheckedDir, EntryKind,
-    PrivateStagingDir, StagedFile,
+    validate_safe_rel_path, BoundedReader, CheckedDir, EntryKind, PrivateStagingDir, StagedFile,
 };
 use crate::safetensors_io::{
-    build_canonical_safetensors_header_refs, copy_exact_range, parse_safetensors_header,
-    TensorDescriptor, TensorDtype, WriteTensorSpecRef, MAP_ENTRY_OVERHEAD_BYTES,
-    MAX_METADATA_ENTRIES, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
-    MAX_WEIGHT_MAP_EXPANDED_BYTES,
+    build_canonical_safetensors_header_refs, check_canonical_safetensors_header_size_refs,
+    copy_exact_range, metadata_entry_expanded_bytes, parse_safetensors_header, TensorDescriptor,
+    TensorDtype, WriteTensorSpecRef, MAP_ENTRY_OVERHEAD_BYTES, MAX_METADATA_ENTRIES,
+    MAX_METADATA_EXPANDED_BYTES, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_NAME_BYTES,
+    MAX_TENSOR_RANK, MAX_TOTAL_TENSORS, MAX_WEIGHT_MAP_EXPANDED_BYTES,
 };
 use crate::verifier::verify_open_shard_files;
 
@@ -188,6 +188,21 @@ struct LoadedHfModel {
     metadata: BTreeMap<String, String>,
 }
 
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 fn account_descriptor_budget(
     name: &str,
     desc: &TensorDescriptor,
@@ -196,6 +211,12 @@ fn account_descriptor_budget(
     max_descriptor_bytes: u64,
     context_path: &Path,
 ) -> Result<()> {
+    if name.len() > MAX_TENSOR_NAME_BYTES {
+        return Err(ShardError::InvalidSafetensorsHeader(format!(
+            "tensor name length ({} bytes) exceeds maximum allowed {MAX_TENSOR_NAME_BYTES} bytes",
+            name.len()
+        )));
+    }
     if desc.shape.len() > MAX_TENSOR_RANK {
         return Err(ShardError::TensorRankTooLarge {
             tensor: name.to_string(),
@@ -244,6 +265,9 @@ fn merge_metadata_budgeted(
     max_manifest_bytes: u64,
     manifest_path: &Path,
 ) -> Result<()> {
+    // Share the exact same expanded-memory accounting rule (`MAP_ENTRY_OVERHEAD_BYTES + k.len() + v.len()`)
+    // used by `deserialize_bounded_metadata_map` and `ModelManifest::validate` (`INV-2`, `INV-7`, `S2`).
+    let max_expanded = max_manifest_bytes.min(MAX_METADATA_EXPANDED_BYTES as u64);
     for (k, v) in src {
         if dst.contains_key(&k) {
             continue;
@@ -253,19 +277,15 @@ fn merge_metadata_budgeted(
                 "merged source_metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
             )));
         }
-        // Every JSON entry contributes at least `"k":"v"` (quotes + colon + delimiter >= 5 bytes).
-        let entry_cost = (k.len() as u64)
-            .checked_add(v.len() as u64)
-            .and_then(|n| n.checked_add(5))
-            .ok_or(ShardError::ArithmeticOverflow("source_metadata size"))?;
+        let entry_cost = metadata_entry_expanded_bytes(&k, &v)?;
         *budget_bytes = budget_bytes
             .checked_add(entry_cost)
             .ok_or(ShardError::ArithmeticOverflow("source_metadata size"))?;
-        if *budget_bytes >= max_manifest_bytes {
+        if *budget_bytes > max_expanded {
             return Err(ShardError::FileTooLarge {
                 path: manifest_path.to_path_buf(),
                 size: *budget_bytes,
-                max: max_manifest_bytes,
+                max: max_expanded,
             });
         }
         dst.insert(k, v);
@@ -282,16 +302,50 @@ fn load_hf_model_sources(
     // Walk ALL ancestors of input_dir without following any symlink (`INV-7`, `S2`).
     let input_dir = CheckedDir::open_existing(input_dir_path)?;
 
-    // 1. Read and hash config.json (bounded, no symlinks).
-    let (config_path, mut config_file, config_len) = input_dir.open_regular_name("config.json")?;
-    let config_bytes = read_file_bounded(
-        &mut config_file,
-        config_len,
-        MAX_CONFIG_JSON_BYTES,
-        &config_path,
-    )?;
-    let config_digest = *blake3::hash(&config_bytes).as_bytes();
-    let config = HfModelConfig::from_json_bytes(&config_bytes)?;
+    // 1. Stream-read, bound, and BLAKE3-hash config.json with fixed 64 KiB buffering (no symlinks).
+    let (config_path, config_file, config_len) = input_dir.open_regular_name("config.json")?;
+    if config_len > MAX_CONFIG_JSON_BYTES {
+        return Err(ShardError::FileTooLarge {
+            path: config_path,
+            size: config_len,
+            max: MAX_CONFIG_JSON_BYTES,
+        });
+    }
+    let mut config_reader = BufReader::with_capacity(
+        STAGE_IO_BUF_BYTES,
+        HashingReader {
+            inner: BoundedReader::new(config_file, MAX_CONFIG_JSON_BYTES),
+            hasher: blake3::Hasher::new(),
+        },
+    );
+    let parsed_cfg: std::result::Result<HfModelConfig, serde_json::Error> =
+        serde_json::from_reader(&mut config_reader);
+    let mut hashing_cfg = config_reader.into_inner();
+    if hashing_cfg.inner.exceeded() {
+        return Err(ShardError::FileTooLarge {
+            path: config_path,
+            size: hashing_cfg.inner.read_bytes(),
+            max: MAX_CONFIG_JSON_BYTES,
+        });
+    }
+    let config = parsed_cfg.map_err(|e| ShardError::json("config.json", e))?;
+    // Drain any trailing bytes (if present) so `config_digest` always covers the full file and
+    // detects concurrent growth past `MAX_CONFIG_JSON_BYTES`.
+    let mut drain_buf = [0u8; 4096];
+    while hashing_cfg
+        .read(&mut drain_buf)
+        .map_err(|e| ShardError::io(&config_path, e))?
+        > 0
+    {}
+    if hashing_cfg.inner.exceeded() {
+        return Err(ShardError::FileTooLarge {
+            path: config_path,
+            size: hashing_cfg.inner.read_bytes(),
+            max: MAX_CONFIG_JSON_BYTES,
+        });
+    }
+    let config_digest = *hashing_cfg.hasher.finalize().as_bytes();
+    config.validate()?;
 
     // 2. Detect sharded index vs single model.safetensors without following symlinks.
     let mut files: Vec<SourceFileEntry> = Vec::new();
@@ -883,6 +937,27 @@ where
                 )));
             }
         }
+    }
+
+    // Preflight that the merged reassembled `safetensors` header (all tensors + merged
+    // `source_metadata`) fits within `MAX_SAFETENSORS_HEADER_BYTES` using zero-allocation
+    // counting BEFORE creating `output_dir` or staging any files (`INV-2`, `INV-7`).
+    {
+        let all_refs: Vec<WriteTensorSpecRef<'_>> = loaded
+            .tensors
+            .values()
+            .map(|tref| WriteTensorSpecRef {
+                name: tref.descriptor.name.as_str(),
+                dtype: tref.descriptor.dtype,
+                shape: tref.descriptor.shape.as_slice(),
+                byte_len: tref.descriptor.byte_len(),
+            })
+            .collect();
+        check_canonical_safetensors_header_size_refs(
+            &all_refs,
+            &loaded.metadata,
+            MAX_SAFETENSORS_HEADER_BYTES,
+        )?;
     }
 
     // Open/create output directory tree safely without following ANY symlink along any component.

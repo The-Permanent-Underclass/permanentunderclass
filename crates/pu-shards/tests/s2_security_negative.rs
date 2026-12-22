@@ -8,9 +8,10 @@ use pu_shards::{
     compute_merkle_root, encode_chunks_index, hash_chunk_leaf, load_manifest_file,
     parse_safetensors_header, reassemble_model, split_model, validate_safe_rel_path,
     verify_manifest_file, verify_shard_entry, verify_stage_range, write_safetensors_from_slices,
-    ExpectedTensor, LayerRange, ModelManifest, ShardEntry, ShardError, ShardKind, SplitOptions,
-    TensorDtype, MAX_CHUNK_SIZE, MAX_CONFIG_JSON_BYTES, MAX_INDEX_JSON_BYTES,
-    MAX_MANIFEST_JSON_BYTES, MAX_METADATA_ENTRIES, MAX_MODEL_LAYERS, MAX_PATH_COMPONENT_BYTES,
+    ExpectedTensor, HfModelConfig, LayerRange, ModelManifest, ShardEntry, ShardError, ShardKind,
+    SplitOptions, TensorDtype, MAX_CHUNK_SIZE, MAX_CONFIG_ARCHITECTURES, MAX_CONFIG_JSON_BYTES,
+    MAX_INDEX_JSON_BYTES, MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES,
+    MAX_METADATA_ENTRIES, MAX_METADATA_EXPANDED_BYTES, MAX_MODEL_LAYERS, MAX_PATH_COMPONENT_BYTES,
     MAX_REL_PATH_BYTES, MAX_REL_PATH_DEPTH, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_RANK,
 };
 use tempfile::tempdir;
@@ -3006,5 +3007,607 @@ fn s2_f3_deep_and_oversize_relative_paths_rejected_cleanly() {
                 "expected 'unsafe relative path' error for deep {field}, got: {stderr}"
             );
         }
+    }
+}
+
+/// F1 (cycle 3) regression test: oversized `expected_tensors` descriptor lists (both duplicate/
+/// unsorted 500,001-entry single array AND strictly sorted unique single-array + multi-array
+/// aggregate across shards and `shared_tensors.{embed,norm,lm_head}`) MUST be rejected during
+/// manifest deserialization with normal exit code 1 under Linux `RLIMIT_AS = 64 MiB` (never
+/// SIGABRT / -6) across `verify`, `verify --stage-range`, and `reassemble` (`INV-7`, `S2`).
+#[test]
+fn s2_manifest_oversized_and_multi_array_descriptor_lists_rejected_under_64mb_rlimit_as() {
+    use std::io::BufWriter;
+
+    let (_tmp, store_dir, base_manifest) = split_fixture(512);
+    let base_manifest_path = store_dir.join("manifest.json");
+    let reassemble_out = store_dir.join("should_not_exist.safetensors");
+
+    // Baseline sanity check under 64 MiB RLIMIT_AS.
+    #[cfg(target_os = "linux")]
+    {
+        let ok = run_cli_under_64mb_rlimit_as(&[
+            "verify",
+            "--manifest",
+            base_manifest_path.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            ok.status.code(),
+            Some(0),
+            "baseline verify failed ({:?}): {}",
+            ok.status,
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    // Helper: serialize `base_manifest` with a placeholder marker replaced via streaming write
+    // so we never materialize a huge JSON string in test memory.
+    let write_manifest_with_streamed_shards =
+        |out_path: &Path, shared_counts: [usize; 3], shard_specs: &[(usize, bool)]| {
+            let mut val = serde_json::to_value(&base_manifest).unwrap();
+            let obj = val.as_object_mut().unwrap();
+            obj.remove("shared_tensors");
+            obj.remove("shards");
+            let prefix = serde_json::to_string(&val).unwrap();
+            let prefix = prefix.strip_suffix('}').unwrap();
+
+            let template_shard = &base_manifest.shards[0];
+            let f = File::create(out_path).unwrap();
+            let mut w = BufWriter::new(f);
+            w.write_all(prefix.as_bytes()).unwrap();
+
+            // Write `shared_tensors` arrays.
+            w.write_all(br#","shared_tensors":{"#).unwrap();
+            let shared_names = ["embed", "norm", "lm_head"];
+            for (arr_idx, &count) in shared_counts.iter().enumerate() {
+                if arr_idx > 0 {
+                    w.write_all(b",").unwrap();
+                }
+                write!(w, "\"{}\":[", shared_names[arr_idx]).unwrap();
+                for i in 0..count {
+                    if i > 0 {
+                        w.write_all(b",").unwrap();
+                    }
+                    write!(
+                        w,
+                        r#"{{"name":"s{arr_idx}_{i:07}","dtype":"F32","shape":[1],"byte_len":4}}"#
+                    )
+                    .unwrap();
+                }
+                w.write_all(b"]").unwrap();
+            }
+            w.write_all(b"}").unwrap();
+
+            // Write `shards` array.
+            w.write_all(br#","shards":["#).unwrap();
+            for (s_idx, &(count, identical_x)) in shard_specs.iter().enumerate() {
+                if s_idx > 0 {
+                    w.write_all(b",").unwrap();
+                }
+                let shard_id = format!("shard_{s_idx}");
+                let rel_path = format!("shards/shard_{s_idx}.safetensors");
+                let idx_path = format!("shards/shard_{s_idx}.chunks.idx");
+                write!(
+                    w,
+                    r#"{{"shard_id":"{shard_id}","kind":"Embed","layer_range":null,"relative_path":"{rel_path}","chunks_index_path":"{idx_path}","total_bytes":{},"n_chunks":{},"chunk_root":"{}","expected_tensors":["#,
+                    template_shard.total_bytes,
+                    template_shard.n_chunks,
+                    template_shard.chunk_root
+                )
+                .unwrap();
+                for i in 0..count {
+                    if i > 0 {
+                        w.write_all(b",").unwrap();
+                    }
+                    if identical_x {
+                        w.write_all(br#"{"name":"x","dtype":"F32","shape":[1],"byte_len":4}"#)
+                            .unwrap();
+                    } else {
+                        write!(
+                            w,
+                            r#"{{"name":"p{s_idx:02}_{i:07}","dtype":"F32","shape":[1],"byte_len":4}}"#
+                        )
+                        .unwrap();
+                    }
+                }
+                w.write_all(b"]}").unwrap();
+            }
+            w.write_all(b"]}").unwrap();
+            w.flush().unwrap();
+        };
+
+    // Case 1: Exact F1 repro — 500,001 identical one-element F32 descriptors (`name: "x"`, 4 B)
+    // in shard 0 (~26 MB JSON, below MAX_MANIFEST_JSON_BYTES). Must fail immediately on entry #2
+    // with early ordering/duplicate rejection.
+    let dup_manifest = store_dir.join("invalid_dup_500001.json");
+    write_manifest_with_streamed_shards(&dup_manifest, [0, 0, 0], &[(500_001, true)]);
+    let err = load_manifest_file(&dup_manifest).unwrap_err();
+    assert!(
+        matches!(err, ShardError::ManifestValidation(_))
+            && err.to_string().contains("strictly sorted by unique name"),
+        "expected early ManifestValidation duplicate/order rejection, got: {err}"
+    );
+
+    // Case 2: Single-array strictly-sorted unique descriptors exceeding expanded memory budget
+    // (250,000 unique ascending names -> > MAX_MANIFEST_EXPANDED_BYTES).
+    let sorted_single_manifest = store_dir.join("invalid_sorted_250k.json");
+    write_manifest_with_streamed_shards(&sorted_single_manifest, [0, 0, 0], &[(250_000, false)]);
+    let err = load_manifest_file(&sorted_single_manifest).unwrap_err();
+    assert!(
+        matches!(err, ShardError::ManifestValidation(_))
+            && err.to_string().contains("manifest expanded memory budget"),
+        "expected ManifestValidation expanded memory budget error on single 250k array, got: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains(&MAX_MANIFEST_EXPANDED_BYTES.to_string()),
+        "error should cite MAX_MANIFEST_EXPANDED_BYTES: {err}"
+    );
+
+    // Case 3: Multi-array aggregate case — each individual array has only 25,000 strictly-sorted
+    // unique descriptors (well under any single-array cap), spread across `shared_tensors.embed`,
+    // `shared_tensors.norm`, `shared_tensors.lm_head`, and 7 shards (250,000 cumulative descriptors).
+    let multi_array_manifest = store_dir.join("invalid_multi_array_250k.json");
+    write_manifest_with_streamed_shards(
+        &multi_array_manifest,
+        [25_000, 25_000, 25_000],
+        &[
+            (25_000, false),
+            (25_000, false),
+            (25_000, false),
+            (25_000, false),
+            (25_000, false),
+            (25_000, false),
+            (25_000, false),
+        ],
+    );
+    let err = load_manifest_file(&multi_array_manifest).unwrap_err();
+    assert!(
+        matches!(err, ShardError::ManifestValidation(_))
+            && err.to_string().contains("manifest expanded memory budget"),
+        "expected cumulative ManifestValidation budget error on multi-array manifest, got: {err}"
+    );
+
+    // Subprocess regressions under Linux `RLIMIT_AS = 64 MiB` requiring exact exit code 1 (never SIGABRT).
+    #[cfg(target_os = "linux")]
+    {
+        for (label, path, expected_substr) in [
+            (
+                "dup_500001",
+                &dup_manifest,
+                "strictly sorted by unique name",
+            ),
+            (
+                "sorted_single_250k",
+                &sorted_single_manifest,
+                "manifest expanded memory budget",
+            ),
+            (
+                "multi_array_250k",
+                &multi_array_manifest,
+                "manifest expanded memory budget",
+            ),
+        ] {
+            let verify_out =
+                run_cli_under_64mb_rlimit_as(&["verify", "--manifest", path.to_str().unwrap()]);
+            let stderr = String::from_utf8_lossy(&verify_out.stderr);
+            assert_eq!(
+                verify_out.status.code(),
+                Some(1),
+                "F1 verify ({label}) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {stderr}",
+                verify_out.status
+            );
+            assert!(
+                stderr.contains(expected_substr),
+                "F1 verify ({label}) expected '{expected_substr}' in stderr, got: {stderr}"
+            );
+
+            let stage_out = run_cli_under_64mb_rlimit_as(&[
+                "verify",
+                "--manifest",
+                path.to_str().unwrap(),
+                "--stage-range",
+                "0-2",
+            ]);
+            let stage_stderr = String::from_utf8_lossy(&stage_out.stderr);
+            assert_eq!(
+                stage_out.status.code(),
+                Some(1),
+                "F1 verify --stage-range ({label}) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {stage_stderr}",
+                stage_out.status
+            );
+
+            let reassem_out = run_cli_under_64mb_rlimit_as(&[
+                "reassemble",
+                "--manifest",
+                path.to_str().unwrap(),
+                "--output",
+                reassemble_out.to_str().unwrap(),
+            ]);
+            let reassem_stderr = String::from_utf8_lossy(&reassem_out.stderr);
+            assert_eq!(
+                reassem_out.status.code(),
+                Some(1),
+                "F1 reassemble ({label}) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {reassem_stderr}",
+                reassem_out.status
+            );
+            assert!(
+                !reassemble_out.exists(),
+                "F1 reassemble ({label}) must not create output file"
+            );
+        }
+    }
+}
+
+/// F2 (cycle 3) regression test: `config.json` `architectures` array is strictly bounded during
+/// streaming deserialization before growing any vector. Under Linux `RLIMIT_AS = 64 MiB`, a
+/// 6.3 MB `config.json` with 2,100,000 empty architecture strings MUST exit cleanly with code 1
+/// (never SIGABRT / -6) and leave zero published or staged output (`INV-7`, `S2`).
+#[test]
+fn s2_config_architectures_array_bounded_under_64mb_rlimit_as() {
+    use std::io::BufWriter;
+
+    // 1. Direct boundary checks on MAX_CONFIG_ARCHITECTURES.
+    {
+        let ok_archs: Vec<String> = (0..MAX_CONFIG_ARCHITECTURES)
+            .map(|i| format!("Arch{i}"))
+            .collect();
+        let ok_cfg = serde_json::json!({
+            "architectures": ok_archs,
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        let parsed = HfModelConfig::from_json_bytes(&serde_json::to_vec(&ok_cfg).unwrap()).unwrap();
+        assert_eq!(parsed.architecture_name(), "Arch0");
+
+        let too_many_archs: Vec<String> = (0..=MAX_CONFIG_ARCHITECTURES)
+            .map(|i| format!("Arch{i}"))
+            .collect();
+        let bad_cfg = serde_json::json!({
+            "architectures": too_many_archs,
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 8,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        let err =
+            HfModelConfig::from_json_bytes(&serde_json::to_vec(&bad_cfg).unwrap()).unwrap_err();
+        assert!(
+            matches!(err, ShardError::Json { .. })
+                && err
+                    .to_string()
+                    .contains("architectures array length exceeds"),
+            "expected architectures length bound error, got: {err}"
+        );
+
+        // In-memory validate() also rejects over-limit architectures.
+        let mut mutated = parsed;
+        mutated.architectures = Some(too_many_archs);
+        let val_err = mutated.validate().unwrap_err();
+        assert!(
+            matches!(val_err, ShardError::InvalidConfig(_))
+                && val_err.to_string().contains("architectures array length"),
+            "expected InvalidConfig from validate(), got: {val_err}"
+        );
+    }
+
+    // 2. Exact F2 repro (2,100,000 empty architecture strings in ~6.3 MB config.json) plus
+    //    oversized single architecture string, tested both in-process and under 64 MiB RLIMIT_AS.
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf_f2_config");
+    let out_dir = tmp.path().join("store_f2_config");
+    fs::create_dir_all(&hf_dir).unwrap();
+    make_small_model(&hf_dir);
+
+    // Overwrite config.json with 2,100,000 empty architecture strings (~6,300,142 bytes).
+    {
+        let f = File::create(hf_dir.join("config.json")).unwrap();
+        let mut w = BufWriter::new(f);
+        w.write_all(
+            br#"{"model_type":"llama","num_hidden_layers":4,"hidden_size":16,"vocab_size":32,"num_attention_heads":4,"num_key_value_heads":2,"torch_dtype":"float32","architectures":["#,
+        )
+        .unwrap();
+        for i in 0..2_100_000u32 {
+            if i > 0 {
+                w.write_all(b",").unwrap();
+            }
+            w.write_all(br#""""#).unwrap();
+        }
+        w.write_all(b"]}").unwrap();
+        w.flush().unwrap();
+    }
+
+    // Library call rejects cleanly and leaves no output or staging directory.
+    let opts = SplitOptions::new(
+        &hf_dir,
+        &out_dir,
+        vec![
+            LayerRange::new(0, 2).unwrap(),
+            LayerRange::new(2, 4).unwrap(),
+        ],
+    );
+    let err = split_model(&opts).unwrap_err();
+    assert!(
+        matches!(err, ShardError::Json { .. })
+            && err
+                .to_string()
+                .contains("architectures array length exceeds"),
+        "expected architectures array length error from split_model, got: {err}"
+    );
+    assert!(
+        !out_dir.exists(),
+        "split_model must not create output or staging dir on hostile config.json"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = run_cli_under_64mb_rlimit_as(&[
+            "split",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--output",
+            out_dir.to_str().unwrap(),
+            "--ranges",
+            "0-2,2-4",
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "F2 split (2.1M empty architectures) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {stderr}",
+            out.status
+        );
+        assert!(
+            stderr.contains("architectures array length exceeds"),
+            "expected architectures length error in stderr, got: {stderr}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "F2 split must leave zero published or staged output"
+        );
+
+        // Oversized single architecture string (~4 MiB) also rejected cleanly under 64 MiB.
+        let hf_big_str = tmp.path().join("hf_f2_big_arch_str");
+        let out_big_str = tmp.path().join("store_f2_big_arch_str");
+        fs::create_dir_all(&hf_big_str).unwrap();
+        make_small_model(&hf_big_str);
+        {
+            let f = File::create(hf_big_str.join("config.json")).unwrap();
+            let mut w = BufWriter::new(f);
+            w.write_all(
+                br#"{"model_type":"llama","num_hidden_layers":4,"hidden_size":16,"vocab_size":32,"num_attention_heads":4,"num_key_value_heads":2,"torch_dtype":"float32","architectures":[""#,
+            )
+            .unwrap();
+            let block = vec![b'A'; 64 * 1024];
+            for _ in 0..64 {
+                w.write_all(&block).unwrap();
+            }
+            w.write_all(br#""]}"#).unwrap();
+            w.flush().unwrap();
+        }
+        let out2 = run_cli_under_64mb_rlimit_as(&[
+            "split",
+            "--input",
+            hf_big_str.to_str().unwrap(),
+            "--output",
+            out_big_str.to_str().unwrap(),
+            "--ranges",
+            "0-2,2-4",
+        ]);
+        let stderr2 = String::from_utf8_lossy(&out2.stderr);
+        assert_eq!(
+            out2.status.code(),
+            Some(1),
+            "F2 split (4 MiB architecture string) must exit cleanly with code 1 under 64 MiB RLIMIT_AS, got {:?}; stderr: {stderr2}",
+            out2.status
+        );
+        assert!(
+            stderr2.contains("string length") && stderr2.contains("exceeds maximum"),
+            "expected bounded string length error in stderr, got: {stderr2}"
+        );
+        assert!(
+            !out_big_str.exists(),
+            "F2 split (big arch string) must leave zero published or staged output"
+        );
+    }
+}
+
+/// F3 (cycle 3) regression test: source metadata merging, `ModelManifest::validate`, and
+/// streaming deserialization share ONE expanded-metadata accounting rule (`128 + key.len() + val.len()`),
+/// so `split` rejects any unrepresentable merge BEFORE publication, and any successful `split`
+/// loads, verifies, and reassembles byte-for-byte without modification (`INV-2`, `S2`).
+#[test]
+fn s2_merged_metadata_budget_consistent_across_split_validate_verify_reassemble() {
+    let build_two_file_meta_model = |hf_dir: &Path, val_len: usize| {
+        fs::create_dir_all(hf_dir).unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 4,
+            "vocab_size": 16,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            hf_dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
+
+        let val_str = "x".repeat(val_len);
+        let mut meta0 = BTreeMap::new();
+        for i in 0..2_048usize {
+            meta0.insert(format!("a{i:04}"), val_str.clone());
+        }
+        let mut t0 = BTreeMap::new();
+        t0.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![4, 4], vec![0x11u8; 64]),
+        );
+        write_safetensors_from_slices(&hf_dir.join("part0.safetensors"), &t0, &meta0).unwrap();
+        drop(meta0);
+
+        let mut meta1 = BTreeMap::new();
+        for i in 0..2_048usize {
+            meta1.insert(format!("b{i:04}"), val_str.clone());
+        }
+        let mut t1 = BTreeMap::new();
+        t1.insert(
+            "model.layers.1.self_attn.q_proj.weight".to_string(),
+            (TensorDtype::F32, vec![4, 4], vec![0x22u8; 64]),
+        );
+        write_safetensors_from_slices(&hf_dir.join("part1.safetensors"), &t1, &meta1).unwrap();
+        drop(meta1);
+
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.layers.0.self_attn.q_proj.weight": "part0.safetensors",
+                "model.layers.1.self_attn.q_proj.weight": "part1.safetensors"
+            }
+        });
+        fs::write(
+            hf_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let tmp = tempdir().unwrap();
+
+    // 1. Exact F3 two-file over-budget case: 2 files x 2,048 entries (5-byte keys, 24,335-byte values).
+    //    Each file is ~49.86 MB; combined serialized JSON would be ~99.75 MB, but expanded cost is
+    //    4,096 * (128 + 5 + 24,335) = 100,220,928 > MAX_METADATA_EXPANDED_BYTES (100,000,000).
+    //    `split` MUST reject BEFORE creating or publishing into `over_store`.
+    {
+        let hf_over = tmp.path().join("meta_over_hf");
+        let store_over = tmp.path().join("meta_over_store");
+        build_two_file_meta_model(&hf_over, 24_335);
+
+        let opts = SplitOptions::new(
+            &hf_over,
+            &store_over,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let err = split_model(&opts).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShardError::FileTooLarge {
+                    max,
+                    ..
+                } if max == MAX_METADATA_EXPANDED_BYTES as u64
+            ),
+            "expected FileTooLarge rejecting over-budget expanded metadata merge, got: {err}"
+        );
+        assert!(
+            !store_over.exists(),
+            "over-budget merge must be rejected before creating output store"
+        );
+
+        // Also confirm CLI exits with code 1 and creates no store.
+        let cli_out = Command::new(env!("CARGO_BIN_EXE_pu-shards"))
+            .args([
+                "split",
+                "--input",
+                hf_over.to_str().unwrap(),
+                "--output",
+                store_over.to_str().unwrap(),
+                "--ranges",
+                "0-1,1-2",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            cli_out.status.code(),
+            Some(1),
+            "CLI split must exit 1 on over-budget metadata merge, got {:?}",
+            cli_out.status
+        );
+        assert!(
+            !store_over.exists(),
+            "CLI split must leave zero published or staged artifacts on over-budget merge"
+        );
+    }
+
+    // 2. Direct in-memory `ModelManifest::validate()` check: 4,096 entries with 5-byte keys and
+    //    24,335-byte values (valid entry count, over expanded budget) MUST fail `validate()`.
+    {
+        let (_m_tmp, _m_store, mut manifest) = split_fixture(512);
+        let val_str = "y".repeat(24_335);
+        for i in 0..MAX_METADATA_ENTRIES {
+            manifest
+                .source_metadata
+                .insert(format!("k{i:04}"), val_str.clone());
+        }
+        let err = manifest.validate().unwrap_err();
+        assert!(
+            matches!(err, ShardError::ManifestValidation(_))
+                && err.to_string().contains("expanded memory budget"),
+            "ModelManifest::validate() must enforce the shared expanded-metadata budget, got: {err}"
+        );
+    }
+
+    // 3. Just-under-budget two-file round trip: 2 files x 2,048 entries (5-byte keys, 24,280-byte
+    //    values -> expanded cost = 4,096 * (128 + 5 + 24,280) = 99,995,648 <= 100,000,000;
+    //    serialized manifest ~99.52 MB <= 100,000,000; reassembled header ~99.50 MB <= 100,000,000).
+    //    MUST split, load, verify, and reassemble byte-for-byte without modification!
+    {
+        let hf_ok = tmp.path().join("meta_ok_hf");
+        let store_ok = tmp.path().join("meta_ok_store");
+        let reassembled_ok = tmp.path().join("meta_ok_reassembled.safetensors");
+        build_two_file_meta_model(&hf_ok, 24_280);
+
+        let opts = SplitOptions::new(
+            &hf_ok,
+            &store_ok,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        );
+        let split_manifest = split_model(&opts).unwrap();
+        assert_eq!(split_manifest.source_metadata.len(), 4_096);
+
+        let manifest_path = store_ok.join("manifest.json");
+        let loaded = load_manifest_file(&manifest_path).unwrap();
+        assert_eq!(loaded.source_metadata.len(), 4_096);
+
+        let report = verify_manifest_file(&manifest_path).unwrap();
+        assert_eq!(report.verified_shards, 2);
+        assert_eq!(report.verified_tensors, 2);
+
+        let reassem = reassemble_model(&manifest_path, &reassembled_ok).unwrap();
+        assert_eq!(reassem.tensor_count, 2);
+
+        let mut rf = File::open(&reassembled_ok).unwrap();
+        let hdr = parse_safetensors_header(&mut rf, &reassembled_ok).unwrap();
+        assert_eq!(hdr.metadata.len(), 4_096);
+        assert_eq!(hdr.metadata["a0000"].len(), 24_280);
+        assert_eq!(hdr.metadata["b2047"].len(), 24_280);
+
+        let raw = fs::read(&reassembled_ok).unwrap();
+        let st = safetensors::SafeTensors::deserialize(&raw).unwrap();
+        assert_eq!(
+            st.tensor("model.layers.0.self_attn.q_proj.weight")
+                .unwrap()
+                .data(),
+            vec![0x11u8; 64].as_slice()
+        );
+        assert_eq!(
+            st.tensor("model.layers.1.self_attn.q_proj.weight")
+                .unwrap()
+                .data(),
+            vec![0x22u8; 64].as_slice()
+        );
     }
 }
