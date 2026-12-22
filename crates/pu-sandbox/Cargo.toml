@@ -5,6 +5,10 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Fail-closed Linux isolation and supervision for PU01 workers"
 
+[features]
+# Test-only: requires a writable delegated cgroup v2 memory domain.
+delegated-cgroup-tests = []
+
 [dependencies]
 blake3 = "1"
 pu-proto = { path = "../pu-proto" }

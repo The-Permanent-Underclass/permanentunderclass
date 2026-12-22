@@ -388,8 +388,8 @@ mod tests {
     // Requires a real writable delegation, but not an NVIDIA card. Exercise
     // the GPU pre-exec path with a harmless character node and a blocking
     // native child. A regular directory cannot pass the fstatfs check.
+    #[cfg(feature = "delegated-cgroup-tests")]
     #[test]
-    #[ignore = "run from the pu-supervisor leaf of a delegated memory domain on Landlock ABI 5+"]
     fn delegated_gpu_launch_and_cleanup() {
         use std::{fs, io::Write, path::Path};
         let tmp = tempfile::tempdir().unwrap();
@@ -409,7 +409,7 @@ mod tests {
             .find_map(|l| l.strip_prefix("0::/"))
             .unwrap()
             .strip_suffix("pu-supervisor")
-            .unwrap();
+            .expect("run in the pu-supervisor leaf of a delegated cgroup v2 memory domain");
         let group = Cgroup::create(&cfg).unwrap().expect("memory delegation");
         let mut launched = spawn_with_rules(
             &cfg,

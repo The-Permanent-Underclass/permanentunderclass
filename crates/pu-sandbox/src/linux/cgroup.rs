@@ -139,6 +139,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regular_files_cannot_authorize_cuda_address_space() {
+        use super::super::{filesystem, launch};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = SandboxConfig::new(tmp.path().join("missing"), tmp.path().join("scratch"));
+        let scratch = filesystem::Scratch::create(&cfg.scratch_dir).unwrap();
+        let path = tmp.path().join("worker");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("memory.max"), cfg.max_rss_bytes.to_string()).unwrap();
+        let procs = path.join("cgroup.procs");
+        fs::write(&procs, "").unwrap();
+        let group = Cgroup {
+            directory: filesystem::pin(&path).unwrap(),
+            path,
+        };
+        // CPU reaches the missing executable. CUDA must instead fail at the
+        // kernel charge check, before opening the executable or any device.
+        let cpu = launch::spawn(&cfg, &scratch, Some(&group), launch::Program::Worker);
+        assert!(matches!(cpu, Err(e) if e.kind() == io::ErrorKind::NotFound));
+        cfg.gpu_policy = GpuPolicy::Nvidia {
+            device_index: 0,
+            vram_limit_bytes: crate::MIN_VRAM_BYTES,
+        };
+        assert_eq!(
+            group.memory_limit().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let result = launch::spawn(&cfg, &scratch, Some(&group), launch::Program::Worker);
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(fs::read(procs).unwrap(), b"");
+    }
+
+    #[test]
     fn delegated_workers_are_siblings_only_under_an_empty_memory_domain() {
         let root = tempfile::tempdir().unwrap();
         let domain = root.path().join("donor");

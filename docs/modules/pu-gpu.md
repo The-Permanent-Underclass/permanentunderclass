@@ -224,10 +224,11 @@ domain=/sys/fs/cgroup$rel
 mkdir "$domain/pu-supervisor"
 echo "$$" > "$domain/pu-supervisor/cgroup.procs"
 echo +memory > "$domain/cgroup.subtree_control"
-cargo test -p pu-sandbox --lib delegated_gpu_launch_and_cleanup -- --ignored
+cargo test -p pu-sandbox --lib --features delegated-cgroup-tests \
+  platform::launch::tests::delegated_gpu_launch_and_cleanup -- --exact
 ```
 
-That normally ignored Rust test uses a harmless character device, not an NVIDIA card. It verifies actual child membership, limits, unchanged supervisor placement and removal of the worker group.
+Require `1 passed; 0 failed; 0 ignored`. This test launches `/usr/bin/cat` with `/dev/zero`, not an NVIDIA card. It checks child membership, kernel memory and address-space limits, unchanged supervisor placement and removal of the worker group. The test-only feature selects this probe separately from CPU CI. Missing delegation or Landlock ABI 5+ fails the selected run. The default suite still checks missing, invalid and counterfeit memory limits.
 
 ### Run on the selected GPU
 
@@ -348,7 +349,7 @@ pytest -q -rs python/pu_worker/tests/test_gpu_and_dtype.py
 pytest -q -rs python/pu_worker/tests/test_gpu_evidence.py python/pu_worker/tests/test_gpu_lifecycle.py
 ```
 
-The Rust emulator selects the Linux audit ID for the compilation target (`x86_64`, `aarch64` or `riscv64`). The device-spoof matrix supplies synthetic NVIDIA metadata, so it needs no changes to host devices. Only `NotFound` permits an optional node to be omitted. A regular file or a permission error fails admission. The live syscall test installs the native filter in a child; it does not run CUDA. Use the [delegated shell](#delegate-the-memory-controller) for the separate ignored cgroup test and real GPU runs.
+The Rust emulator selects the Linux audit ID for the compilation target (`x86_64`, `aarch64` or `riscv64`). The device-spoof matrix supplies synthetic NVIDIA metadata, so it needs no changes to host devices. Only `NotFound` permits an optional node to be omitted. A regular file or a permission error fails admission. The live syscall test installs the native filter in a child; it does not run CUDA. Use the [delegated shell](#delegate-the-memory-controller) for the `delegated-cgroup-tests` suite and real GPU runs.
 
 When `torch.cuda.is_available()` is false, six Python cases skip with `requires an NVIDIA CUDA device`. The BF16 and FP16 split tests compare against a CUDA FP32 reference and check both masks and cgroup cleanup. Two direct FP16 worker tests measure a 12,288-position decode peak and allocator recovery under a 256 MiB cap. The two additional sandboxed BF16 and FP16 tests check a 512 MiB cap in each worker. After warm-up, each worker must return to its own `memory_allocated()` baseline before acknowledging Free. Killing A then requires B to pass the same checks on the supervisor's abort path. A CPU case exercises the same receipts and teardown without measuring CUDA.
 
