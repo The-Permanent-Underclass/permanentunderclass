@@ -29,6 +29,7 @@ from pu_diloco.model import ModelConfig, ModelStateDict
 from pu_diloco.spec import (
     DEFAULT_EXECUTION_LIMITS,
     GENESIS_DIGEST,
+    MAX_ROUND_SPEC_BYTES,
     CheckpointIntegrityError,
     ExecutionLimits,
     RoundSpec,
@@ -538,10 +539,16 @@ def serialize_tensors(
     """Deterministically serialize a state dict using safetensors (or canonical binary fallback)."""
     if not state:
         return b"", "empty"
-    canonical = {
-        k: state[k].detach().cpu().to(torch.float32).contiguous()
-        for k in sorted(state.keys())
-    }
+    # Check exactly the private FP32 snapshot that both encoders consume.
+    # Finite FP64 weights or momentum can overflow during conversion.
+    canonical = {}
+    for name in sorted(state):
+        tensor = state[name].detach().to(
+            device="cpu", dtype=torch.float32, memory_format=torch.contiguous_format, copy=True
+        )
+        if not torch.isfinite(tensor).all().item():
+            raise ValidationError(f"Checkpoint tensor {name!r} is non-finite in FP32")
+        canonical[name] = tensor
     want_st = _HAS_SAFETENSORS if use_safetensors is None else use_safetensors
     if want_st:
         if not _HAS_SAFETENSORS:
@@ -1775,7 +1782,7 @@ class CheckpointStore:
         if manifest.spec_digest is not None:
             raw = read_store_file_bounded(
                 self.root_dir, ("checkpoints", digest), "round_spec.json",
-                max_bytes=self.max_metadata_bytes, missing_ok=False,
+                max_bytes=min(self.max_metadata_bytes, MAX_ROUND_SPEC_BYTES), missing_ok=False,
             )
             if raw is None or blake3_hex(raw) != manifest.spec_digest:
                 raise CheckpointIntegrityError("Persisted RoundSpec digest mismatch")

@@ -276,8 +276,8 @@ def blake3_hex(data: bytes | bytearray | memoryview) -> str:
 
 def validate_hex_digest(digest: str, name: str = "digest") -> bytes:
     """Validate that ``digest`` is a 64-character lowercase hex string and return its 32 bytes."""
-    if not isinstance(digest, str) or len(digest) != 64 or digest != digest.lower():
-        raise ValueError(f"{name} must be a 64-char lowercase hex string, got {digest!r}")
+    if type(digest) is not str or len(digest) != 64 or digest != digest.lower():
+        raise ValueError(f"{name} must be a 64-char lowercase hex string")
     try:
         raw = bytes.fromhex(digest)
     except ValueError as exc:

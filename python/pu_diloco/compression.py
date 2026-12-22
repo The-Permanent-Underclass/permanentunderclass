@@ -130,23 +130,42 @@ def copy_bounded_wire_bytes(
     *,
     max_wire_bytes: int = MAX_WIRE_BYTES,
     min_wire_bytes: int = HEADER_SIZE,
+    expected_codec: str | None = None,
+    expected_shapes: Mapping[str, tuple[int, ...]] | None = None,
+    max_decoded_bytes: int | None = None,
+    wrapper: CompressedDelta | None = None,
 ) -> bytes:
-    """Bound-check layout and ``nbytes`` BEFORE copying into an immutable ``bytes`` snapshot."""
+    """Preflight pinned input before copying and immutable bytes before use."""
+    def check(frame: bytes | memoryview) -> None:
+        info = preflight_delta(
+            frame, expected_codec=expected_codec, expected_shapes=expected_shapes,
+            max_wire_bytes=max_wire_bytes, max_decoded_bytes=max_decoded_bytes,
+        )
+        if wrapper is not None:
+            if wrapper.codec != info.codec:
+                raise MalformedDeltaError("codec_mismatch: wrapper conflicts with wire codec")
+            if wrapper.num_tensors != info.num_tensors:
+                raise MalformedDeltaError("num_tensors mismatch between wrapper and header")
+
     buf, expected_nbytes = validate_wire_buffer(
         raw,
         max_wire_bytes=max_wire_bytes,
         min_wire_bytes=min_wire_bytes,
     )
     if type(buf) is bytes:
+        check(buf)
         return buf
-    # Pin the export before copying so a concurrent resize cannot exceed the cap.
+    # The export prevents resizing, not writes through another alias.
     try:
         with memoryview(buf) as view:
             if view.nbytes != expected_nbytes:
                 raise MalformedDeltaError("wire_size_exceeded:buffer resized before snapshot")
-            return view.tobytes()
+            check(view)
+            snapshot = view.tobytes()
     except ValueError as exc:
         raise MalformedDeltaError("Invalid or released wire buffer") from exc
+    check(snapshot)
+    return snapshot
 
 
 @dataclass(frozen=True)
@@ -171,22 +190,8 @@ class CompressedDelta:
     num_tensors: int
 
     def __post_init__(self) -> None:
-        snapshot = copy_bounded_wire_bytes(
-            self.wire_bytes,
-            max_wire_bytes=MAX_WIRE_BYTES,
-            min_wire_bytes=HEADER_SIZE,
-        )
+        snapshot = copy_bounded_wire_bytes(self.wire_bytes, wrapper=self)
         object.__setattr__(self, "wire_bytes", snapshot)
-        codec_id, _block_size, header_num_tensors, _payload_len = _parse_and_validate_header(snapshot)
-        wire_codec = _CODEC_ID_TO_NAME[codec_id]
-        if self.codec != wire_codec:
-            raise MalformedDeltaError(
-                f"codec_mismatch: wrapper codec {self.codec!r} conflicts with wire codec {wire_codec!r}"
-            )
-        if self.num_tensors != header_num_tensors:
-            raise MalformedDeltaError(
-                f"CompressedDelta num_tensors {self.num_tensors} conflicts with wire header {header_num_tensors}"
-            )
         wire_digest = blake3_hex(snapshot)
         if self.digest != wire_digest:
             raise MalformedDeltaError(
@@ -534,28 +539,15 @@ def decompress_delta(
     max_decoded_bytes: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Decode and dequantize a typed binary CompressedDelta with full preflight before allocation."""
-    if isinstance(compressed, CompressedDelta):
-        wire_bytes = compressed.wire_bytes
-        preflight_delta(
-            compressed,
-            expected_codec=expected_codec,
-            expected_shapes=expected_shapes,
-            max_wire_bytes=max_wire_bytes,
-            max_decoded_bytes=max_decoded_bytes,
-        )
-    else:
-        wire_bytes = copy_bounded_wire_bytes(
-            compressed,
-            max_wire_bytes=max_wire_bytes,
-            min_wire_bytes=HEADER_SIZE,
-        )
-        preflight_delta(
-            wire_bytes,
-            expected_codec=expected_codec,
-            expected_shapes=expected_shapes,
-            max_wire_bytes=max_wire_bytes,
-            max_decoded_bytes=max_decoded_bytes,
-        )
+    wrapper = compressed if isinstance(compressed, CompressedDelta) else None
+    wire_bytes = copy_bounded_wire_bytes(
+        wrapper.wire_bytes if wrapper is not None else compressed,
+        expected_codec=expected_codec,
+        expected_shapes=expected_shapes,
+        max_wire_bytes=max_wire_bytes,
+        max_decoded_bytes=max_decoded_bytes,
+        wrapper=wrapper,
+    )
     codec_id, block_size, num_tensors, _payload_len = _parse_and_validate_header(
         wire_bytes, max_wire_bytes=max_wire_bytes
     )

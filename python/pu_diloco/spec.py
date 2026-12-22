@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import Any
 
@@ -18,9 +18,10 @@ from pu_diloco.hash_utils import (
     validate_hex_digest,
 )
 
-from pu_diloco.layout import StageLayout
-
 GENESIS_DIGEST = "0" * 64
+MAX_ROUND_SPEC_BYTES = 128 * 1024
+MAX_ROSTER_ENTRIES = 1024
+MAX_ID_BYTES = 256
 
 REQUIRED_INNER_KEYS = ("lr", "weight_decay", "clip_norm", "batch_size", "seq_len")
 REQUIRED_OUTER_KEYS = (
@@ -32,6 +33,10 @@ REQUIRED_OUTER_KEYS = (
     "norm_clip_mult",
     "min_cosine",
     "compression",
+)
+OPTIONAL_OUTER_KEYS = (
+    "min_quorum", "max_val_regression", "audit_sample_count", "audit_tol",
+    "audit_min_cosine", "max_participants", "max_round_bytes",
 )
 SUPPORTED_COMPRESSIONS = ("fp16", "int8")
 
@@ -106,10 +111,10 @@ class CheckpointIntegrityError(DiLoCoError):
 
 
 def _require_strict_int(value: Any, name: str, *, min_value: int | None = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValidationError(f"{name} must be an integer, got {value!r}")
+    if type(value) is not int:
+        raise ValidationError(f"{name} must be an integer")
     if min_value is not None and value < min_value:
-        raise ValidationError(f"{name} must be >= {min_value}, got {value}")
+        raise ValidationError(f"{name} must be >= {min_value}")
     return value
 
 
@@ -122,8 +127,8 @@ def _require_finite_float(
     max_value: float | None = None,
     max_exclusive: bool = False,
 ) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValidationError(f"{name} must be a finite number, got {value!r}")
+    if type(value) not in (int, float):
+        raise ValidationError(f"{name} must be a finite number")
     try:
         fval = float(value)
     except OverflowError as exc:
@@ -159,8 +164,6 @@ class ExecutionLimits:
     max_vocab_size: int = 524_288
     max_model_heads: int = 256
     max_parameter_bytes: int = 256 * 1024 * 1024
-    max_stage_storage_bytes: int = 256 * 1024 * 1024
-    max_stage_vram_bytes: int = 256 * 1024 * 1024
     # Independent of the compressed wire cap: one retained FP32 vector per worker.
     max_gather_bytes: int = 256 * 1024 * 1024
 
@@ -183,8 +186,6 @@ class ExecutionLimits:
         _require_strict_int(self.max_vocab_size, "max_vocab_size", min_value=2)
         _require_strict_int(self.max_model_heads, "max_model_heads", min_value=1)
         _require_strict_int(self.max_parameter_bytes, "max_parameter_bytes", min_value=1)
-        _require_strict_int(self.max_stage_storage_bytes, "max_stage_storage_bytes", min_value=1)
-        _require_strict_int(self.max_stage_vram_bytes, "max_stage_vram_bytes", min_value=1)
         _require_strict_int(self.max_gather_bytes, "max_gather_bytes", min_value=1)
 
 
@@ -526,22 +527,6 @@ def validate_eval_limits(
         )
 
 
-def validate_stage_limits(
-    layout: StageLayout | None, batch_size: int, seq_len: int, limits: ExecutionLimits
-) -> None:
-    if layout is None:
-        return
-    if not isinstance(layout, StageLayout):
-        raise ValidationError("stage_layout must be a StageLayout")
-    reservation = layout.reserve(batch_size, seq_len)
-    if reservation.storage_bytes > limits.max_stage_storage_bytes:
-        raise ResourceLimitError("Stage storage exceeds max_stage_storage_bytes")
-    if reservation.active_vram_bytes > limits.max_stage_vram_bytes:
-        raise ResourceLimitError("Stage residency and state exceed max_stage_vram_bytes")
-    if reservation.state_bytes > limits.max_activation_bytes:
-        raise ResourceLimitError("Stage state exceeds max_activation_bytes")
-
-
 def validate_round_spec_limits(
     round_spec: RoundSpec,
     *,
@@ -557,7 +542,6 @@ def validate_round_spec_limits(
     steps_h = int(round_spec.inner_steps_H)
 
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=lim)
-    validate_stage_limits(round_spec.stage_layout, batch_size, seq_len, lim)
     if steps_h > lim.max_inner_steps_H:
         raise ResourceLimitError(
             f"inner_steps_H ({steps_h}) exceeds local max_inner_steps_H ({lim.max_inner_steps_H})"
@@ -630,32 +614,37 @@ def validate_execution_limits(
     )
 
 
-def _freeze_config_value(value: Any, path: str) -> Any:
-    """Deep-copy and freeze a JSON-compatible config value, rejecting non-finite numbers."""
-    if value is None or isinstance(value, (bool, str, int)):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValidationError(f"{path} must be finite, got {value!r}")
-        return value
-    if isinstance(value, Mapping):
-        frozen: dict[str, Any] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise ValidationError(f"{path} keys must be strings, got {k!r}")
-            frozen[k] = _freeze_config_value(v, f"{path}.{k}")
-        return MappingProxyType(frozen)
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_config_value(v, f"{path}[{i}]") for i, v in enumerate(value))
-    raise ValidationError(f"{path} has unsupported non-JSON config type {type(value).__name__}")
+def validate_id(value: str, name: str) -> None:
+    if type(value) is not str or not 0 < len(value) <= MAX_ID_BYTES:
+        raise ValidationError(f"{name} must be a non-empty bounded string")
+    try:
+        if len(value.encode("utf-8")) > MAX_ID_BYTES:
+            raise ValidationError(f"{name} exceeds {MAX_ID_BYTES} UTF-8 bytes")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(f"{name} must be valid UTF-8") from exc
 
 
-def _thaw_config_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(k): _thaw_config_value(v) for k, v in value.items()}
-    if isinstance(value, tuple):
-        return [_thaw_config_value(v) for v in value]
-    return value
+def _freeze_config(
+    raw: Mapping[str, Any], name: str, required: tuple[str, ...] | frozenset[str],
+    optional: tuple[str, ...] = (),
+) -> Mapping[str, Any]:
+    """Copy only the closed set of scalar fields. Never traverse unknown subtrees."""
+    if not isinstance(raw, Mapping) or len(raw) > len(required) + len(optional):
+        raise ValidationError(f"Invalid {name} mapping or field count")
+    frozen = {}
+    for key, value in raw.items():
+        if type(key) is not str or (key not in required and key not in optional):
+            raise ValidationError(f"Unsupported field in {name}")
+        if key == "compression":
+            if type(value) is not str or value not in SUPPORTED_COMPRESSIONS:
+                raise ValidationError("Unsupported compression")
+        elif type(value) not in (int, float) or (type(value) is int and value.bit_length() > 64):
+            raise ValidationError(f"{name}.{key} must be a bounded numeric scalar")
+        frozen[key] = value
+    for key in required:
+        if key not in frozen:
+            raise ValidationError(f"{name} missing required key {key!r}")
+    return MappingProxyType(frozen)
 
 
 def default_inner_optimizer_config(
@@ -723,16 +712,7 @@ _MODEL_CONFIG_KEYS = frozenset(
 
 
 def _validate_and_freeze_model_config(raw_cfg: Mapping[str, Any]) -> Mapping[str, Any]:
-    if not isinstance(raw_cfg, Mapping):
-        raise ValidationError("RoundSpec.model_config must be a mapping")
-    frozen = _freeze_config_value(raw_cfg, "model_config")
-    keys = set(frozen.keys())
-    if keys != _MODEL_CONFIG_KEYS:
-        missing = sorted(_MODEL_CONFIG_KEYS - keys)
-        extra = sorted(keys - _MODEL_CONFIG_KEYS)
-        raise ValidationError(
-            f"RoundSpec.model_config keys mismatch: missing={missing}, extra={extra}"
-        )
+    frozen = _freeze_config(raw_cfg, "model_config", _MODEL_CONFIG_KEYS)
     vocab_size = _require_strict_int(frozen["vocab_size"], "model_config.vocab_size", min_value=2)
     d_model = _require_strict_int(frozen["d_model"], "model_config.d_model", min_value=8)
     n_heads = _require_strict_int(frozen["n_heads"], "model_config.n_heads", min_value=1)
@@ -769,13 +749,9 @@ class RoundSpec:
     deadline_epoch_ms: int
     worker_roster: tuple[str, ...] = ()
     model_config: Mapping[str, Any] | None = None
-    stage_layout: StageLayout | None = None
 
     def __post_init__(self) -> None:
-        if self.stage_layout is not None and not isinstance(self.stage_layout, StageLayout):
-            raise ValidationError("stage_layout must be a StageLayout")
-        if not isinstance(self.run_id, str) or not self.run_id:
-            raise ValidationError("run_id must be a non-empty string")
+        validate_id(self.run_id, "run_id")
         _require_strict_int(self.round_id, "round_id", min_value=1)
         if self.round_id >= 2**64:
             raise ValidationError("round_id must fit u64")
@@ -785,29 +761,29 @@ class RoundSpec:
             validate_hex_digest(self.eval_shard_digest, "eval_shard_digest")
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
-        if not isinstance(self.shard_assignment_seed, (bytes, bytearray)) or len(self.shard_assignment_seed) != 32:
+        if type(self.shard_assignment_seed) not in (bytes, bytearray) or len(self.shard_assignment_seed) != 32:
             raise ValidationError("shard_assignment_seed must be exactly 32 bytes")
         object.__setattr__(self, "shard_assignment_seed", bytes(self.shard_assignment_seed))
         _require_strict_int(self.inner_steps_H, "inner_steps_H", min_value=1)
         _require_strict_int(self.deadline_epoch_ms, "deadline_epoch_ms", min_value=0)
 
-        if not isinstance(self.worker_roster, (tuple, list)):
+        if self.inner_steps_H >= 2**64 or self.deadline_epoch_ms >= 2**64:
+            raise ValidationError("inner_steps_H and deadline_epoch_ms must fit u64")
+        if type(self.worker_roster) not in (tuple, list):
             raise ValidationError("worker_roster must be a tuple or list of worker_id strings")
+        if len(self.worker_roster) > MAX_ROSTER_ENTRIES:
+            raise ResourceLimitError("worker_roster exceeds maximum entry count")
         roster_list: list[str] = []
         for wid in self.worker_roster:
-            if not isinstance(wid, str) or not wid:
-                raise ValidationError(f"worker_roster entries must be non-empty strings, got {wid!r}")
+            validate_id(wid, "worker_id")
             roster_list.append(wid)
         if len(set(roster_list)) != len(roster_list):
             raise ValidationError("worker_roster must not contain duplicate worker IDs")
         object.__setattr__(self, "worker_roster", tuple(sorted(roster_list)))
 
-        if not isinstance(self.inner_optimizer_config, Mapping):
-            raise ValidationError("inner_optimizer_config must be a mapping")
-        frozen_inner = _freeze_config_value(self.inner_optimizer_config, "inner_optimizer_config")
-        for key in REQUIRED_INNER_KEYS:
-            if key not in frozen_inner:
-                raise ValidationError(f"inner_optimizer_config missing required key {key!r}")
+        frozen_inner = _freeze_config(
+            self.inner_optimizer_config, "inner_optimizer_config", REQUIRED_INNER_KEYS
+        )
         _require_finite_float(frozen_inner["lr"], "inner_optimizer_config.lr", min_value=0.0, min_exclusive=True)
         _require_finite_float(frozen_inner["weight_decay"], "inner_optimizer_config.weight_decay", min_value=0.0)
         _require_finite_float(frozen_inner["clip_norm"], "inner_optimizer_config.clip_norm", min_value=0.0)
@@ -815,15 +791,9 @@ class RoundSpec:
         _require_strict_int(frozen_inner["seq_len"], "inner_optimizer_config.seq_len", min_value=2)
         object.__setattr__(self, "inner_optimizer_config", frozen_inner)
 
-        if not isinstance(self.outer_optimizer_config, Mapping):
-            raise ValidationError("outer_optimizer_config must be a mapping")
-        frozen_outer = _freeze_config_value(self.outer_optimizer_config, "outer_optimizer_config")
-        for key in REQUIRED_OUTER_KEYS:
-            if key not in frozen_outer:
-                raise ValidationError(f"outer_optimizer_config missing required key {key!r}")
-        comp = frozen_outer["compression"]
-        if not isinstance(comp, str) or comp not in SUPPORTED_COMPRESSIONS:
-            raise ValidationError(f"Unsupported compression {comp!r}; expected one of {SUPPORTED_COMPRESSIONS}")
+        frozen_outer = _freeze_config(
+            self.outer_optimizer_config, "outer_optimizer_config", REQUIRED_OUTER_KEYS, OPTIONAL_OUTER_KEYS
+        )
         beta = _require_finite_float(
             frozen_outer["trim_beta"],
             "outer_optimizer_config.trim_beta",
@@ -925,20 +895,21 @@ class RoundSpec:
             "dataset_manifest_digest": self.dataset_manifest_digest,
             "shard_assignment_seed": self.shard_assignment_seed.hex(),
             "inner_steps_H": self.inner_steps_H,
-            "inner_optimizer_config": _thaw_config_value(self.inner_optimizer_config),
-            "outer_optimizer_config": _thaw_config_value(self.outer_optimizer_config),
+            "inner_optimizer_config": dict(self.inner_optimizer_config),
+            "outer_optimizer_config": dict(self.outer_optimizer_config),
             "eval_shard_digest": self.eval_shard_digest,
             "deadline_epoch_ms": self.deadline_epoch_ms,
             "worker_roster": list(self.worker_roster),
         }
         if self.model_config is not None:
-            out["model_config"] = _thaw_config_value(self.model_config)
-        if self.stage_layout is not None:
-            out["stage_layout"] = _thaw_config_value(asdict(self.stage_layout))
+            out["model_config"] = dict(self.model_config)
         return out
 
     def to_canonical_bytes(self) -> bytes:
-        return canonical_json_bytes(self.to_dict())
+        raw = canonical_json_bytes(self.to_dict())
+        if len(raw) > MAX_ROUND_SPEC_BYTES:
+            raise ResourceLimitError("RoundSpec exceeds canonical byte limit")
+        return raw
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RoundSpec:
@@ -966,12 +937,9 @@ class RoundSpec:
             if key not in data:
                 raise ValidationError(f"RoundSpec missing required field {key!r}")
         roster_raw = data.get("worker_roster", ())
-        if not isinstance(roster_raw, (list, tuple)):
-            raise ValidationError("worker_roster must be a list of strings")
-        try:
-            layout = StageLayout.from_dict(data["stage_layout"]) if "stage_layout" in data else None
-        except (TypeError, ValueError) as exc:
-            raise ValidationError(f"Invalid stage_layout: {exc}") from exc
+        allowed = (*required, "shard_assignment_seed", "worker_roster", "model_config")
+        if len(data) > len(allowed) or any(key not in allowed for key in data):
+            raise ValidationError("Non-canonical RoundSpec field")
         return cls(
             run_id=data["run_id"],
             round_id=data["round_id"],
@@ -983,13 +951,14 @@ class RoundSpec:
             outer_optimizer_config=data["outer_optimizer_config"],
             eval_shard_digest=data["eval_shard_digest"],
             deadline_epoch_ms=data["deadline_epoch_ms"],
-            worker_roster=tuple(roster_raw),
+            worker_roster=roster_raw,
             model_config=data.get("model_config"),
-            stage_layout=layout,
         )
 
     @classmethod
     def from_canonical_bytes(cls, data: bytes) -> RoundSpec:
+        if type(data) is not bytes or len(data) > MAX_ROUND_SPEC_BYTES:
+            raise ResourceLimitError("Expected bounded canonical RoundSpec bytes")
         try:
             spec = cls.from_dict(json.loads(data.decode("utf-8")))
             canonical = spec.to_canonical_bytes()
@@ -1038,15 +1007,11 @@ class Commitment:
 
     def verify(self) -> None:
         if type(self.round_id) is not int or not 1 <= self.round_id < 2**64:
-            raise ValidationError(f"Invalid round_id in Commitment: {self.round_id!r}")
-        if not isinstance(self.worker_id, str) or not self.worker_id:
-            raise ValidationError("worker_id in Commitment must be non-empty")
-        if (
-            isinstance(self.local_loss, bool)
-            or not isinstance(self.local_loss, (int, float))
-            or not math.isfinite(float(self.local_loss))
-        ):
-            raise ValidationError(f"local_loss in Commitment must be finite, got {self.local_loss!r}")
+            raise ValidationError("Invalid round_id in Commitment")
+        if type(self.timestamp_ms) is not int or not 0 <= self.timestamp_ms < 2**64:
+            raise ValidationError("timestamp_ms must be a u64 integer")
+        validate_id(self.worker_id, "worker_id")
+        _require_finite_float(self.local_loss, "local_loss")
         try:
             validate_hex_digest(self.compressed_delta_digest, "compressed_delta_digest")
             validate_hex_digest(self.commit_digest, "commit_digest")
@@ -1073,12 +1038,14 @@ class Commitment:
         local_loss: float,
         timestamp_ms: int = 0,
     ) -> Commitment:
+        validate_id(worker_id, "worker_id")
+        local_loss = _require_finite_float(local_loss, "local_loss")
         digest = compute_commit_digest(round_id, worker_id, compressed_delta_digest, local_loss)
         return cls(
             round_id=round_id,
             worker_id=worker_id,
             compressed_delta_digest=compressed_delta_digest,
-            local_loss=float(local_loss),
+            local_loss=local_loss,
             commit_digest=digest,
             timestamp_ms=timestamp_ms,
         )

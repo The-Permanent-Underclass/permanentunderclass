@@ -51,16 +51,12 @@ from pu_diloco.checkpoint import (
     verify_spec_binding,
 )
 from pu_diloco.compression import (
-    HEADER_SIZE,
     MAX_WIRE_BYTES,
     CompressedDelta,
-    _CODEC_ID_TO_NAME,
-    _parse_and_validate_header,
     compress_delta,
     compute_expected_wire_bytes,
     copy_bounded_wire_bytes,
     decompress_delta,
-    preflight_delta,
     validate_wire_buffer,
 )
 from pu_diloco.corpus import PublicCorpus
@@ -104,6 +100,7 @@ from pu_diloco.spec import (
     snapshot_flat_bytes,
     validate_eval_limits,
     validate_execution_limits,
+    validate_id,
     validate_round_spec_limits,
 )
 from pu_diloco.worker import run_local_inner_steps
@@ -417,12 +414,17 @@ def _resolve_verified_audit_model_config(
 
 
 def _cosine_similarity_1d(a: torch.Tensor, b: torch.Tensor) -> float:
+    # Exact replay must not depend on rounding in separate dot/norm reductions.
+    if a.numel() and torch.equal(a, b):
+        lo, hi = torch.aminmax(a)
+        peak = max(abs(lo.item()), abs(hi.item()))
+        return 1.0 if 0.0 < peak < math.inf else 0.0
     na = float(torch.linalg.vector_norm(a).item())
     nb = float(torch.linalg.vector_norm(b).item())
     if na == 0.0 or nb == 0.0 or not math.isfinite(na) or not math.isfinite(nb):
         return 0.0
     cos = float(torch.dot(a, b).item() / (na * nb))
-    return cos if math.isfinite(cos) else 0.0
+    return max(-1.0, min(1.0, cos)) if math.isfinite(cos) else 0.0
 
 
 def _atomic_write_json(path: Path, data: Any, *, max_bytes: int | None = None) -> None:
@@ -556,6 +558,9 @@ def _snapshot_untrusted_delta(
     delta_obj: CompressedDelta | bytes | bytearray | memoryview,
     *,
     max_wire_bytes: int,
+    expected_codec: str,
+    expected_shapes: Mapping[str, tuple[int, ...]],
+    max_decoded_bytes: int,
     raw_override: bytes | bytearray | memoryview | None = None,
 ) -> tuple[bytes, str]:
     """Return a bounded, header-verified immutable snapshot and its BLAKE3 digest."""
@@ -563,29 +568,17 @@ def _snapshot_untrusted_delta(
     raw = raw_override if raw_override is not None else (
         delta_obj.wire_bytes if is_wrapped else delta_obj
     )
-    limit = min(MAX_WIRE_BYTES, max_wire_bytes)
     snapshot = copy_bounded_wire_bytes(
         raw,
-        max_wire_bytes=limit,
-        min_wire_bytes=HEADER_SIZE,
+        max_wire_bytes=max_wire_bytes,
+        expected_codec=expected_codec,
+        expected_shapes=expected_shapes,
+        max_decoded_bytes=max_decoded_bytes,
+        wrapper=delta_obj if is_wrapped else None,
     )
-    codec_id, _block_size, header_num_tensors, _payload_len = _parse_and_validate_header(
-        snapshot, max_wire_bytes=limit
-    )
-    wire_codec = _CODEC_ID_TO_NAME[codec_id]
     wire_digest = blake3_hex(snapshot)
-
-    if is_wrapped:
-        if delta_obj.codec != wire_codec:
-            raise MalformedDeltaError(
-                f"codec_mismatch:wrapper={delta_obj.codec}!=wire={wire_codec}"
-            )
-        if delta_obj.num_tensors != header_num_tensors:
-            raise MalformedDeltaError(
-                f"num_tensors mismatch: wrapper={delta_obj.num_tensors}!=wire={header_num_tensors}"
-            )
-        if delta_obj.digest != wire_digest:
-            raise MalformedDeltaError("wrapper digest does not match wire_bytes BLAKE3 digest")
+    if is_wrapped and delta_obj.digest != wire_digest:
+        raise MalformedDeltaError("wrapper digest does not match wire_bytes BLAKE3 digest")
 
     return snapshot, wire_digest
 
@@ -1046,7 +1039,7 @@ class ByzantineResilientAggregator:
 
     def open_round(self, round_spec: RoundSpec) -> None:
         """Start Phase 1 (commit window) for ``round_spec`` after strict admission checks."""
-        if not isinstance(round_spec, RoundSpec):
+        if type(round_spec) is not RoundSpec:
             raise ValidationError("round_spec must be a RoundSpec instance")
         with self._round_lock:
             if self._active is not None:
@@ -1054,30 +1047,24 @@ class ByzantineResilientAggregator:
                     f"Round {self._active.spec.round_id} is already active; "
                     "finalize or abort it before opening another round"
                 )
-            self._check_deadline(round_spec, opening=True)
+            # Reject oversized rosters before cloning, sorting or encoding the spec.
+            roster = round_spec.worker_roster
+            if type(roster) is not tuple or not roster:
+                raise ValidationError("RoundSpec must pin a non-empty worker_roster before opening a round")
+            outer = round_spec.outer_optimizer_config
+            cap = outer.get("max_participants", self.max_participants)
+            if type(cap) is not int or len(roster) > min(self.max_participants, cap):
+                raise ValidationError("Pinned worker_roster exceeds max_participants")
 
-            if not round_spec.worker_roster:
-                raise ValidationError(
-                    "RoundSpec must pin a non-empty worker_roster before opening a round"
-                )
-
-            # Clone through canonical bytes to guarantee an isolated deeply-frozen snapshot
-            pinned_spec = RoundSpec.from_canonical_bytes(round_spec.to_canonical_bytes())
+            # Re-run the bounded scalar schema on a private snapshot, without a JSON round trip.
+            pinned_spec = replace(round_spec, worker_roster=roster, outer_optimizer_config=outer)
+            self._check_deadline(pinned_spec, opening=True)
+            if len(pinned_spec.to_canonical_bytes()) > self.checkpoint_store.max_metadata_bytes:
+                raise ResourceLimitError("RoundSpec exceeds local max_metadata_bytes")
             outer_cfg = pinned_spec.outer_optimizer_config
             inner_cfg = pinned_spec.inner_optimizer_config
-
             min_quorum = int(outer_cfg.get("min_quorum", 3))
-            spec_max_p = outer_cfg.get("max_participants")
-            effective_max_participants = (
-                min(self.max_participants, int(spec_max_p))
-                if spec_max_p is not None
-                else self.max_participants
-            )
-            if len(pinned_spec.worker_roster) > effective_max_participants:
-                raise ValidationError(
-                    f"Pinned worker_roster size ({len(pinned_spec.worker_roster)}) exceeds "
-                    f"max_participants ({effective_max_participants})"
-                )
+            effective_max_participants = min(self.max_participants, cap)
             if len(pinned_spec.worker_roster) < min_quorum:
                 raise InsufficientQuorumError(
                     f"Pinned worker_roster size ({len(pinned_spec.worker_roster)}) < min_quorum ({min_quorum})"
@@ -1235,6 +1222,17 @@ class ByzantineResilientAggregator:
             self._check_deadline(self._active.spec)
             if self._active.phase != "commit":
                 raise ValidationError("Commit window is already closed")
+            if type(commitment) is not Commitment or type(round_id) is not int:
+                raise ValidationError("Expected a Commitment and integer round_id")
+            # Rebuild and validate every scalar before using it as a key or retaining it.
+            commitment = Commitment(
+                round_id=commitment.round_id,
+                worker_id=commitment.worker_id,
+                compressed_delta_digest=commitment.compressed_delta_digest,
+                local_loss=commitment.local_loss,
+                commit_digest=commitment.commit_digest,
+                timestamp_ms=commitment.timestamp_ms,
+            )
             if round_id != self._active.spec.round_id or commitment.round_id != self._active.spec.round_id:
                 raise ValidationError(
                     f"Commitment round_id ({round_id}/{commitment.round_id}) "
@@ -1259,8 +1257,7 @@ class ByzantineResilientAggregator:
                 raise ValidationError(
                     f"Round {round_id} reached max_participants limit ({self._active.max_participants})"
                 )
-            # Reconstruct (and verify) a private copy before freezing the transcript.
-            self._active.commitments[commitment.worker_id] = replace(commitment)
+            self._active.commitments[commitment.worker_id] = commitment
 
     def close_commit_window(self, round_id: int) -> None:
         """Freeze Phase-1 commitments, derive post-commitment audit order, and open Phase-2 reveals."""
@@ -1299,6 +1296,7 @@ class ByzantineResilientAggregator:
             self._check_deadline(self._active.spec)
             if self._active.phase != "reveal":
                 raise ValidationError("Cannot reveal before commit window closes")
+            validate_id(worker_id, "worker_id")
             persisted_evicted = self.evicted_workers_for_run(self._active.spec.run_id)
             if worker_id in self._active.evicted_workers or worker_id in persisted_evicted:
                 reason = persisted_evicted.get(worker_id, "replay_audit_failed")
@@ -1358,6 +1356,9 @@ class ByzantineResilientAggregator:
                 snapshot, actual_delta_digest = _snapshot_untrusted_delta(
                     compressed_delta,
                     max_wire_bytes=max_single_copy,
+                    expected_codec=active.expected_codec,
+                    expected_shapes=active.expected_shapes,
+                    max_decoded_bytes=active.expected_decoded_bytes,
                     raw_override=raw,
                 )
             except MalformedDeltaError as exc:
@@ -1379,19 +1380,6 @@ class ByzantineResilientAggregator:
                 raise CommitmentMismatchError(
                     f"Opened delta digest mismatch for worker {worker_id!r} in round {round_id}"
                 )
-
-            # Full schema/shape/codec/size preflight BEFORE retaining or allocating any tensor
-            try:
-                preflight_delta(
-                    snapshot,
-                    expected_codec=active.expected_codec,
-                    expected_shapes=active.expected_shapes,
-                    max_wire_bytes=max_single_copy,
-                    max_decoded_bytes=active.expected_decoded_bytes,
-                )
-            except MalformedDeltaError as exc:
-                active.rejected_workers[worker_id] = _extract_rejection_tag(exc)
-                raise
 
             # Retain exactly the immutable bytes we bounded, hashed and preflighted.
             active.reveals[worker_id] = snapshot
@@ -2153,6 +2141,9 @@ def audit_worker_update(
         snapshot, _digest = _snapshot_untrusted_delta(
             opened_delta,
             max_wire_bytes=expected_wire_bytes,
+            expected_codec=codec,
+            expected_shapes=expected_shapes,
+            max_decoded_bytes=expected_decoded_bytes,
         )
         opened_tensors = decompress_delta(
             snapshot,
@@ -2209,13 +2200,14 @@ def audit_worker_update(
     diff = (opened_vec - expected_vec).abs()
     max_abs_diff = float(diff.max().item())
     expected_norm = float(torch.linalg.vector_norm(expected_vec).item())
-    l2_rel_diff = float(torch.linalg.vector_norm(opened_vec - expected_vec).item()) / max(
-        expected_norm, 1e-12
-    )
+    opened_norm = float(torch.linalg.vector_norm(opened_vec).item())
+    l2_rel_diff = float(torch.linalg.vector_norm(diff).item()) / max(expected_norm, MIN_UPDATE_NORM)
     cos_sim = _cosine_similarity_1d(opened_vec, expected_vec)
 
     passed = (
-        math.isfinite(max_abs_diff)
+        MIN_UPDATE_NORM < expected_norm < math.inf
+        and MIN_UPDATE_NORM < opened_norm < math.inf
+        and math.isfinite(max_abs_diff)
         and math.isfinite(l2_rel_diff)
         and math.isfinite(cos_sim)
         and (max_abs_diff <= tol)

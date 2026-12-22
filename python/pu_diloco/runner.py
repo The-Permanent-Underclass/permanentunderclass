@@ -10,12 +10,11 @@ from typing import Callable
 
 import torch
 
-from pu_diloco.aggregator import ByzantineResilientAggregator
+from pu_diloco.aggregator import DEFAULT_MAX_PARTICIPANTS, ByzantineResilientAggregator
 from pu_diloco.checkpoint import CheckpointStore
 from pu_diloco.compression import CompressedDelta
 from pu_diloco.corpus import PublicCorpus
 from pu_diloco.hash_utils import blake3_digest
-from pu_diloco.layout import StageLayout
 from pu_diloco.model import ModelConfig, create_model, evaluate_loss
 from pu_diloco.spec import (
     Commitment,
@@ -31,7 +30,7 @@ from pu_diloco.spec import (
     default_outer_optimizer_config,
     merge_execution_limits,
     validate_eval_limits,
-    validate_stage_limits,
+    validate_id,
 )
 from pu_diloco.worker import DiLoCoWorker, WorkerPreparedRound
 
@@ -70,7 +69,6 @@ def run_diloco_training(
     inner_steps_H: int = 8,
     compression: str = "fp16",
     model_config: ModelConfig | None = None,
-    stage_layout: StageLayout | None = None,
     execution_limits: ExecutionLimits | None = None,
     corpus: PublicCorpus | None = None,
     model_seed: int = 42,
@@ -84,8 +82,11 @@ def run_diloco_training(
         raise ValidationError("num_rounds must be a positive integer")
     if type(round_timeout_ms) is not int or round_timeout_ms < 1:
         raise ValidationError("round_timeout_ms must be a positive integer")
-    if not worker_ids or any(not isinstance(w, str) or not w for w in worker_ids):
-        raise ValidationError("Expected a non-empty list of worker IDs")
+    validate_id(run_id, "run_id")
+    if not worker_ids or len(worker_ids) > DEFAULT_MAX_PARTICIPANTS:
+        raise ValidationError(f"Expected 1 to {DEFAULT_MAX_PARTICIPANTS} worker IDs")
+    for wid in worker_ids:
+        validate_id(wid, "worker_id")
     if len(set(worker_ids)) != len(worker_ids):
         raise DuplicateSubmissionError("Duplicate worker ID in training roster")
     cfg = model_config or ModelConfig()
@@ -109,7 +110,6 @@ def run_diloco_training(
         max_model_seq_len=cfg.max_seq_len, eval_len_bytes=len(data.eval_bytes),
         training=True, limits=limits, max_parameter_bytes=store.max_tensor_bytes,
     )
-    validate_stage_limits(stage_layout, batch_size, seq_len, limits)
     genesis_model = create_model(cfg, seed=model_seed, device=device, execution_limits=limits)
     genesis_val_loss = evaluate_loss(
         genesis_model,
@@ -166,7 +166,6 @@ def run_diloco_training(
             deadline_epoch_ms=int(time.time() * 1000) + round_timeout_ms,
             worker_roster=pinned_roster,
             model_config=cfg.to_dict(),
-            stage_layout=stage_layout,
         )
 
         # Open Phase 1 (commit window)
@@ -221,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compression", choices=("fp16", "int8"), default="fp16")
     args = parser.parse_args(argv)
 
+    if not 1 <= args.workers <= DEFAULT_MAX_PARTICIPANTS:
+        parser.error(f"--workers must be in [1, {DEFAULT_MAX_PARTICIPANTS}]")
     worker_ids = [f"worker-{i}" for i in range(args.workers)]
     report = run_diloco_training(
         store_dir=args.store_dir,

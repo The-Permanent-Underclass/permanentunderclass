@@ -25,6 +25,7 @@ from unittest import mock
 import torch
 
 from pu_diloco import aggregator as aggregator_mod
+from pu_diloco import checkpoint as checkpoint_mod
 from pu_diloco import compression as compression_mod
 from pu_diloco.aggregator import (
     ByzantineResilientAggregator,
@@ -60,7 +61,6 @@ from pu_diloco.hash_utils import (
     compute_commit_digest,
     compute_lineage_hash,
 )
-from pu_diloco.layout import StageLayout, StageTensor
 from pu_diloco.model import (
     ModelConfig,
     create_model,
@@ -68,7 +68,7 @@ from pu_diloco.model import (
     iter_eval_batches,
     make_eval_batches,
 )
-from pu_diloco.runner import run_diloco_training
+from pu_diloco.runner import main as run_cli, run_diloco_training
 from pu_diloco.spec import (
     AuditConfigurationError,
     CheckpointIntegrityError,
@@ -79,6 +79,7 @@ from pu_diloco.spec import (
     ExecutionLimits,
     InsufficientQuorumError,
     MalformedDeltaError,
+    MAX_ROUND_SPEC_BYTES,
     ResourceLimitError,
     RoundExpiredError,
     RoundSpec,
@@ -95,6 +96,12 @@ from pu_diloco.worker import (
     run_local_inner_steps,
     sample_deterministic_batch,
 )
+
+
+def setUpModule() -> None:
+    # Pin CPU replay arithmetic and avoid thread-pool overhead for tiny matrices.
+    unittest.addModuleCleanup(torch.set_num_threads, torch.get_num_threads())
+    torch.set_num_threads(1)
 
 
 def _fast_inner_cfg() -> dict:
@@ -286,6 +293,76 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
         ):
             with self.assertRaisesRegex(MalformedDeltaError, "MAX_WIRE_BYTES"):
                 compress_delta({"a": expanded, "b": expanded}, "fp16")
+
+    def test_s2_mutable_preflight_rejects_before_payload_copy(self) -> None:
+        frame = bytearray(2 * 1024 * 1024)
+        for valid_header in (False, True):
+            if valid_header:
+                # Valid header but illegal zero-length tensor name.
+                struct.pack_into(HEADER_FMT, frame, 0, WIRE_MAGIC, WIRE_VERSION, CODEC_FP16,
+                                 0, 1, len(frame) - compression_mod.HEADER_SIZE)
+            for decode in (CompressedDelta.from_wire_bytes, decompress_delta):
+                with self.subTest(header=valid_header, decoder=decode.__name__):
+                    tracemalloc.start()
+                    try:
+                        with self.assertRaises(MalformedDeltaError):
+                            decode(frame)
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                    self.assertLess(peak, 128 * 1024)
+
+        # Even a structurally valid frame must satisfy the pinned decode quota first.
+        encoded = compress_delta({"x": torch.ones(1024 * 1024)})
+        view = memoryview(bytearray(encoded.wire_bytes))
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(MalformedDeltaError, "max_decoded_bytes"):
+                decompress_delta(view, max_decoded_bytes=1024)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 128 * 1024)
+
+    def test_s2_rechecks_immutable_snapshot_after_aliased_write(self) -> None:
+        frame = bytearray(compress_delta({"x": torch.ones(32)}).wire_bytes)
+
+        def corrupt_after_check(raw, **kwargs):
+            info = preflight_delta(raw, **kwargs)
+            if isinstance(raw, memoryview):
+                frame[0] ^= 1
+            return info
+
+        with mock.patch.object(compression_mod, "preflight_delta", side_effect=corrupt_after_check), \
+             mock.patch.object(compression_mod, "blake3_hex", side_effect=AssertionError("early hash")):
+            with self.assertRaisesRegex(MalformedDeltaError, "magic"):
+                CompressedDelta.from_wire_bytes(frame)
+
+    def test_checkpoint_fp32_overflow_never_publishes_or_registers(self) -> None:
+        cfg = ModelConfig(d_model=16, d_ff=32)
+        weights = create_model(cfg, seed=42).parameter_state_dict()
+        overflow = dict(weights)
+        overflow["final_norm.weight"] = torch.full((cfg.d_model,), 1e100, dtype=torch.float64)
+        self.assertTrue(torch.isfinite(overflow["final_norm.weight"]).all())
+        backends = [False, True] if checkpoint_mod._HAS_SAFETENSORS else [False]
+        for use_st in backends:
+            with self.subTest(safetensors=use_st), tempfile.TemporaryDirectory() as td, \
+                 mock.patch.object(checkpoint_mod, "_HAS_SAFETENSORS", use_st), \
+                 mock.patch.object(checkpoint_mod, "_VERIFIED_CHECKPOINT_CONFIGS", {}) as registry:
+                store = CheckpointStore(td)
+                with self.assertRaisesRegex(ValidationError, "non-finite in FP32"):
+                    store.save_genesis(weights=overflow, model_config=cfg, val_loss=5.0)
+                with self.assertRaisesRegex(ValidationError, "non-finite in FP32"):
+                    store.save_checkpoint(
+                        weights=weights, outer_state=overflow, model_config=cfg, val_loss=5.0,
+                        round_id=1, parent_checkpoint_digest=blake3_hex(b"parent"),
+                        lineage_hash=blake3_hex(b"lineage"),
+                    )
+                self.assertEqual(list(store.checkpoints_dir.iterdir()), [])
+                self.assertEqual(registry, {})
+                saved = store.save_genesis(weights=weights, model_config=cfg, val_loss=5.0)
+                self.assertEqual(saved.weights_format, "safetensors" if use_st else "pu-tensors-v1")
+                self.assertEqual(store.load_checkpoint(saved.child_checkpoint_digest).manifest, saved)
 
     def test_s2_malformed_wire_headers_rejected_before_allocation(self) -> None:
         # Truncated header
@@ -5153,20 +5230,22 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
                 admitted.open_round(spec)
                 admitted.abort_round()
 
-    def test_runner_pins_layout_and_continues_after_invalid_opening(self) -> None:
-        layout = StageLayout((
-            StageTensor("table", "weight", (4096, 96), "MXFP4", resident_rows=12),
-            StageTensor("residual", "boundary", (4, 96), "BF16"),
-            StageTensor("cache", "kv", (3, 40), "MXFP8"),
-            StageTensor("state", "recurrent", (2, 32, 32), "FP32"),
-        ), num_experts=128, top_k=32)
+    def test_runner_pins_model_and_continues_after_invalid_opening(self) -> None:
+        cfg = ModelConfig(d_model=32, d_ff=96)
         with tempfile.TemporaryDirectory() as td:
             with mock.patch("pu_diloco.runner.create_model", side_effect=AssertionError("late refusal")):
-                with self.assertRaisesRegex(ResourceLimitError, "max_stage_vram_bytes"):
-                    run_diloco_training(store_dir=td, stage_layout=layout,
-                                        execution_limits=ExecutionLimits(max_stage_vram_bytes=1))
+                with self.assertRaisesRegex(ResourceLimitError, "max_parameter_bytes"):
+                    run_diloco_training(store_dir=td, model_config=cfg,
+                                        execution_limits=ExecutionLimits(max_parameter_bytes=1))
                 with self.assertRaises(DuplicateSubmissionError):
                     run_diloco_training(store_dir=td, worker_ids=("a", "b", "c", "a"))
+                with self.assertRaisesRegex(ValidationError, "UTF-8"):
+                    run_diloco_training(store_dir=td, worker_ids=("a", "b", "🌍" * 65))
+                with self.assertRaisesRegex(ValidationError, "worker IDs"):
+                    run_diloco_training(store_dir=td, worker_ids=tuple(map(str, range(65))))
+                with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as exit_status:
+                    run_cli(["--store-dir", td, "--workers", "1000"])
+                self.assertEqual(exit_status.exception.code, 2)
                 with self.assertRaisesRegex(ValidationError, "round_timeout_ms"):
                     run_diloco_training(store_dir=td, round_timeout_ms=0)
 
@@ -5176,14 +5255,14 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
 
             report = run_diloco_training(
                 store_dir=td, worker_ids=("a", "b", "c", "d"), num_rounds=1,
-                inner_steps_H=2, compression="int8", stage_layout=layout,
+                inner_steps_H=2, compression="int8", model_config=cfg,
                 byzantine_injectors={"d": mismatch},
             )
             result = report.round_results[0]
             self.assertEqual(result.rejected_workers, {"d": "commitment_mismatch"})
             self.assertEqual(result.accepted_workers, ("a", "b", "c"))
             tip = CheckpointStore(td).verify_committed_parent(result.child_checkpoint_digest)
-            self.assertEqual(tip.round_spec.stage_layout, layout)
+            self.assertEqual(tip.round_spec.model_config, cfg.to_dict())
             self.assertEqual(tip.round_spec.lineage_hash(), result.lineage_hash)
 
     def test_journal_write_failure_releases_staging_directory(self) -> None:
@@ -5363,43 +5442,146 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
         with self.assertRaises(ResourceLimitError):
             make_eval_batches(b"a" * 1001, 2, 1, execution_limits=ExecutionLimits(max_activation_bytes=20000))
 
-    def test_stage_manifest_reservations_pin_wide_hybrid_and_mx_geometry(self) -> None:
-        layout = StageLayout((
-            StageTensor("wide_residual", "boundary", (5, 96), "BF16"),
-            StageTensor("recurrent", "recurrent", (6, 12, 12), "FP32"),
-            StageTensor("latent_kv", "kv", (48,), "FP16"),
-            StageTensor("sparse_kv", "kv", (3, 33), "MXFP8"),
-            StageTensor("paged_table", "weight", (100000, 96), "MXFP4", resident_rows=10),
-        ), num_experts=96, top_k=32)
-        reservation = layout.reserve(4, 64)
-        self.assertEqual(reservation.storage_bytes, 100000 * 3 * 17)
-        self.assertEqual(reservation.resident_weight_bytes, 10 * 3 * 17)
-        self.assertEqual(reservation.state_bytes,
-                         4 * 64 * (5 * 96 * 2 + 48 * 2 + 3 * 2 * 33 + 32 * 8) + 4 * 6 * 12 * 12 * 4)
-        for bad_k in (True, 0, 33):
-            with self.assertRaises(ValueError):
-                replace(layout, top_k=bad_k)
-        with self.assertRaises(ValueError):
-            replace(layout.tensors[-1], resident_rows=100001)
+    def test_s2_round_metadata_rejected_before_amplification_or_clone(self) -> None:
+        spec = self._make_spec(blake3_hex(b"parent"), PublicCorpus(), ("a", "b", "c", "d"))
+        self.assertEqual(RoundSpec.from_dict(spec.to_dict()), spec)
+        with self.assertRaises(ValidationError):
+            replace(spec, round_id=2**64)
+        with mock.patch("pu_diloco.spec.json.loads", side_effect=AssertionError("early parse")):
+            with self.assertRaises(ResourceLimitError):
+                RoundSpec.from_canonical_bytes(b" " * (MAX_ROUND_SPEC_BYTES + 1))
+        nested = 0
+        for _ in range(120):
+            nested = {"k": nested}
         with tempfile.TemporaryDirectory() as td:
             store, cfg, corpus, root = self._setup_genesis(td)
-            base = self._make_spec(root, corpus, ("a", "b", "c"))
-            spec = replace(base, stage_layout=layout)
-            self.assertNotEqual(base.lineage_hash(), spec.lineage_hash())
-            self.assertEqual(RoundSpec.from_canonical_bytes(spec.to_canonical_bytes()), spec)
-            self.assertEqual(RoundSpec.from_dict(spec.to_dict()), spec)
-            with self.assertRaises(ValidationError):
-                replace(spec, round_id=2**64)
-            caps = ExecutionLimits(max_stage_storage_bytes=reservation.storage_bytes,
-                                   max_stage_vram_bytes=reservation.active_vram_bytes)
-            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, execution_limits=caps)
+            child_spec = self._make_spec(root, corpus, spec.worker_roster)
+            child = store.save_checkpoint(
+                weights=store.load_checkpoint(root).weights, outer_state={}, model_config=cfg,
+                round_id=1, parent_checkpoint_digest=root, val_loss=5.0,
+                lineage_hash=child_spec.lineage_hash(), round_spec=child_spec,
+            )
+            path = store.checkpoint_path(child.child_checkpoint_digest)
+            for field, key in (("inner_optimizer_config", "x" * 65536),
+                               ("outer_optimizer_config", "min_quorum")):
+                data = child_spec.to_dict()
+                data[field][key] = nested
+                raw = canonical_json_bytes(data)
+                self.assertLess(len(raw), min(MAX_ROUND_SPEC_BYTES, store.max_metadata_bytes))
+                # Pin the malicious file's actual digest so restart reaches schema validation.
+                (path / "round_spec.json").write_bytes(raw)
+                manifest = replace(child, spec_digest=blake3_hex(raw))
+                (path / "manifest.json").write_bytes(canonical_json_bytes(manifest.to_dict()))
+                tracemalloc.start()
+                try:
+                    with self.assertRaises(ValidationError):
+                        RoundSpec.from_canonical_bytes(raw)
+                    with self.assertRaisesRegex(CheckpointIntegrityError, "Invalid persisted RoundSpec"):
+                        store.load_checkpoint(child.child_checkpoint_digest)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 512 * 1024)
+            capped = ByzantineResilientAggregator(store, cfg, max_participants=3)
+            with mock.patch.object(aggregator_mod, "replace", side_effect=AssertionError("early clone")), \
+                 mock.patch.object(RoundSpec, "to_canonical_bytes", side_effect=AssertionError("early encode")):
+                with self.assertRaisesRegex(ValidationError, "max_participants"):
+                    capped.open_round(spec)
+
+    def test_s2_commitment_rejects_retained_metadata_before_occupying_slot(self) -> None:
+        class TaggedInt(int):
+            pass
+
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            spec = self._make_spec(root, corpus, ("a", "b", "c"))
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, max_round_bytes=1024)
             agg.open_round(spec)
-            agg.abort_round()
-            for key in ("max_stage_storage_bytes", "max_stage_vram_bytes"):
-                limits = replace(caps, **{key: getattr(caps, key) - 1})
-                with mock.patch.object(store, "load_checkpoint", side_effect=AssertionError("late refusal")):
-                    with self.assertRaisesRegex(ResourceLimitError, key):
-                        DiLoCoWorker("a", store, corpus, execution_limits=limits).compute_round_update(spec)
+            args = dict(round_id=1, worker_id="a", compressed_delta_digest=blake3_hex(b"delta"), local_loss=4.0)
+            for invalid in (bytearray(2**21), -1, True, 1.0, 2**64, TaggedInt(42)):
+                with self.assertRaisesRegex(ValidationError, "timestamp_ms"):
+                    Commitment.create(**args, timestamp_ms=invalid)
+                forged = Commitment.create(**args)
+                object.__setattr__(forged, "timestamp_ms", invalid)
+                with self.assertRaisesRegex(ValidationError, "timestamp_ms"):
+                    agg.submit_commitment(1, forged)
+                self.assertEqual(agg._active.commitments, {})
+            valid = Commitment.create(**args, timestamp_ms=2**64 - 1)
+            agg.submit_commitment(1, valid)
+            object.__setattr__(valid, "timestamp_ms", 0)
+            self.assertEqual(agg._active.commitments["a"].timestamp_ms, 2**64 - 1)
+
+    def test_s2_coordinator_checks_mutable_schema_before_copy_or_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            spec = self._make_spec(root, corpus, ("a", "b", "c"))
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec)
+            frame = bytearray(compress_delta(store.load_checkpoint(root).weights).wire_bytes)
+            frame[compression_mod.HEADER_SIZE + 2] ^= 1  # change first tensor name
+            agg.submit_commitment(1, Commitment.create(
+                round_id=1, worker_id="a", compressed_delta_digest=blake3_hex(bytes(frame)), local_loss=4.0
+            ))
+            agg.close_commit_window(1)
+            with mock.patch.object(aggregator_mod, "blake3_hex", side_effect=AssertionError("early hash")):
+                tracemalloc.start()
+                try:
+                    with self.assertRaisesRegex(MalformedDeltaError, "parameter_key_mismatch"):
+                        agg.submit_reveal(1, "a", frame)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+            self.assertLess(peak, len(frame) // 2)
+            self.assertEqual(agg._active.retained_reveal_bytes, 0)
+
+    def test_s9_exact_replay_endpoint_preserves_honest_roster_on_restart(self) -> None:
+        roster = tuple("abcde")
+        corpus = PublicCorpus()
+        cfg = ModelConfig(d_model=16, d_ff=32)
+        model = create_model(cfg, seed=42)
+        loss = evaluate_loss(model, corpus.eval_bytes, seq_len=64, batch_size=4)
+        for codec in ("fp16", "int8"):
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as td:
+                store = CheckpointStore(td)
+                genesis = store.save_genesis(weights=model.parameter_state_dict(), model_config=cfg, val_loss=loss)
+                spec = self._make_spec(
+                    genesis.child_checkpoint_digest, corpus, roster, run_id="exact", inner_steps_H=2,
+                    inner_cfg=default_inner_optimizer_config(batch_size=4),
+                    outer_cfg=default_outer_optimizer_config(
+                        compression=codec, audit_sample_count=5, audit_tol=0.0, audit_min_cosine=1.0,
+                    ),
+                )
+                spec = replace(spec, shard_assignment_seed=bytes(32))
+                agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+                agg.open_round(spec)
+                updates = {w: DiLoCoWorker(w, store, corpus).compute_round_update(spec) for w in roster}
+                for update in updates.values():
+                    agg.submit_commitment(1, update.commitment)
+                agg.close_commit_window(1)
+                for wid, update in updates.items():
+                    agg.submit_reveal(1, wid, update.compressed_delta)
+                result = agg.finalize_round(corpus.eval_bytes)
+                self.assertCountEqual(result.audited_workers, roster)
+                self.assertEqual(result.accepted_workers, roster)
+                self.assertEqual(result.rejected_workers, {})
+                restarted = ByzantineResilientAggregator(CheckpointStore(td), cfg, corpus=corpus)
+                self.assertEqual(restarted.evicted_workers_for_run("exact"), {})
+                self.assertEqual(restarted.active_roster_for_run("exact", roster), roster)
+                self.assertEqual(restarted.applied_rounds[(spec.parent_checkpoint_digest, 1)],
+                                 result.child_checkpoint_digest)
+
+                assignment = corpus.derive_worker_assignment(spec, "a")
+                divergent = compress_delta({k: -v for k, v in updates["a"].raw_delta.items()}, codec)
+                for packet, expected in ((updates["a"].compressed_delta, True), (divergent, False)):
+                    audit = audit_worker_update(
+                        spec, store.load_checkpoint(genesis.child_checkpoint_digest), assignment.slice_bytes,
+                        assignment.worker_seed, packet, tol=0.0, min_cosine=1.0,
+                    )
+                    self.assertEqual(audit.passed, expected)
+                    self.assertGreaterEqual(audit.cosine_sim, -1.0)
+                    self.assertLessEqual(audit.cosine_sim, 1.0)
+                    if expected:
+                        self.assertEqual(audit.cosine_sim, 1.0)
 
 
 if __name__ == "__main__":
