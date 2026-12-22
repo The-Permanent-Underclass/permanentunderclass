@@ -16,9 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+mod compatibility;
 mod fleet;
 mod procfs;
 mod report;
+mod transcript;
 
 const PROMPT: [u32; 3] = [17, 83, 152];
 const TOKENS: usize = 8;
@@ -62,6 +65,7 @@ pub struct Measurement {
     recovered: u32,
     tested: u32,
     injected: bool,
+    pub(crate) transcript: Option<Box<transcript::Transcript>>,
 }
 impl Measurement {
     pub fn new(trial: Option<Trial>, prompt: &[u32], model: &Model) -> Fallible<Self> {
@@ -80,6 +84,9 @@ impl Measurement {
             recovered: 0,
             tested: 0,
             injected: false,
+            transcript: trial
+                .filter(|t| *t != Trial::Control)
+                .map(|_| Box::default()),
         })
     }
     pub fn inject(&mut self, stage: u16, pos: u32) -> bool {
@@ -115,7 +122,7 @@ impl Measurement {
     }
     pub fn failed_attempt(&self, local: bool) -> Fallible<()> {
         if self.trial == Some(Trial::Control) {
-            // Already cancelled. A replay is not a new independent observation.
+            // A replay is not a new independent observation.
             writeln!(io::stdout().lock(), "{{\"control_aborted\":true}}")?;
             return Err("control aborted".into());
         }
@@ -124,7 +131,7 @@ impl Measurement {
         }
         Ok(())
     }
-    pub fn reveal(&self, token: u32, logits: &[f32], snapshot: &Snapshot) -> Fallible<()> {
+    pub fn reveal(&mut self, token: u32, logits: &[f32], snapshot: &Snapshot) -> Fallible<()> {
         if self.trial.is_none() {
             writeln!(io::stdout().lock(), "{token}")?;
         } else {
@@ -138,7 +145,11 @@ impl Measurement {
                 .zip(logits)
                 .map(|(x, y)| (x - y).abs())
                 .fold(0f32, f32::max);
-            let event = json!({"token":token,"cursor":cursor,"linf":linf,"injected":self.injected});
+            let replay = self.transcript.as_mut().and_then(|log| {
+                log.commit();
+                log.replay
+            });
+            let event = json!({"token":token,"cursor":cursor,"linf":linf,"injected":self.injected,"replay":replay});
             writeln!(io::stdout().lock(), "{event}")?;
             if cursor == FAULT_AT && self.trial != Some(Trial::Control) {
                 io::stdin().read_exact(&mut [0])?;

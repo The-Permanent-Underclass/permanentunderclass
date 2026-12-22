@@ -264,6 +264,9 @@ impl Driver<'_> {
         self.route
             .reserve_all(&self.pools, journal.snapshot(), limit)?;
         phase.transition(Admitted)?;
+        if let Some(log) = &mut self.audit.measurement.transcript {
+            log.begin();
+        }
         let mut anchors = vec![[0; 32]; self.local.layout.layers.len()];
         let mut tail = None;
         loop {
@@ -306,15 +309,17 @@ impl Driver<'_> {
 
     fn generate(&mut self, journal: &mut CommitJournal) -> Fallible<()> {
         loop {
-            let outcome = self.attempt(journal);
+            let outcome = self.attempt(journal).map_err(|e| self.classify(e));
+            // Mark detection at the failed RPC/verdict. Cancellation belongs
+            // to recovery, and must run even if the observation pipe closes.
+            let observed = outcome.as_ref().err().map(|fault| {
+                self.audit
+                    .measurement
+                    .failed_attempt(matches!(fault, Fault::Local(_)))
+            });
             self.route.cancel_all();
-            let fault = match outcome {
-                Ok(()) => return Ok(()),
-                Err(e) => self.classify(e),
-            };
-            self.audit
-                .measurement
-                .failed_attempt(matches!(fault, Fault::Local(_)))?;
+            observed.transpose()?;
+            let Err(fault) = outcome else { return Ok(()) };
             let failed = match fault {
                 Fault::Peer(id) => id,
                 Fault::Dispute(dispute) => loop {

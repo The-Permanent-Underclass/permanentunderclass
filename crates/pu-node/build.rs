@@ -15,6 +15,23 @@ fn extend(source: &Path, out: &Path, children: &[(&str, &str)]) {
     fs::write(out, text).unwrap();
 }
 
+// Preserve rustc's relative lookup for unmodified children (including nested
+// modules). Never follow symlinks or stage non-Rust files with the launcher.
+fn copy_modules(source: &Path, dest: &Path) {
+    fs::create_dir(dest).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let path = entry.path();
+        let target = dest.join(entry.file_name());
+        if kind.is_dir() {
+            copy_modules(&path, &target);
+        } else if kind.is_file() && path.extension().is_some_and(|s| s == "rs") {
+            fs::copy(path, target).unwrap();
+        }
+    }
+}
+
 // The client fixture's 5 s SOCKS handshake timeout otherwise leaks into
 // io::copy, closing an authenticated tunnel while another sandbox is loading.
 // Keep all handshake checks and deadlines. Only the test target includes this
@@ -36,15 +53,31 @@ fn main() {
     test_proxy(&out);
     let launcher = Path::new("../pu-supervisor/src/launcher");
     let client = Path::new("../pu-client/src");
-    for path in [launcher, client] {
+    let worker = Path::new("../../python/pu_worker");
+    for path in [launcher, client, worker] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    println!("cargo:rustc-check-cfg=cfg(worker_execution)");
+    if worker.join("execution.py").try_exists().unwrap() {
+        println!("cargo:rustc-cfg=worker_execution");
+    }
+    // Cargo reuses OUT_DIR across checkouts. A removed module must not be
+    // satisfied by an earlier build's source.
+    let staged = out.join("launcher");
+    if staged.try_exists().unwrap() {
+        fs::remove_dir_all(&staged).unwrap();
+    }
+    copy_modules(launcher, &staged);
     for (file, child, adapter) in [
         ("mod.rs", "node", "worker"),
         ("plan.rs", "span", "snapshot"),
         ("session.rs", "cuts", "cuts"),
     ] {
-        extend(&launcher.join(file), &out.join(file), &[(child, adapter)]);
+        extend(
+            &launcher.join(file),
+            &staged.join(file),
+            &[(child, adapter)],
+        );
     }
     // Preserve rustc's child-module resolution for the canonical test suites.
     for dir in ["journal", "route"] {
@@ -72,7 +105,7 @@ fn main() {
     fs::write(
         out.join("bindings.rs"),
         r#"
-        #[allow(dead_code)] #[path="mod.rs"] mod pu_supervisor;
+        #[allow(dead_code)] #[path="launcher/mod.rs"] mod pu_supervisor;
         #[path="journal/mod.rs"] mod journal;
         #[allow(dead_code)] #[path="route/mod.rs"] mod route;
     "#,

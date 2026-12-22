@@ -41,6 +41,13 @@ class Routing(torch.overrides.TorchFunctionMode):
 
 
 class Span(worker.Worker):
+    def admit_cut(self, kind, meta, anchor, batch, length, width):
+        # Execution-aware workers check headers before reading tensor bytes.
+        # The span itself never reserves KV; only the addressed row does.
+        row = self.rows.get(meta.stage_id)
+        return row is not None and super(Span, row).admit_cut(
+            kind, meta, anchor, batch, length, width)
+
     def dispatch(self, version, op, request):
         # Local Opcode::Hello is distinct from the LoadStage commitment echo.
         if op == 1:
@@ -54,6 +61,7 @@ class Span(worker.Worker):
                 self.rows = {}
                 for i, layer in enumerate(self.stage.layers, self.stage.start):
                     row = copy.copy(self)
+                    row.rows = {}
                     row.stage = copy.copy(self.stage)
                     row.stage.layers = [layer]
                     row.stage.id = row.stage.start = i
@@ -77,4 +85,14 @@ class Span(worker.Worker):
 
 
 worker.Worker = Span
-worker.serve(root)
+if hasattr(worker, 'parse_execution'):
+    execution = worker.parse_execution(sys.argv[3:], sandboxed=True)
+    if execution.device != 'cpu' or execution.dtype != 'fp32':
+        raise ValueError('ERR_EXECUTION')
+    worker.serve(root, execution)
+else:
+    # Legacy CPU-only launcher has no execution arguments. Never ignore an
+    # explicit policy or retry with a different profile after an error.
+    if sys.argv[3:]:
+        raise ValueError('ERR_EXECUTION')
+    worker.serve(root)

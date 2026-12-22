@@ -6,6 +6,7 @@ struct Delivery {
     token: u32,
     linf: f64,
     injected: bool,
+    replay: Option<transcript::Replay>,
 }
 
 #[derive(Deserialize)]
@@ -18,6 +19,7 @@ struct Observation {
 pub(super) struct Sample {
     trial: Trial,
     pub tokens: Vec<u32>,
+    pub classes: Vec<String>,
     elapsed: Vec<Duration>,
     pub detection: Option<Duration>,
     pub recovery: Option<Duration>,
@@ -36,6 +38,7 @@ impl Sample {
         Self {
             trial,
             tokens: vec![],
+            classes: vec![],
             elapsed: vec![],
             detection: None,
             recovery: None,
@@ -48,6 +51,19 @@ impl Sample {
             probes: vec![],
             tested: 0,
             inverted: 0,
+        }
+    }
+    pub fn check_replay(&self, generation: u32, layers: usize) -> Fallible<()> {
+        match (self.trial, self.last.replay) {
+            (Trial::Control, None) => Ok(()),
+            (Trial::HardCrash | Trial::SilentOutage | Trial::Corruption, Some(r))
+                if r.generation == generation
+                    && r.rows == PROMPT.len() + FAULT_AT
+                    && r.rows.checked_mul(layers) == Some(r.layer_outputs) =>
+            {
+                Ok(())
+            }
+            _ => Err("replay".into()),
         }
     }
     pub fn observe(&mut self, event: Value) -> Fallible<()> {
@@ -140,6 +156,17 @@ fn cell(samples: &[Sample], trial: Trial, reference: &Reference) -> Fallible<Val
         }) {
             return Err("fault".into());
         }
+        let replays: Vec<_> = rows.iter().filter_map(|s| s.last.replay).collect();
+        if replays.len() != n {
+            return Err("replay".into());
+        }
+        cell["replay"] = json!({
+            "n": replays.len(),
+            "committed_rows": replays.iter().map(|r| r.rows).sum::<usize>(),
+            "exact_layer_outputs": replays.iter().map(|r| r.layer_outputs).sum::<usize>(),
+            "comparison": "BLAKE3 of ordered verified layer tensors",
+            "anchor_scope": "position_only"
+        });
         cell["matches_control"] = json!(rows
             .iter()
             .zip(controls)
@@ -242,10 +269,18 @@ pub(super) fn write(
         .flat_map(|s| s.tokens.iter().zip(&reference.tokens))
         .filter(|(x, y)| x == y)
         .count();
+    let classes = &controls[0].classes;
+    if samples.iter().any(|s| &s.classes != classes) {
+        return Err("ARITH_CLASS_MISMATCH".into());
+    }
     let manifest = root.join("store/manifest.json");
     let config = root.join("store/config.json");
     let report = json!({
         "evidence_tag":"MEASURED", "transport":"private C-Tor v3",
+        "execution":{
+            "backend":"cpu-fp32", "stage_arith_class_ids":classes,
+            "worker_sources_blake3":crate::worker::source_id().to_hex().as_str()
+        },
         "separate_client_tor":args.live_tor, "n":controls.len()-aborted,
         "requested_trials":args.trials,"control_aborts":aborted,"complete":aborted == 0,
         "roles":{

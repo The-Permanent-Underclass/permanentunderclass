@@ -34,22 +34,45 @@ pub(crate) struct Assignment {
     _dir: TempDir,
 }
 
+// Closed, compile-time import set for both the boundary and the sandbox.
+// Neither a shard path nor an installed pu_worker can supply a missing module.
+const PACKAGE: &[(&str, &str)] = &[
+    ("__init__.py", ""),
+    ("cpu.py", include_str!("../python/cpu.py")),
+    (
+        "worker.py",
+        include_str!("../../../python/pu_worker/worker.py"),
+    ),
+    (
+        "model.py",
+        include_str!("../../../python/pu_worker/model.py"),
+    ),
+    ("wire.py", include_str!("../../../python/pu_worker/wire.py")),
+    #[cfg(worker_execution)]
+    (
+        "execution.py",
+        include_str!("../../../python/pu_worker/execution.py"),
+    ),
+];
+const ENTRY: &str = include_str!("../python/worker.py");
+
+pub(crate) fn source_id() -> blake3::Hash {
+    static ID: std::sync::OnceLock<blake3::Hash> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let mut hash = blake3::Hasher::new_derive_key("pu-node CPU worker sources v1");
+        hash.update(blake3::hash(ENTRY.as_bytes()).as_bytes());
+        for (name, source) in PACKAGE {
+            hash.update(name.as_bytes())
+                .update(blake3::hash(source.as_bytes()).as_bytes());
+        }
+        hash.finalize()
+    })
+}
+
 pub(crate) fn package(dir: &Path) -> Fallible<PathBuf> {
     let pkg = dir.join("pu_worker");
     fs::create_dir(&pkg)?;
-    for (file, source) in [
-        ("__init__.py", ""),
-        ("cpu.py", include_str!("../python/cpu.py")),
-        (
-            "worker.py",
-            include_str!("../../../python/pu_worker/worker.py"),
-        ),
-        (
-            "model.py",
-            include_str!("../../../python/pu_worker/model.py"),
-        ),
-        ("wire.py", include_str!("../../../python/pu_worker/wire.py")),
-    ] {
+    for (file, source) in PACKAGE {
         fs::write(pkg.join(file), source)?;
     }
     Ok(pkg)
@@ -96,7 +119,7 @@ impl Assignment {
         let code = dir.path().join("runtime");
         fs::create_dir(&code)?;
         package(&code)?;
-        fs::write(code.join("worker.py"), include_str!("../python/worker.py"))?;
+        fs::write(code.join("worker.py"), ENTRY)?;
         // Resolve only the trusted local interpreter and venv. No worker code
         // or weight loading executes outside pu-sandbox.
         let python = Command::new(interpreter)

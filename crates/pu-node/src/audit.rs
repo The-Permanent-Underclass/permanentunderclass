@@ -287,6 +287,9 @@ impl Audit {
                                     audit: copy_boundary(right.cut),
                                 })));
                             }
+                            if let Some(log) = &mut self.measurement.transcript {
+                                log.verified(left.meta, left.cut)?;
+                            }
                             anchors[i] = left.cut.kv_anchor;
                             if i == last {
                                 let mut boundary = copy_boundary(left.cut);
@@ -301,6 +304,15 @@ impl Audit {
                 }
                 output.ok_or(Fault::Local(ClientError::InvalidPlan))
             })?;
+        }
+        if target.is_some() {
+            if let Some(log) = &mut self.measurement.transcript {
+                log.compare(
+                    state.generation,
+                    state.committed_prefix.len(),
+                    anchors.len(),
+                )?;
+            }
         }
         Ok(input)
     }

@@ -35,8 +35,11 @@ impl CpuProfile {
     pub fn class_id(self, class: ArithmeticClass) -> String {
         // pu-verify has a 32-bit flags field. Pin the entire worker fingerprint
         // at admission, not just the selector used by the in-process verifier.
-        let mut h = blake3::Hasher::new_derive_key("pu-node CPU arithmetic class v1");
-        h.update(&class.class_id()).update(&self.0);
+        // Distinct decoder implementations can pass the same ATen probes.
+        let mut h = blake3::Hasher::new_derive_key("pu-node CPU arithmetic class v2");
+        h.update(&class.class_id())
+            .update(&self.0)
+            .update(worker::source_id().as_bytes());
         h.finalize().to_hex().to_string()
     }
 }

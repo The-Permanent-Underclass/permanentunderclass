@@ -324,7 +324,7 @@ impl<'a> Fleet<'a> {
         // the killed watcher. Include all live children, not just the victim.
         for host in &mut self.hosts {
             if host.process.0.try_wait()?.is_none() {
-                pids.extend(procfs::children(&host.process.0)?);
+                pids.extend(procfs::children(&host.process.0).map_err(|_| "worker scan")?);
             }
         }
         pids.sort_unstable_by_key(|pid| pid.as_raw_nonzero());
@@ -359,6 +359,15 @@ impl<'a> Fleet<'a> {
             || state.generation as usize != expected_bans.len()
         {
             return Err("journal".into());
+        }
+        sample.check_replay(state.generation, state.kv_anchors.len())?;
+        // Admission checks the same class for the primary, checker and every
+        // standby in each span. Retain only public class IDs, never peer IDs.
+        for host in &self.hosts[..STAGES.len()] {
+            let class = host.descriptor["arith_class_id"]
+                .as_str()
+                .ok_or("profile")?;
+            sample.classes.push(class.to_owned());
         }
         drop(log);
         fs::remove_file(journal)?;
