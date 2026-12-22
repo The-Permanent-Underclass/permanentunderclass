@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -1285,24 +1286,32 @@ class CheckpointStore:
             finally:
                 os.close(ckpts_fd)
 
-            if target_exists:
-                existing = self.load_checkpoint(manifest.child_checkpoint_digest)
-                if existing.manifest != manifest:
-                    raise CheckpointIntegrityError(
-                        f"Conflicting checkpoint metadata for existing digest "
-                        f"{manifest.child_checkpoint_digest}: "
-                        f"existing(round_id={existing.manifest.round_id}, "
-                        f"parent={existing.manifest.parent_checkpoint_digest}, "
-                        f"lineage={existing.manifest.lineage_hash}) != "
-                        f"new(round_id={manifest.round_id}, "
-                        f"parent={manifest.parent_checkpoint_digest}, "
-                        f"lineage={manifest.lineage_hash})"
-                    )
-                safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)
-                return False
-            os.rename(validated_tmp, target_dir)
-            _fsync_dir(self.checkpoints_dir)
-            return True
+            if not target_exists:
+                try:
+                    os.rename(validated_tmp, target_dir)
+                except OSError as exc:
+                    # Another starter can publish the same genesis between stat
+                    # and rename. Verify its contents just like any existing target.
+                    if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                        raise
+                else:
+                    _fsync_dir(self.checkpoints_dir)
+                    return True
+
+            existing = self.load_checkpoint(manifest.child_checkpoint_digest)
+            if existing.manifest != manifest:
+                raise CheckpointIntegrityError(
+                    f"Conflicting checkpoint metadata for existing digest "
+                    f"{manifest.child_checkpoint_digest}: "
+                    f"existing(round_id={existing.manifest.round_id}, "
+                    f"parent={existing.manifest.parent_checkpoint_digest}, "
+                    f"lineage={existing.manifest.lineage_hash}) != "
+                    f"new(round_id={manifest.round_id}, "
+                    f"parent={manifest.parent_checkpoint_digest}, "
+                    f"lineage={manifest.lineage_hash})"
+                )
+            safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)
+            return False
         except Exception:
             try:
                 safe_rmtree_direct_child(self.checkpoints_dir, validated_tmp.name)

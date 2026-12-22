@@ -7,7 +7,7 @@ import math
 import os
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from typing import Any
@@ -382,25 +382,36 @@ class TransformerBlock(nn.Module):
 class TinyCausalLM(nn.Module):
     """Byte-level causal Transformer LM with RoPE, RMSNorm, and SwiGLU blocks."""
 
-    def __init__(self, config: ModelConfig | None = None) -> None:
+    def __init__(
+        self, config: ModelConfig | None = None, *, generator: torch.Generator | None = None
+    ) -> None:
         super().__init__()
         self.config = config or ModelConfig()
-        self.token_emb = nn.Embedding(self.config.vocab_size, self.config.d_model, dtype=torch.float32)
-        self.blocks = nn.ModuleList(
-            [TransformerBlock(self.config) for _ in range(self.config.n_layers)]
-        )
-        self.final_norm = RMSNorm(self.config.d_model, eps=self.config.rms_norm_eps)
-        self.lm_head = nn.Linear(
-            self.config.d_model, self.config.vocab_size, bias=False, dtype=torch.float32
-        )
-        self._init_weights()
+        # Embedding and Linear constructors cannot take a generator. Build only
+        # their metadata for seeded starts so they never advance the shared RNG.
+        with torch.device("meta") if generator is not None else nullcontext():
+            self.token_emb = nn.Embedding(self.config.vocab_size, self.config.d_model, dtype=torch.float32)
+            self.blocks = nn.ModuleList(
+                [TransformerBlock(self.config) for _ in range(self.config.n_layers)]
+            )
+            self.final_norm = RMSNorm(self.config.d_model, eps=self.config.rms_norm_eps)
+            self.lm_head = nn.Linear(
+                self.config.d_model, self.config.vocab_size, bias=False, dtype=torch.float32
+            )
+        if generator is not None:
+            self.to_empty(device=generator.device)
+            # Preserve the original serial seed -> genesis mapping. The default
+            # constructor draws preceded the LM's normal initialization in v1.
+            nn.init.normal_(self.token_emb.weight, generator=generator)
+            for module in self.modules():
+                if isinstance(module, nn.Linear):
+                    nn.init.kaiming_uniform_(module.weight, a=math.sqrt(5), generator=generator)
+        self._init_weights(generator)
 
-    def _init_weights(self) -> None:
+    def _init_weights(self, generator: torch.Generator | None) -> None:
         for module in self.modules():
-            if isinstance(module, nn.Linear):
-                nn.init.normal_(module.weight, mean=0.0, std=0.02)
-            elif isinstance(module, nn.Embedding):
-                nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if isinstance(module, (nn.Linear, nn.Embedding)):
+                nn.init.normal_(module.weight, mean=0.0, std=0.02, generator=generator)
             elif isinstance(module, RMSNorm):
                 nn.init.ones_(module.weight)
 
@@ -462,11 +473,8 @@ def create_model(
     """Deterministically instantiate TinyCausalLM from ``seed`` after enforcing local limits."""
     cfg = config or ModelConfig()
     cfg.validate_limits(limits=execution_limits)
-    # Preserve global RNG state by using fork_rng
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
-        model = TinyCausalLM(cfg)
-    return model.to(device)
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    return TinyCausalLM(cfg, generator=generator).to(device)
 
 
 def load_parameter_state(

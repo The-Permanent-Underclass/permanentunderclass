@@ -400,6 +400,50 @@ class TestCompressionAndCheckpoints(unittest.TestCase):
         with self.assertRaises(MalformedDeltaError):
             decompress_delta(valid.wire_bytes + b"\x00")
 
+    def test_concurrent_genesis_publication_verifies_the_rename_winner(self) -> None:
+        cfg = _fast_model_cfg()
+        weights = create_model(cfg, seed=42).parameter_state_dict()
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            # Force both publishers past the absent-target check before either rename.
+            ready = threading.Barrier(2, timeout=15)
+            rename = os.rename
+
+            def race_rename(src, dst):
+                ready.wait()
+                return rename(src, dst)
+
+            with mock.patch.object(checkpoint_mod.os, "rename", race_rename):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [
+                        pool.submit(store.save_genesis, weights=weights, model_config=cfg, val_loss=5.0)
+                        for _ in range(2)
+                    ]
+                    first, second = (future.result() for future in futures)
+            self.assertEqual(first, second)
+            self.assertEqual(store.load_checkpoint(first.child_checkpoint_digest).manifest, first)
+            self.assertEqual(
+                list(store.checkpoints_dir.iterdir()), [store.checkpoint_path(first.child_checkpoint_digest)]
+            )
+
+    def test_genesis_rename_collision_rejects_invalid_winner(self) -> None:
+        cfg = _fast_model_cfg()
+        weights = create_model(cfg, seed=42).parameter_state_dict()
+        rename = os.rename
+
+        def corrupt_winner(src, dst):
+            dst.mkdir()
+            (dst / "manifest.json").write_bytes(b"{}")
+            return rename(src, dst)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = CheckpointStore(td)
+            with mock.patch.object(checkpoint_mod.os, "rename", corrupt_winner):
+                with self.assertRaises(CheckpointIntegrityError):
+                    store.save_genesis(weights=weights, model_config=cfg, val_loss=5.0)
+            self.assertEqual(store.read_committed_ledger(), {})
+            self.assertEqual(list(store.checkpoints_dir.glob(".tmp-*")), [])
+
     def test_checkpoint_integrity_rejects_one_bit_flip_and_path_traversal(self) -> None:
         cfg = _fast_model_cfg()
         model = create_model(cfg, seed=11)
@@ -535,6 +579,57 @@ class TestDiLoCoConvergenceAndByzantineDefenses(unittest.TestCase):
                 inner_optimizer_config=inner_cfg,
             )
             self.assertEqual(r_a.checkpoint_chain, r_b.checkpoint_chain)
+
+    def test_seeded_model_is_independent_of_interleaved_cpu_draws(self) -> None:
+        cfg = ModelConfig(d_model=24, n_heads=3, n_layers=3, d_ff=53)
+        before = torch.get_rng_state()
+        self.addCleanup(torch.set_rng_state, before)
+        expected = create_model(cfg, seed=37).parameter_state_dict()
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+        # Interleave unrelated default-generator draws with real weight initialization.
+        normal = torch.nn.init.normal_
+        reference = torch.Generator(device="cpu").set_state(before)
+
+        def noisy_normal(*args, **kwargs):
+            torch.rand(17, device="cpu", generator=reference)
+            torch.rand(17, device="cpu")
+            return normal(*args, **kwargs)
+
+        with mock.patch.object(torch.nn.init, "normal_", noisy_normal):
+            actual = create_model(cfg, seed=37).parameter_state_dict()
+        self.assertFalse(torch.equal(before, torch.get_rng_state()))
+        self.assertTrue(torch.equal(reference.get_state(), torch.get_rng_state()))
+        for name, weight in expected.items():
+            self.assertTrue(torch.equal(weight, actual[name]), name)
+        other = create_model(cfg, seed=38).parameter_state_dict()
+        self.assertFalse(torch.equal(expected["token_emb.weight"], other["token_emb.weight"]))
+
+    def test_s9_concurrent_seeded_starts_match_serial_lineage(self) -> None:
+        with tempfile.TemporaryDirectory() as serial, tempfile.TemporaryDirectory() as shared:
+            options = dict(run_id="same", model_seed=42, inner_steps_H=8, num_rounds=1)
+            control = run_diloco_training(store_dir=serial, **options)
+            genesis, child = control.checkpoint_chain
+            start = threading.Barrier(2, timeout=15)
+
+            def train():
+                start.wait()
+                return run_diloco_training(store_dir=shared, **options)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                launches = [pool.submit(train) for _ in range(2)]
+            winners = [launch.result() for launch in launches if launch.exception() is None]
+            failures = [launch.exception() for launch in launches if launch.exception() is not None]
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIsInstance(failures[0], DuplicateRoundError)
+            self.assertEqual(len(winners), 1)
+            winner = winners[0]
+            self.assertEqual(winner.checkpoint_chain, (genesis, child))
+
+            reopened = CheckpointStore(shared)
+            self.assertCountEqual((p.name for p in reopened.checkpoints_dir.iterdir()), [genesis, child])
+            self.assertEqual(reopened.read_committed_ledger(), {(genesis, 1): child})
+            self.assertTrue(reopened.verify_lineage_chain(winner.checkpoint_chain, winner.round_specs))
 
     def test_s9_100x_poisoned_gradient_and_negated_gradient_filtered(self) -> None:
         cfg = _fast_model_cfg()
