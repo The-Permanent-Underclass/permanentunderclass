@@ -40,11 +40,13 @@ from pu_diloco.checkpoint import (
     _O_NOFOLLOW,
     _fsync_dir,
     _open_store_dir_fd,
-    lookup_verified_checkpoint_config,
+    compute_checkpoint_digest,
+    get_verified_checkpoint_entry,
     parse_applied_rounds_ledger,
     read_store_file_bounded,
     safe_rmtree_direct_child,
     safe_unlink_direct_child,
+    serialize_tensors,
 )
 from pu_diloco.compression import (
     HEADER_SIZE,
@@ -161,7 +163,11 @@ def _resolve_verified_audit_model_config(
     *,
     limits: ExecutionLimits | None = None,
 ) -> tuple[dict[str, torch.Tensor], ModelConfig]:
-    """Resolve verified parent ModelConfig without guessing; raise AuditConfigurationError if absent."""
+    """Verify parent binding to ``round_spec.parent_checkpoint_digest`` and resolve ``ModelConfig``.
+
+    Never certifies a replay against an unregistered digest, a mismatched parent checkpoint,
+    or in-memory modified parent tensor bytes.
+    """
     candidates: list[tuple[str, ModelConfig]] = []
     if explicit_config is not None:
         if not isinstance(explicit_config, ModelConfig):
@@ -176,36 +182,149 @@ def _resolve_verified_audit_model_config(
         candidates.append(("round_spec.model_config", spec_cfg))
 
     if isinstance(parent_state, CheckpointRecord):
+        manifest = parent_state.manifest
+        if parent_state.digest != round_spec.parent_checkpoint_digest:
+            raise CheckpointIntegrityError(
+                f"parent_state checkpoint digest {parent_state.digest} does not match "
+                f"round_spec.parent_checkpoint_digest {round_spec.parent_checkpoint_digest}"
+            )
         weights: dict[str, torch.Tensor] = parent_state.weights
         try:
-            ckpt_cfg = ModelConfig.from_dict(parent_state.manifest.model_config)
+            ckpt_cfg = ModelConfig.from_dict(manifest.model_config)
         except (TypeError, ValueError, ValidationError) as exc:
             raise AuditConfigurationError(
                 f"Invalid CheckpointRecord manifest model_config: {exc}"
             ) from exc
         candidates.append(("parent_state.manifest.model_config", ckpt_cfg))
-    elif isinstance(parent_state, dict):
-        weights = parent_state
-        if isinstance(parent_state, ModelStateDict):
-            candidates.append(("parent_state.model_config", parent_state.model_config))
-    else:
+
+        base_source, resolved_cfg = candidates[0]
+        for source, cfg in candidates[1:]:
+            if cfg != resolved_cfg:
+                raise AuditConfigurationError(
+                    f"Conflicting parent ModelConfig between {base_source} ({resolved_cfg}) "
+                    f"and {source} ({cfg})"
+                )
+
+        # Enforce local caps and exact tensor schema BEFORE re-serializing/hashing (INV-7)
+        resolved_cfg.validate_parameter_state(
+            weights,
+            label="parent_state.weights",
+            allow_empty=False,
+            require_finite=False,
+            error_cls=AuditConfigurationError,
+            limits=limits,
+        )
+        resolved_cfg.validate_parameter_state(
+            parent_state.outer_state,
+            label="parent_state.outer_state",
+            allow_empty=(manifest.outer_state_format == "empty"),
+            require_finite=False,
+            error_cls=AuditConfigurationError,
+            limits=limits,
+        )
+
+        try:
+            w_bytes, _ = serialize_tensors(
+                weights, use_safetensors=(manifest.weights_format == "safetensors")
+            )
+        except Exception as exc:
+            raise CheckpointIntegrityError(
+                f"Failed to serialize parent_state weights for digest verification: {exc}"
+            ) from exc
+        if blake3_hex(w_bytes) != manifest.weights_digest:
+            raise CheckpointIntegrityError(
+                f"parent_state weights digest mismatch against manifest.weights_digest "
+                f"for checkpoint {manifest.child_checkpoint_digest}"
+            )
+
+        if manifest.outer_state_format == "empty":
+            if parent_state.outer_state:
+                raise CheckpointIntegrityError(
+                    "parent_state.outer_state must be empty when manifest.outer_state_format == 'empty'"
+                )
+            o_bytes = b""
+        else:
+            try:
+                o_bytes, _ = serialize_tensors(
+                    parent_state.outer_state,
+                    use_safetensors=(manifest.outer_state_format == "safetensors"),
+                )
+            except Exception as exc:
+                raise CheckpointIntegrityError(
+                    f"Failed to serialize parent_state outer_state for digest verification: {exc}"
+                ) from exc
+        if blake3_hex(o_bytes) != manifest.outer_state_digest:
+            raise CheckpointIntegrityError(
+                f"parent_state outer_state digest mismatch against manifest.outer_state_digest "
+                f"for checkpoint {manifest.child_checkpoint_digest}"
+            )
+
+        recomputed_digest = compute_checkpoint_digest(
+            w_bytes,
+            o_bytes,
+            resolved_cfg,
+            round_id=manifest.round_id,
+            parent_checkpoint_digest=manifest.parent_checkpoint_digest,
+            lineage_hash=manifest.lineage_hash,
+            val_loss=manifest.val_loss,
+            parent_val_loss=manifest.parent_val_loss,
+            eval_shard_digest=manifest.eval_shard_digest,
+            eval_seq_len=manifest.eval_seq_len,
+            eval_batch_size=manifest.eval_batch_size,
+        )
+        if recomputed_digest != round_spec.parent_checkpoint_digest:
+            raise CheckpointIntegrityError(
+                f"Recomputed parent checkpoint digest {recomputed_digest} does not match "
+                f"round_spec.parent_checkpoint_digest {round_spec.parent_checkpoint_digest}"
+            )
+
+        resolved_cfg.validate_parameter_state(
+            weights,
+            label="parent_state.weights",
+            allow_empty=False,
+            require_finite=True,
+            error_cls=CheckpointIntegrityError,
+            limits=limits,
+        )
+        return weights, resolved_cfg
+
+    if not isinstance(parent_state, dict):
         raise AuditConfigurationError(
             "parent_state must be a parameter state dict or CheckpointRecord"
         )
 
-    if not candidates:
-        verified_cfg = lookup_verified_checkpoint_config(
-            round_spec.parent_checkpoint_digest, weights
-        )
-        if verified_cfg is not None:
-            candidates.append(("verified_checkpoint_registry", verified_cfg))
+    weights = parent_state
+    if isinstance(parent_state, ModelStateDict):
+        candidates.append(("parent_state.model_config", parent_state.model_config))
 
-    if not candidates:
-        raise AuditConfigurationError(
-            "Verified parent ModelConfig is unavailable for deterministic replay audit; "
-            "pass model_config=..., pin RoundSpec.model_config, or pass parent weights from "
-            "TinyCausalLM.parameter_state_dict() / CheckpointStore.load_checkpoint()"
+    # Validate consistency and schema against any caller-provided config candidates up front
+    if candidates:
+        base_source, cand_cfg = candidates[0]
+        for source, cfg in candidates[1:]:
+            if cfg != cand_cfg:
+                raise AuditConfigurationError(
+                    f"Conflicting parent ModelConfig between {base_source} ({cand_cfg}) "
+                    f"and {source} ({cfg})"
+                )
+        cand_cfg.validate_parameter_state(
+            weights,
+            label="parent_state",
+            allow_empty=False,
+            require_finite=False,
+            error_cls=AuditConfigurationError,
+            limits=limits,
         )
+
+    # Unconditionally bind dict parent_state to the verified checkpoint digest entry
+    reg_entry = get_verified_checkpoint_entry(round_spec.parent_checkpoint_digest)
+    if reg_entry is None:
+        raise AuditConfigurationError(
+            f"Parent checkpoint {round_spec.parent_checkpoint_digest} is not verified/registered "
+            "for deterministic replay audit; pass a verified CheckpointRecord or load/save the "
+            "parent checkpoint via CheckpointStore"
+        )
+    reg_weights_digest, reg_weights_format, reg_cfg = reg_entry
+    candidates.append(("verified_checkpoint_registry", reg_cfg))
 
     base_source, resolved_cfg = candidates[0]
     for source, cfg in candidates[1:]:
@@ -215,28 +334,35 @@ def _resolve_verified_audit_model_config(
                 f"and {source} ({cfg})"
             )
 
-    # Enforce local architecture & total parameter-byte caps BEFORE expanding shape table (INV-7)
-    resolved_cfg.validate_limits(limits=limits)
-    expected_shapes = resolved_cfg.expected_parameter_shapes(limits=limits)
-    if set(weights.keys()) != set(expected_shapes.keys()):
-        missing = sorted(set(expected_shapes.keys()) - set(weights.keys()))
-        extra = sorted(set(weights.keys()) - set(expected_shapes.keys()))
-        raise AuditConfigurationError(
-            f"parent_state parameter keys do not match resolved ModelConfig: "
-            f"missing={missing}, extra={extra}"
+    resolved_cfg.validate_parameter_state(
+        weights,
+        label="parent_state",
+        allow_empty=False,
+        require_finite=False,
+        error_cls=AuditConfigurationError,
+        limits=limits,
+    )
+    try:
+        w_bytes, _ = serialize_tensors(
+            weights, use_safetensors=(reg_weights_format == "safetensors")
         )
-    for name, exp_shape in expected_shapes.items():
-        tensor = weights[name]
-        if not isinstance(tensor, torch.Tensor):
-            raise AuditConfigurationError(
-                f"parent_state entry {name!r} must be a torch.Tensor, got {type(tensor).__name__}"
-            )
-        actual_shape = tuple(int(d) for d in tensor.shape)
-        if actual_shape != exp_shape:
-            raise AuditConfigurationError(
-                f"parent_state shape mismatch for {name!r}: expected {exp_shape}, got {actual_shape}"
-            )
-
+    except Exception as exc:
+        raise CheckpointIntegrityError(
+            f"Failed to serialize parent_state weights for digest verification: {exc}"
+        ) from exc
+    if blake3_hex(w_bytes) != reg_weights_digest:
+        raise CheckpointIntegrityError(
+            f"parent_state weights digest does not match verified parent checkpoint "
+            f"{round_spec.parent_checkpoint_digest}"
+        )
+    resolved_cfg.validate_parameter_state(
+        weights,
+        label="parent_state",
+        allow_empty=False,
+        require_finite=True,
+        error_cls=CheckpointIntegrityError,
+        limits=limits,
+    )
     return weights, resolved_cfg
 
 
@@ -955,23 +1081,28 @@ class ByzantineResilientAggregator:
                     )
                 evicted_for_run = self._read_evictions_locked().get(pinned_spec.run_id, {})
 
-            evicted_in_roster = sorted(wid for wid in pinned_spec.worker_roster if wid in evicted_for_run)
-            if evicted_in_roster:
-                eligible_count = len(pinned_spec.worker_roster) - len(evicted_in_roster)
-                if eligible_count < min_quorum:
-                    raise InsufficientQuorumError(
-                        f"Run {pinned_spec.run_id!r} lost quorum: only {eligible_count} non-evicted "
-                        f"workers remain (< min_quorum={min_quorum}); evicted={evicted_in_roster}"
+                evicted_in_roster = sorted(
+                    wid for wid in pinned_spec.worker_roster if wid in evicted_for_run
+                )
+                if evicted_in_roster:
+                    eligible_count = len(pinned_spec.worker_roster) - len(evicted_in_roster)
+                    if eligible_count < min_quorum:
+                        raise InsufficientQuorumError(
+                            f"Run {pinned_spec.run_id!r} lost quorum: only {eligible_count} non-evicted "
+                            f"workers remain (< min_quorum={min_quorum}); evicted={evicted_in_roster}"
+                        )
+                    raise ValidationError(
+                        f"Pinned worker_roster for run {pinned_spec.run_id!r} contains evicted "
+                        f"worker(s): {evicted_in_roster}"
                     )
-                raise ValidationError(
-                    f"Pinned worker_roster for run {pinned_spec.run_id!r} contains evicted "
-                    f"worker(s): {evicted_in_roster}"
+
+                # Enforce committed parent ancestry (verified genesis OR durably committed in ledger + edge)
+                parent_ckpt = self.checkpoint_store.verify_committed_parent(
+                    pinned_spec.parent_checkpoint_digest,
+                    committed_ledger=ledger,
+                    execution_limits=self.execution_limits,
                 )
 
-            parent_ckpt = self.checkpoint_store.load_checkpoint(
-                pinned_spec.parent_checkpoint_digest,
-                execution_limits=self.execution_limits,
-            )
             parent_model_cfg = ModelConfig.from_dict(parent_ckpt.manifest.model_config)
             if parent_model_cfg != self.model_config:
                 raise ValidationError(
@@ -1436,6 +1567,22 @@ class ByzantineResilientAggregator:
                     f"round_id={spec.round_id})"
                 )
 
+            # Re-verify committed parent ancestry under the final publication lock BEFORE staging/writing
+            verified_parent = self.checkpoint_store.verify_committed_parent(
+                spec.parent_checkpoint_digest,
+                committed_ledger=ledger,
+                execution_limits=self.execution_limits,
+            )
+            if ModelConfig.from_dict(verified_parent.manifest.model_config) != self.model_config:
+                raise CheckpointIntegrityError(
+                    f"Parent checkpoint {spec.parent_checkpoint_digest} model_config changed before commit"
+                )
+            if spec.round_id <= verified_parent.manifest.round_id:
+                raise CheckpointIntegrityError(
+                    f"round_id ({spec.round_id}) <= parent checkpoint round_id "
+                    f"({verified_parent.manifest.round_id})"
+                )
+
             # Re-check run evictions under the final store lock before publishing any child.
             current_evicted = self._read_evictions_locked().get(spec.run_id, {})
             stale_evicted = {
@@ -1645,6 +1792,11 @@ class ByzantineResilientAggregator:
                     raise DuplicateRoundError(
                         f"Round ({spec.parent_checkpoint_digest[:12]}..., round_id={spec.round_id}) already applied"
                     )
+                self.checkpoint_store.verify_committed_parent(
+                    spec.parent_checkpoint_digest,
+                    committed_ledger=ledger,
+                    execution_limits=self.execution_limits,
+                )
                 persisted_evicted = self._read_evictions_locked().get(spec.run_id, {})
 
             # Validate train/eval disjointness for the round's configured seq_len before auditing or gating
@@ -1791,7 +1943,7 @@ class ByzantineResilientAggregator:
                         assignment = audit_corpus.derive_worker_assignment(spec, wid)
                         audit_res = audit_worker_update(
                             spec,
-                            parent_weights,
+                            active.parent_ckpt,
                             assignment.slice_bytes,
                             assignment.worker_seed,
                             reveals_snap[wid],

@@ -299,7 +299,8 @@ def estimate_peak_activation_bytes(
     _require_strict_int(dtype_bytes, "dtype_bytes", min_value=1)
 
     tokens = batch_size * seq_len
-    index_bytes = 4 * tokens * 8
+    # Per-batch token/index buffers: int64 idx_x/idx_y/bx/by plus raw uint8 batch slice (tokens + 1)
+    index_bytes = 4 * tokens * 8 + (tokens + 1)
     single_layer_attn = 2 * batch_size * n_heads * seq_len * seq_len * dtype_bytes
 
     if training:
@@ -366,8 +367,8 @@ def validate_batch_limits(
             f"tokens_per_step ({tokens_per_step}) exceeds local max_tokens_per_step "
             f"({lim.max_tokens_per_step})"
         )
-    # idx_x, idx_y, bx, by int64 buffers (4 * B * T * 8 bytes)
-    index_bytes = 4 * tokens_per_step * 8
+    # idx_x, idx_y, bx, by int64 buffers (4 * B * T * 8) plus raw uint8 batch slice (B * T + 1)
+    index_bytes = 4 * tokens_per_step * 8 + (tokens_per_step + 1)
     if index_bytes > lim.max_activation_bytes:
         raise ResourceLimitError(
             f"batch index/token buffer bytes ({index_bytes}) exceed local "

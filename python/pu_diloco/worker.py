@@ -47,7 +47,7 @@ def sample_deterministic_batch(
     offsets = torch.arange(seq_len, dtype=torch.long)
     idx_x = starts.unsqueeze(1) + offsets.unsqueeze(0)
     idx_y = idx_x + 1
-    return shard_tensor[idx_x], shard_tensor[idx_y]
+    return shard_tensor[idx_x].to(torch.long), shard_tensor[idx_y].to(torch.long)
 
 
 def run_local_inner_steps(
@@ -111,7 +111,8 @@ def run_local_inner_steps(
         weight_decay=weight_decay,
     )
 
-    shard_tensor = torch.tensor(list(shard_bytes), dtype=torch.long)
+    shard_buf = bytearray(shard_bytes)
+    shard_tensor = torch.frombuffer(shard_buf, dtype=torch.uint8)
     generator = torch.Generator(device="cpu")
     generator.manual_seed(int(worker_seed))
 

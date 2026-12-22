@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -425,6 +425,55 @@ def load_parameter_state(
             param.copy_(tensor.to(device=device, dtype=param.dtype))
 
 
+def iter_eval_batches(
+    eval_bytes: bytes,
+    seq_len: int,
+    batch_size: int,
+    *,
+    execution_limits: ExecutionLimits | None = None,
+    deadline_monotonic: float | None = None,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """Lazily yield non-overlapping ``(x, y)`` eval batches one batch at a time in bounded RAM.
+
+    Enforces raw shard size, batch/token caps, and optional monotonic deadline before
+    indexing and on every batch iteration without materializing full-shard int64 tensors.
+    """
+    limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+        raise ResourceLimitError(
+            f"Evaluation exceeded max_wall_time_s ({limits.max_wall_time_s:.3f}s) before preparation"
+        )
+    validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=limits)
+    if len(eval_bytes) > limits.max_shard_bytes:
+        raise ResourceLimitError(
+            f"eval_bytes length ({len(eval_bytes)}) exceeds local max_shard_bytes "
+            f"({limits.max_shard_bytes})"
+        )
+    if len(eval_bytes) < seq_len + 1:
+        raise ValidationError(
+            f"eval_bytes length ({len(eval_bytes)}) must be >= seq_len + 1 ({seq_len + 1})"
+        )
+
+    num_windows = (len(eval_bytes) - 1) // seq_len
+    total_batches = (num_windows + batch_size - 1) // batch_size
+    for batch_idx, start in enumerate(range(0, num_windows, batch_size)):
+        if deadline_monotonic is not None and time.monotonic() > deadline_monotonic:
+            raise ResourceLimitError(
+                f"Evaluation exceeded max_wall_time_s ({limits.max_wall_time_s:.3f}s) "
+                f"while preparing batch {batch_idx}/{total_batches}"
+            )
+        count = min(batch_size, num_windows - start)
+        byte_start = start * seq_len
+        byte_end = (start + count) * seq_len + 1
+        # Copy only this single batch's contiguous byte span (count * seq_len + 1 bytes).
+        buf = bytearray(eval_bytes[byte_start:byte_end])
+        u8 = torch.frombuffer(buf, dtype=torch.uint8)
+        span = count * seq_len
+        bx = u8[:span].view(count, seq_len).to(torch.long)
+        by = u8[1 : span + 1].view(count, seq_len).to(torch.long)
+        yield bx, by
+
+
 def make_eval_batches(
     eval_bytes: bytes,
     seq_len: int,
@@ -432,7 +481,7 @@ def make_eval_batches(
     *,
     execution_limits: ExecutionLimits | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Deterministically slice held-out eval bytes into non-overlapping (x, y) batches."""
+    """Materialize non-overlapping ``(x, y)`` eval batches if total int64 buffers fit in cap."""
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
     validate_batch_limits(batch_size=batch_size, seq_len=seq_len, limits=limits)
     if len(eval_bytes) > limits.max_shard_bytes:
@@ -444,16 +493,22 @@ def make_eval_batches(
         raise ValidationError(
             f"eval_bytes length ({len(eval_bytes)}) must be >= seq_len + 1 ({seq_len + 1})"
         )
-    data = torch.tensor(list(eval_bytes), dtype=torch.long)
-    num_windows = (len(data) - 1) // seq_len
-    xs = [data[i * seq_len : (i + 1) * seq_len] for i in range(num_windows)]
-    ys = [data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(num_windows)]
-    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
-    for start in range(0, num_windows, batch_size):
-        bx = torch.stack(xs[start : start + batch_size], dim=0)
-        by = torch.stack(ys[start : start + batch_size], dim=0)
-        batches.append((bx, by))
-    return batches
+    num_windows = (len(eval_bytes) - 1) // seq_len
+    materialized_bytes = num_windows * 2 * seq_len * 8
+    if materialized_bytes > limits.max_activation_bytes:
+        raise ResourceLimitError(
+            f"Materializing all {num_windows} eval batches ({materialized_bytes} bytes) "
+            f"exceeds local max_activation_bytes ({limits.max_activation_bytes}); "
+            "use iter_eval_batches() for lazy streaming"
+        )
+    return list(
+        iter_eval_batches(
+            eval_bytes,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            execution_limits=limits,
+        )
+    )
 
 
 @torch.no_grad()
@@ -466,8 +521,10 @@ def evaluate_loss(
     device: str | torch.device = "cpu",
     execution_limits: ExecutionLimits | None = None,
 ) -> float:
-    """Compute deterministic mean cross-entropy loss on held-out ``eval_bytes``."""
+    """Compute deterministic mean cross-entropy loss on held-out ``eval_bytes`` lazily."""
     limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+    t_start = time.monotonic()
+    deadline = t_start + limits.max_wall_time_s
     first_param = next(model.parameters(), None)
     dtype_bytes = first_param.element_size() if first_param is not None else 4
     validate_eval_limits(
@@ -484,24 +541,27 @@ def evaluate_loss(
         eval_len_bytes=len(eval_bytes),
         limits=limits,
     )
-    t_start = time.monotonic()
     was_training = model.training
     model.eval()
     try:
-        batches = make_eval_batches(
-            eval_bytes,
-            seq_len=seq_len,
-            batch_size=batch_size,
-            execution_limits=limits,
-        )
+        num_windows = (len(eval_bytes) - 1) // seq_len
+        total_batches = (num_windows + batch_size - 1) // batch_size
         total_loss = 0.0
         total_tokens = 0
-        for batch_idx, (bx, by) in enumerate(batches):
+        for batch_idx, (bx, by) in enumerate(
+            iter_eval_batches(
+                eval_bytes,
+                seq_len=seq_len,
+                batch_size=batch_size,
+                execution_limits=limits,
+                deadline_monotonic=deadline,
+            )
+        ):
             elapsed = time.monotonic() - t_start
             if elapsed > limits.max_wall_time_s:
                 raise ResourceLimitError(
                     f"Evaluation exceeded max_wall_time_s ({elapsed:.3f}s > "
-                    f"{limits.max_wall_time_s:.3f}s) at batch {batch_idx}/{len(batches)}"
+                    f"{limits.max_wall_time_s:.3f}s) at batch {batch_idx}/{total_batches}"
                 )
             bx = bx.to(device)
             by = by.to(device)

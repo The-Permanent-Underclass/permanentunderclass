@@ -11,6 +11,7 @@ import shutil
 import stat
 import struct
 import threading
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,8 @@ try:
 
     _HAS_SAFETENSORS = True
 except ImportError:  # pragma: no cover - fallback tested directly
+    _st_load = None  # type: ignore[assignment]
+    _st_save = None  # type: ignore[assignment]
     _HAS_SAFETENSORS = False
 
 CHECKPOINT_DOMAIN = b"pu-checkpoint-v1"
@@ -298,13 +301,20 @@ def register_verified_checkpoint_config(
         )
 
 
+def get_verified_checkpoint_entry(
+    checkpoint_digest: str,
+) -> tuple[str, str, ModelConfig] | None:
+    """Return ``(weights_digest, weights_format, model_config)`` if ``checkpoint_digest`` is registered."""
+    with _VERIFIED_CONFIG_LOCK:
+        return _VERIFIED_CHECKPOINT_CONFIGS.get(checkpoint_digest)
+
+
 def lookup_verified_checkpoint_config(
     checkpoint_digest: str,
     parent_state: dict[str, torch.Tensor],
 ) -> ModelConfig | None:
     """Resolve verified ModelConfig by content-addressed checkpoint digest + weights digest check."""
-    with _VERIFIED_CONFIG_LOCK:
-        entry = _VERIFIED_CHECKPOINT_CONFIGS.get(checkpoint_digest)
+    entry = get_verified_checkpoint_entry(checkpoint_digest)
     if entry is None:
         return None
     weights_digest, weights_format, cfg = entry
@@ -830,6 +840,10 @@ class CheckpointRecord:
     manifest: CheckpointManifest
     weights: dict[str, torch.Tensor]
     outer_state: dict[str, torch.Tensor]
+
+    @property
+    def digest(self) -> str:
+        return self.manifest.child_checkpoint_digest
 
 
 def _write_and_fsync(path: Path, data: bytes) -> None:
@@ -1503,6 +1517,119 @@ class CheckpointStore:
             expected_child_val_loss=expected_child_val_loss,
             execution_limits=execution_limits,
         )
+
+    def verify_committed_parent(
+        self,
+        parent_checkpoint_digest: str,
+        *,
+        committed_ledger: Mapping[tuple[str, int], str] | None = None,
+        execution_limits: ExecutionLimits | None = None,
+    ) -> CheckpointRecord:
+        """Verify that ``parent_checkpoint_digest`` is either a verified genesis or durably committed.
+
+        Enforces fail-closed ancestry back to a verified genesis checkpoint (``round_id == 0``,
+        ``parent_checkpoint_digest == GENESIS_DIGEST``, ``lineage_hash == GENESIS_DIGEST``):
+        every non-genesis checkpoint must be durably committed as a unique value in
+        ``applied_rounds.json`` under its exact ``(parent_checkpoint_digest, round_id)`` key
+        with a verified matching persisted ``LineageEdge``.
+        """
+        parent_ckpt = self.load_checkpoint(
+            parent_checkpoint_digest, execution_limits=execution_limits
+        )
+        ledger = (
+            committed_ledger
+            if committed_ledger is not None
+            else self.read_committed_ledger()
+        )
+        committed_children = set(ledger.values())
+
+        cur_digest = parent_checkpoint_digest
+        cur_manifest = parent_ckpt.manifest
+        visited: set[str] = set()
+
+        while cur_manifest.round_id >= 1:
+            if cur_digest in visited:
+                raise CheckpointIntegrityError(
+                    f"Cycle detected in checkpoint ancestry at {cur_digest}"
+                )
+            visited.add(cur_digest)
+
+            gp_digest = cur_manifest.parent_checkpoint_digest
+            cur_round = cur_manifest.round_id
+            if gp_digest == GENESIS_DIGEST or gp_digest == cur_digest:
+                raise CheckpointIntegrityError(
+                    f"Non-genesis parent checkpoint {cur_digest} (round_id={cur_round}) "
+                    f"has invalid parent_checkpoint_digest {gp_digest}"
+                )
+
+            expected_key = (gp_digest, cur_round)
+            committed_child = ledger.get(expected_key)
+            if committed_child is None:
+                raise CheckpointIntegrityError(
+                    f"Parent checkpoint {cur_digest} "
+                    f"(parent={gp_digest[:12]}..., round_id={cur_round}) "
+                    f"is not durably committed in {APPLIED_ROUNDS_FILENAME}"
+                )
+            if committed_child != cur_digest:
+                raise CheckpointIntegrityError(
+                    f"Conflicting committed ledger entry for ({gp_digest[:12]}..., "
+                    f"round_id={cur_round}): ledger has {committed_child}, expected {cur_digest}"
+                )
+            matching_keys = [k for k, v in ledger.items() if v == cur_digest]
+            if len(matching_keys) != 1:
+                raise CheckpointIntegrityError(
+                    f"Conflicting committed ledger entries mapping to parent checkpoint "
+                    f"{cur_digest}: {matching_keys}"
+                )
+
+            edge = self.load_lineage_edge(gp_digest, cur_round)
+            if (
+                edge.parent_checkpoint_digest != gp_digest
+                or edge.round_id != cur_round
+                or edge.child_checkpoint_digest != cur_digest
+                or edge.lineage_hash != cur_manifest.lineage_hash
+                or edge.val_loss != cur_manifest.val_loss
+                or edge.parent_val_loss != cur_manifest.parent_val_loss
+                or edge.eval_shard_digest != cur_manifest.eval_shard_digest
+                or edge.eval_seq_len != cur_manifest.eval_seq_len
+                or edge.eval_batch_size != cur_manifest.eval_batch_size
+            ):
+                raise CheckpointIntegrityError(
+                    f"Persisted LineageEdge for ({gp_digest[:12]}..., round_id={cur_round}) "
+                    f"does not match parent checkpoint {cur_digest} manifest"
+                )
+
+            ancestor = self.load_checkpoint(gp_digest, execution_limits=execution_limits)
+            if ancestor.manifest.round_id >= cur_round:
+                raise CheckpointIntegrityError(
+                    f"Non-monotonic ancestry: parent {gp_digest} round_id="
+                    f"{ancestor.manifest.round_id} >= child {cur_digest} round_id={cur_round}"
+                )
+            if ancestor.manifest.model_config != cur_manifest.model_config:
+                raise CheckpointIntegrityError(
+                    f"Ancestor {gp_digest} model_config differs from child {cur_digest}"
+                )
+            cur_digest = gp_digest
+            cur_manifest = ancestor.manifest
+
+        # Reached round_id == 0: must be a valid verified genesis checkpoint
+        if (
+            cur_manifest.round_id != 0
+            or cur_manifest.parent_checkpoint_digest != GENESIS_DIGEST
+            or cur_manifest.lineage_hash != GENESIS_DIGEST
+        ):
+            raise CheckpointIntegrityError(
+                f"Root checkpoint {cur_digest} is not a valid genesis checkpoint "
+                f"(round_id={cur_manifest.round_id}, "
+                f"parent={cur_manifest.parent_checkpoint_digest}, "
+                f"lineage={cur_manifest.lineage_hash})"
+            )
+        if cur_digest in committed_children:
+            raise CheckpointIntegrityError(
+                f"Genesis checkpoint {cur_digest} conflicts with a committed non-genesis entry "
+                f"in {APPLIED_ROUNDS_FILENAME}"
+            )
+        return parent_ckpt
 
     def save_genesis(
         self,

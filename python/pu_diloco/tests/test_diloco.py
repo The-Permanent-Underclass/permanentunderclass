@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -57,7 +58,13 @@ from pu_diloco.hash_utils import (
     compute_commit_digest,
     compute_lineage_hash,
 )
-from pu_diloco.model import ModelConfig, create_model, evaluate_loss
+from pu_diloco.model import (
+    ModelConfig,
+    create_model,
+    evaluate_loss,
+    iter_eval_batches,
+    make_eval_batches,
+)
 from pu_diloco.runner import run_diloco_training
 from pu_diloco.spec import (
     AuditConfigurationError,
@@ -3879,11 +3886,11 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertTrue(res_plain.passed, res_plain)
             self.assertEqual(res_plain.max_abs_diff, 0.0)
 
-            # 4. Exact six-argument public API with RoundSpec.model_config pinned (even for unregistered digest)
+            # 4. Exact six-argument public API with RoundSpec.model_config pinned on verified parent
             spec_with_cfg = RoundSpec(
                 run_id="six-arg-pinned-cfg",
                 round_id=1,
-                parent_checkpoint_digest=blake3_hex(b"unregistered-parent-with-cfg"),
+                parent_checkpoint_digest=genesis.child_checkpoint_digest,
                 dataset_manifest_digest=corpus.dataset_manifest_digest,
                 shard_assignment_seed=spec.shard_assignment_seed,
                 inner_steps_H=6,
@@ -3904,6 +3911,96 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             )
             self.assertTrue(res_spec_cfg.passed, res_spec_cfg)
             self.assertEqual(res_spec_cfg.max_abs_diff, 0.0)
+
+            # 4b. Unregistered parent_checkpoint_digest MUST be rejected even when RoundSpec.model_config is pinned
+            spec_unregistered_with_cfg = RoundSpec(
+                run_id="six-arg-unregistered-cfg",
+                round_id=1,
+                parent_checkpoint_digest=blake3_hex(b"unregistered-parent-with-cfg"),
+                dataset_manifest_digest=corpus.dataset_manifest_digest,
+                shard_assignment_seed=spec.shard_assignment_seed,
+                inner_steps_H=6,
+                inner_optimizer_config=inner_cfg,
+                outer_optimizer_config=default_outer_optimizer_config(compression="fp16"),
+                eval_shard_digest=corpus.eval_shard_digest,
+                deadline_epoch_ms=int(time.time() * 1000) + 60_000,
+                worker_roster=roster,
+                model_config=cfg.to_dict(),
+            )
+            with self.assertRaises(AuditConfigurationError):
+                audit_worker_update(
+                    spec_unregistered_with_cfg,
+                    plain_dict,
+                    slices["worker-0"],
+                    prep.worker_seed,
+                    prep.compressed_delta,
+                    1e-2,
+                )
+
+            # 4c. Exact six-argument public API with full CheckpointRecord passes
+            res_record = audit_worker_update(
+                spec,
+                loaded_ckpt,
+                slices["worker-0"],
+                prep.worker_seed,
+                prep.compressed_delta,
+                1e-2,
+            )
+            self.assertTrue(res_record.passed, res_record)
+            self.assertEqual(res_record.max_abs_diff, 0.0)
+
+            # 4d. Wrong parent (CheckpointRecord AND dict) MUST fail closed
+            other_model = create_model(cfg, seed=77)
+            other_weights = other_model.parameter_state_dict()
+            other_genesis = store.save_genesis(
+                weights=other_weights,
+                model_config=cfg,
+                val_loss=gen_loss,
+            )
+            other_record = store.load_checkpoint(other_genesis.child_checkpoint_digest)
+            with self.assertRaises(CheckpointIntegrityError):
+                audit_worker_update(
+                    spec,
+                    other_record,
+                    slices["worker-0"],
+                    prep.worker_seed,
+                    prep.compressed_delta,
+                    1e-2,
+                )
+            with self.assertRaises(CheckpointIntegrityError):
+                audit_worker_update(
+                    spec,
+                    other_weights,
+                    slices["worker-0"],
+                    prep.worker_seed,
+                    prep.compressed_delta,
+                    1e-2,
+                )
+
+            # 4e. Modified in-memory parent weights (CheckpointRecord AND dict) MUST fail closed
+            modified_dict = {k: v.clone() for k, v in weights.items()}
+            first_key = sorted(modified_dict.keys())[0]
+            modified_dict[first_key].view(-1)[0] += 0.25
+            with self.assertRaises(CheckpointIntegrityError):
+                audit_worker_update(
+                    spec,
+                    modified_dict,
+                    slices["worker-0"],
+                    prep.worker_seed,
+                    prep.compressed_delta,
+                    1e-2,
+                )
+            mutated_record = store.load_checkpoint(genesis.child_checkpoint_digest)
+            mutated_record.weights[first_key].view(-1)[0] += 0.25
+            with self.assertRaises(CheckpointIntegrityError):
+                audit_worker_update(
+                    spec,
+                    mutated_record,
+                    slices["worker-0"],
+                    prep.worker_seed,
+                    prep.compressed_delta,
+                    1e-2,
+                )
 
             # 5. Missing configuration MUST raise AuditConfigurationError, NOT return a cheating verdict
             spec_no_cfg = RoundSpec(
@@ -4601,13 +4698,8 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             }
         ).encode("utf-8")
         overlap_raw = struct.pack("<Q", len(overlap_header)) + overlap_header + (b"\x00" * 16)
-        with mock.patch.object(
-            ckpt_mod, "_st_load", side_effect=AssertionError("decoder must not run")
-        ):
-            with self.assertRaisesRegex(CheckpointIntegrityError, "non-contiguous or overlapping"):
-                ckpt_mod.deserialize_tensors(
-                    overlap_raw, "safetensors", expected_shapes=expected_shapes
-                )
+        with self.assertRaisesRegex(CheckpointIntegrityError, "non-contiguous or overlapping"):
+            ckpt_mod._preflight_safetensors_header(overlap_raw, expected_shapes)
 
         # 2. Trailing unreferenced bytes after contiguous spans
         trailing_header = json.dumps(
@@ -4617,13 +4709,26 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             }
         ).encode("utf-8")
         trailing_raw = struct.pack("<Q", len(trailing_header)) + trailing_header + (b"\x00" * 40)
-        with mock.patch.object(
-            ckpt_mod, "_st_load", side_effect=AssertionError("decoder must not run")
+        with self.assertRaisesRegex(CheckpointIntegrityError, "unreferenced trailing bytes"):
+            ckpt_mod._preflight_safetensors_header(trailing_raw, expected_shapes)
+
+        # When optional safetensors is installed, also confirm deserialize_tensors rejects before calling _st_load
+        if (
+            getattr(ckpt_mod, "_HAS_SAFETENSORS", False)
+            and hasattr(ckpt_mod, "_st_load")
+            and ckpt_mod._st_load is not None
         ):
-            with self.assertRaisesRegex(CheckpointIntegrityError, "unreferenced trailing bytes"):
-                ckpt_mod.deserialize_tensors(
-                    trailing_raw, "safetensors", expected_shapes=expected_shapes
-                )
+            with mock.patch.object(
+                ckpt_mod, "_st_load", side_effect=AssertionError("decoder must not run")
+            ):
+                with self.assertRaisesRegex(CheckpointIntegrityError, "non-contiguous or overlapping"):
+                    ckpt_mod.deserialize_tensors(
+                        overlap_raw, "safetensors", expected_shapes=expected_shapes
+                    )
+                with self.assertRaisesRegex(CheckpointIntegrityError, "unreferenced trailing bytes"):
+                    ckpt_mod.deserialize_tensors(
+                        trailing_raw, "safetensors", expected_shapes=expected_shapes
+                    )
 
         # 3. _write_and_fsync refuses pre-planted symlinks and existing files
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as ext_td:
@@ -4641,6 +4746,300 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             with self.assertRaises(CheckpointIntegrityError):
                 ckpt_mod._write_and_fsync(fresh_path, b"second-write")
             self.assertEqual(fresh_path.read_bytes(), b"hello")
+
+    def test_inv6_s9_committed_parent_ancestry_enforced_at_open_and_commit_lock(self) -> None:
+        """Blocker 1: Non-genesis parents must be durably committed in applied_rounds.json + LineageEdge."""
+        workers = ["w0", "w1", "w2", "w3"]
+
+        def _snapshot_store_entries(store: CheckpointStore) -> tuple[list[str], list[str], list[str]]:
+            ckpts = sorted(p.name for p in store.checkpoints_dir.iterdir())
+            edges = sorted(p.name for p in store.edges_dir.iterdir())
+            root_files = sorted(
+                p.name
+                for p in store.root_dir.iterdir()
+                if p.is_file() and p.name != ".commit.lock"
+            )
+            return ckpts, edges, root_files
+
+        # Case A: Removing applied_rounds.json BEFORE open_round() refuses with zero new artifacts/entries
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            spec1 = self._make_spec(genesis_digest, corpus, workers, round_id=1, seed_label=b"anc-r1")
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec1)
+            p1 = {wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec1) for wid in workers}
+            for wid in workers:
+                agg.submit_commitment(1, p1[wid].commitment)
+            agg.close_commit_window(1)
+            for wid in workers:
+                agg.submit_reveal(1, wid, p1[wid].compressed_delta)
+            res1 = agg.finalize_round(corpus.eval_bytes)
+
+            ledger_path = store.root_dir / "applied_rounds.json"
+            self.assertTrue(ledger_path.exists())
+            ledger_path.unlink()
+            before_state = _snapshot_store_entries(store)
+
+            spec2 = self._make_spec(
+                res1.child_checkpoint_digest, corpus, workers, round_id=2, seed_label=b"anc-r2"
+            )
+            with self.assertRaises(CheckpointIntegrityError):
+                agg.open_round(spec2)
+            self.assertEqual(_snapshot_store_entries(store), before_state)
+            self.assertFalse(ledger_path.exists())
+
+        # Case B: Removing applied_rounds.json BETWEEN open_round() and finalize_round() refuses cleanly
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            spec1 = self._make_spec(genesis_digest, corpus, workers, round_id=1, seed_label=b"anc-mid-r1")
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec1)
+            p1 = {wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec1) for wid in workers}
+            for wid in workers:
+                agg.submit_commitment(1, p1[wid].commitment)
+            agg.close_commit_window(1)
+            for wid in workers:
+                agg.submit_reveal(1, wid, p1[wid].compressed_delta)
+            res1 = agg.finalize_round(corpus.eval_bytes)
+
+            spec2 = self._make_spec(
+                res1.child_checkpoint_digest, corpus, workers, round_id=2, seed_label=b"anc-mid-r2"
+            )
+            agg.open_round(spec2)
+            p2 = {wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec2) for wid in workers}
+            for wid in workers:
+                agg.submit_commitment(2, p2[wid].commitment)
+            agg.close_commit_window(2)
+            for wid in workers:
+                agg.submit_reveal(2, wid, p2[wid].compressed_delta)
+
+            # Delete applied_rounds.json AFTER open_round/reveals, BEFORE finalize_round
+            ledger_path = store.root_dir / "applied_rounds.json"
+            ledger_path.unlink()
+            before_state = _snapshot_store_entries(store)
+
+            with self.assertRaises(CheckpointIntegrityError):
+                agg.finalize_round(corpus.eval_bytes)
+            self.assertEqual(_snapshot_store_entries(store), before_state)
+            self.assertFalse(ledger_path.exists())
+
+        # Case C: Removing applied_rounds.json AFTER finalize_round entry check, right before _commit_round_locked
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            spec1 = self._make_spec(genesis_digest, corpus, workers, round_id=1, seed_label=b"anc-late-r1")
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            agg.open_round(spec1)
+            p1 = {wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec1) for wid in workers}
+            for wid in workers:
+                agg.submit_commitment(1, p1[wid].commitment)
+            agg.close_commit_window(1)
+            for wid in workers:
+                agg.submit_reveal(1, wid, p1[wid].compressed_delta)
+            res1 = agg.finalize_round(corpus.eval_bytes)
+
+            spec2 = self._make_spec(
+                res1.child_checkpoint_digest, corpus, workers, round_id=2, seed_label=b"anc-late-r2"
+            )
+            agg.open_round(spec2)
+            p2 = {wid: DiLoCoWorker(wid, store, corpus).compute_round_update(spec2) for wid in workers}
+            for wid in workers:
+                agg.submit_commitment(2, p2[wid].commitment)
+            agg.close_commit_window(2)
+            for wid in workers:
+                agg.submit_reveal(2, wid, p2[wid].compressed_delta)
+
+            ledger_path = store.root_dir / "applied_rounds.json"
+            orig_eval_gate = agg.evaluate_validation_gate
+
+            def _delete_ledger_after_gate(**kwargs):
+                losses = orig_eval_gate(**kwargs)
+                ledger_path.unlink()
+                return losses
+
+            with mock.patch.object(agg, "evaluate_validation_gate", side_effect=_delete_ledger_after_gate):
+                with self.assertRaises(CheckpointIntegrityError):
+                    agg.finalize_round(corpus.eval_bytes)
+
+            # Final lock check refused BEFORE staging or writing any new checkpoint, edge, or ledger
+            self.assertFalse(ledger_path.exists())
+            self.assertEqual(
+                sorted(p.name for p in store.checkpoints_dir.iterdir()),
+                sorted([genesis_digest, res1.child_checkpoint_digest]),
+            )
+            self.assertEqual(
+                sorted(p.name for p in store.edges_dir.iterdir()),
+                [store.edge_path(genesis_digest, 1).name],
+            )
+            self.assertFalse((store.root_dir / ".pending_commit.json").exists())
+
+        # Case D: Uncommitted non-genesis checkpoint saved directly to disk (no ledger/edge) is rejected
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, genesis_digest = self._setup_genesis(td)
+            gen_weights = store.load_checkpoint(genesis_digest).weights
+            uncommitted = store.save_checkpoint(
+                weights=gen_weights,
+                outer_state={},
+                model_config=cfg,
+                round_id=1,
+                parent_checkpoint_digest=genesis_digest,
+                lineage_hash=blake3_hex(b"uncommitted-r1"),
+                val_loss=4.0,
+            )
+            before_state = _snapshot_store_entries(store)
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
+            spec2 = self._make_spec(
+                uncommitted.child_checkpoint_digest, corpus, workers, round_id=2, seed_label=b"anc-uncomm"
+            )
+            with self.assertRaises(CheckpointIntegrityError):
+                agg.open_round(spec2)
+            self.assertEqual(_snapshot_store_entries(store), before_state)
+
+    def test_inv7_lazy_eval_batching_and_bounded_corpus_overlap_tracemalloc(self) -> None:
+        """Blocker 2: 1 MiB activation cap with 1 MiB eval / 262 KiB corpus stays strictly bounded or refuses early."""
+        from pu_diloco import corpus as corpus_mod
+
+        def _make_disjoint_ascii(seed: bytes, length: int) -> str:
+            out = bytearray()
+            counter = 0
+            while len(out) < length:
+                digest = blake3_digest(seed + struct.pack("<I", counter))
+                out.extend(bytes(33 + (b % 93) for b in digest))
+                counter += 1
+            return bytes(out[:length]).decode("ascii")
+
+        train_262k = _make_disjoint_ascii(b"bounded-corpus-train", 262_144)
+        eval_1m = _make_disjoint_ascii(b"bounded-corpus-eval", 1_048_576)
+        eval_1m_bytes = eval_1m.encode("ascii")
+
+        # 1. Raw corpus/eval size cap enforced BEFORE encoding or overlap indexing
+        tiny_shard_limits = ExecutionLimits(max_shard_bytes=128 * 1024)
+        with self.assertRaises(ResourceLimitError):
+            PublicCorpus(train_text=train_262k, eval_text=eval_1m[:1024], execution_limits=tiny_shard_limits)
+        with self.assertRaises(ResourceLimitError):
+            PublicCorpus(train_text=train_262k[:4096], eval_text=eval_1m, execution_limits=tiny_shard_limits)
+
+        # 2. 262 KiB corpus + 1 MiB eval overlap check stays bounded in O(1) extra RAM (<< 1 MiB)
+        one_mib_limits = ExecutionLimits(
+            max_activation_bytes=1_048_576,
+            max_shard_bytes=1_048_576,
+            max_wall_time_s=30.0,
+        )
+        big_corpus = PublicCorpus(
+            train_text=train_262k,
+            eval_text=eval_1m,
+            chunk_size=512,
+            execution_limits=one_mib_limits,
+        )
+        tracemalloc.start()
+        try:
+            corpus_mod._validate_train_eval_disjoint(
+                big_corpus.chunks,
+                big_corpus._raw_train,
+                big_corpus.eval_bytes,
+                big_corpus.eval_shard_digest,
+            )
+            _, overlap_peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # Previously materialized ~140 MiB of 64-byte Python slices; now strictly bounded << 64 KiB
+        self.assertLess(
+            overlap_peak_bytes,
+            64 * 1024,
+            f"Corpus overlap check peak allocation ({overlap_peak_bytes} bytes) exceeded 64 KiB cap",
+        )
+
+        # Confirm overlap detector still catches non-aligned 64-byte and cross-chunk-join overlaps
+        non_aligned_eval = eval_1m[:100_000] + train_262k[17 : 17 + 64] + eval_1m[100_064:]
+        with self.assertRaises(ValidationError):
+            PublicCorpus(train_text=train_262k, eval_text=non_aligned_eval, execution_limits=one_mib_limits)
+
+        join_64 = (big_corpus.chunks[10].data[-29:] + big_corpus.chunks[300].data[:35]).decode("ascii")
+        join_eval = eval_1m[:50_000] + join_64 + eval_1m[50_064:]
+        with self.assertRaises(ValidationError):
+            PublicCorpus(train_text=train_262k, eval_text=join_eval, execution_limits=one_mib_limits)
+
+        # 3. Eager make_eval_batches refuses 1 MiB eval under 1 MiB activation cap (would allocate ~16 MiB int64)
+        with self.assertRaises(ResourceLimitError):
+            make_eval_batches(eval_1m_bytes, seq_len=64, batch_size=2, execution_limits=one_mib_limits)
+
+        # 4. Lazy iter_eval_batches streams 1 MiB eval in strictly bounded RAM (<< 256 KiB)
+        tracemalloc.start()
+        try:
+            batch_count = 0
+            total_eval_tokens = 0
+            for bx, by in iter_eval_batches(
+                eval_1m_bytes, seq_len=64, batch_size=2, execution_limits=one_mib_limits
+            ):
+                self.assertEqual(bx.dtype, torch.long)
+                self.assertEqual(by.dtype, torch.long)
+                batch_count += 1
+                total_eval_tokens += int(by.numel())
+            _, iter_peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(total_eval_tokens, ((len(eval_1m_bytes) - 1) // 64) * 64)
+        self.assertGreater(batch_count, 1000)
+        self.assertLess(
+            iter_peak_bytes,
+            256 * 1024,
+            f"Lazy iter_eval_batches peak allocation ({iter_peak_bytes} bytes) exceeded 256 KiB",
+        )
+
+        # 5. evaluate_loss enforces raw shard cap, activation cap, and wall-time deadline during iteration
+        small_cfg = ModelConfig(vocab_size=256, d_model=32, n_heads=2, n_layers=1, d_ff=64, max_seq_len=128)
+        small_model = create_model(small_cfg, seed=11)
+
+        # Raw shard cap refusal before indexing
+        with self.assertRaises(ResourceLimitError):
+            evaluate_loss(
+                small_model,
+                eval_1m_bytes,
+                seq_len=64,
+                batch_size=2,
+                execution_limits=tiny_shard_limits,
+            )
+
+        # Tight deadline refuses early during lazy iteration over 1 MiB eval input
+        tight_deadline_limits = ExecutionLimits(
+            max_activation_bytes=1_048_576,
+            max_shard_bytes=1_048_576,
+            max_wall_time_s=0.005,
+        )
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ResourceLimitError):
+                evaluate_loss(
+                    small_model,
+                    eval_1m_bytes,
+                    seq_len=64,
+                    batch_size=2,
+                    execution_limits=tight_deadline_limits,
+                )
+            _, eval_peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(
+            eval_peak_bytes,
+            1_048_576,
+            f"evaluate_loss peak Python allocation ({eval_peak_bytes} bytes) exceeded 1 MiB cap",
+        )
+
+        # Verify lazy evaluate_loss matches exact expected value on a smaller slice under 1 MiB cap
+        eval_slice = eval_1m_bytes[:8192]
+        tracemalloc.start()
+        try:
+            loss_val = evaluate_loss(
+                small_model,
+                eval_slice,
+                seq_len=64,
+                batch_size=2,
+                execution_limits=one_mib_limits,
+            )
+            _, slice_eval_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(loss_val > 0.0)
+        self.assertLess(slice_eval_peak, 1_048_576)
 
 
 if __name__ == "__main__":

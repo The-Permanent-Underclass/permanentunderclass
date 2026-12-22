@@ -20,7 +20,13 @@ from pu_diloco.hash_utils import (
     canonical_json_bytes,
     validate_hex_digest,
 )
-from pu_diloco.spec import RoundSpec, ValidationError
+from pu_diloco.spec import (
+    DEFAULT_EXECUTION_LIMITS,
+    ExecutionLimits,
+    ResourceLimitError,
+    RoundSpec,
+    ValidationError,
+)
 
 # Public-domain prose passages (classical 18th/19th-century literature & essays,
 # zero copyright restrictions, zero network fetch).
@@ -279,65 +285,193 @@ class WorkerAssignment:
 _DISJOINT_WINDOW_BYTES = 64
 
 
-def _has_chunk_join_overlap(
+def _has_substring_overlap_bounded(a: bytes, b: bytes, window: int) -> bool:
+    """Return True if ``a`` and ``b`` share any exact ``window``-byte substring using O(1) extra RAM.
+
+    Uses pigeonhole probes of length ``probe_len = window - step + 1`` at stride
+    ``step = window // 2`` over the shorter buffer so every ``window``-byte substring
+    is mathematically guaranteed to contain at least one probe completely. Matching
+    probes are extended left/right up to ``step - 1`` bytes via C-level ``bytes.find``
+    with uniform-byte run fast-skipping to avoid quadratic blowup on repetitive inputs.
+    """
+    if window < 1 or len(a) < window or len(b) < window:
+        return False
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    step = max(1, window // 2)
+    probe_len = window - step + 1
+    max_ext = step - 1
+    n_s = len(shorter)
+    n_l = len(longer)
+
+    for pos_s in range(0, n_s - probe_len + 1, step):
+        probe = shorter[pos_s : pos_s + probe_len]
+        is_uniform = probe == probe[:1] * probe_len
+        if is_uniform:
+            ch = probe[0]
+            s_run_start = pos_s
+            while s_run_start > 0 and shorter[s_run_start - 1] == ch:
+                s_run_start -= 1
+            s_run_end = pos_s + probe_len
+            while s_run_end < n_s and shorter[s_run_end] == ch:
+                s_run_end += 1
+            s_run_len = s_run_end - s_run_start
+        else:
+            ch = 0
+            s_run_start = pos_s
+            s_run_end = pos_s + probe_len
+            s_run_len = probe_len
+
+        pos_l = longer.find(probe)
+        while pos_l != -1:
+            if is_uniform:
+                l_run_start = pos_l
+                while l_run_start > 0 and longer[l_run_start - 1] == ch:
+                    l_run_start -= 1
+                l_run_end = pos_l + probe_len
+                while l_run_end < n_l and longer[l_run_end] == ch:
+                    l_run_end += 1
+                if min(s_run_len, l_run_end - l_run_start) >= window:
+                    return True
+                candidates = (
+                    l_run_start + (pos_s - s_run_start),
+                    l_run_end - (s_run_end - pos_s),
+                )
+                for cand in candidates:
+                    if l_run_start <= cand <= l_run_end - probe_len:
+                        left = 0
+                        lim_l = min(max_ext, pos_s, cand)
+                        while left < lim_l and shorter[pos_s - 1 - left] == longer[cand - 1 - left]:
+                            left += 1
+                        right = 0
+                        lim_r = min(max_ext, n_s - pos_s - probe_len, n_l - cand - probe_len)
+                        while right < lim_r and shorter[pos_s + probe_len + right] == longer[cand + probe_len + right]:
+                            right += 1
+                        if left + probe_len + right >= window:
+                            return True
+                pos_l = longer.find(probe, l_run_end)
+                continue
+
+            left = 0
+            lim_l = min(max_ext, pos_s, pos_l)
+            while left < lim_l and shorter[pos_s - 1 - left] == longer[pos_l - 1 - left]:
+                left += 1
+            right = 0
+            lim_r = min(max_ext, n_s - pos_s - probe_len, n_l - pos_l - probe_len)
+            while right < lim_r and shorter[pos_s + probe_len + right] == longer[pos_l + probe_len + right]:
+                right += 1
+            if left + probe_len + right >= window:
+                return True
+            pos_l = longer.find(probe, pos_l + 1)
+
+    return False
+
+
+def _has_chunk_join_overlap_bytes(
     chunks: tuple[DatasetChunk, ...],
-    windows: list[bytes],
+    eval_bytes: bytes,
     window_len: int,
 ) -> bool:
-    """Return True if any ``window_len``-byte window occurs across any distinct chunk join (a != b)."""
-    if window_len < 2 or not windows or len(chunks) < 2:
+    """Return True if any ``window_len``-byte slice of ``eval_bytes`` spans any distinct chunk join (a != b).
+
+    Runs in O(1) extra RAM using C-level ``eval_bytes.find`` on chunk tail/head half-keys.
+    """
+    if window_len < 2 or len(eval_bytes) < window_len or len(chunks) < 2:
         return False
 
-    # Half-split search using O(1) extra memory and C-level bytes.find:
-    # Any 2-chunk join w == c_a.data[-s:] + c_b.data[:L-s] (1 <= s <= L-1, a != b)
-    # has either s >= half (so w[:half] occurs inside c_a's trailing window)
-    # or L - s >= half (so w[-half:] occurs inside c_b's leading window).
     half = max(1, window_len // 2)
-    chunk_tails = [
-        (ch.chunk_id, ch.data, ch.data[-min(len(ch.data), window_len - 1) :])
-        for ch in chunks
-    ]
-    chunk_heads = [
-        (ch.chunk_id, ch.data, ch.data[: min(len(ch.data), window_len - 1)])
-        for ch in chunks
-    ]
+    n_e = len(eval_bytes)
 
-    for w in windows:
-        if len(w) != window_len:
+    # Case 1: left chunk contributes s >= half bytes -> chunk_a.data[-half:] ends at boundary b_pos
+    for ch_a in chunks:
+        data_a = ch_a.data
+        if len(data_a) < half:
             continue
-        left_half = w[:half]
-        right_half = w[-half:]
-
-        # Case A: split s >= half
-        for cid_a, data_a, tail_a in chunk_tails:
-            tail_len = len(tail_a)
-            if tail_len < half:
-                continue
-            pos = tail_a.find(left_half)
-            while pos != -1:
-                s = tail_len - pos
-                if half <= s < window_len and data_a.endswith(w[:s]):
-                    rem = w[s:]
-                    for cid_b, data_b, _ in chunk_heads:
-                        if cid_b != cid_a and data_b.startswith(rem):
+        tail_key = data_a[-half:]
+        pos = eval_bytes.find(tail_key)
+        while pos != -1:
+            b_pos = pos + half
+            if b_pos < n_e:
+                s_max = half
+                lim_s = min(window_len - 1, len(data_a), b_pos)
+                while s_max < lim_s and data_a[-1 - s_max] == eval_bytes[b_pos - 1 - s_max]:
+                    s_max += 1
+                need_r = window_len - s_max
+                if need_r >= 1 and b_pos + need_r <= n_e:
+                    rem = eval_bytes[b_pos : b_pos + need_r]
+                    for ch_b in chunks:
+                        if ch_b.chunk_id != ch_a.chunk_id and ch_b.data.startswith(rem):
                             return True
-                pos = tail_a.find(left_half, pos + 1)
+            pos = eval_bytes.find(tail_key, pos + 1)
 
-        # Case B: split 1 <= s < half  (so r = window_len - s > window_len - half >= half)
-        for cid_b, data_b, head_b in chunk_heads:
-            head_len = len(head_b)
-            if head_len < half:
-                continue
-            pos = head_b.find(right_half)
-            while pos != -1:
-                r = pos + half
-                s = window_len - r
-                if 1 <= s < half and data_b.startswith(w[s:]):
-                    pref = w[:s]
-                    for cid_a, data_a, _ in chunk_tails:
-                        if cid_a != cid_b and data_a.endswith(pref):
-                            return True
-                pos = head_b.find(right_half, pos + 1)
+    # Case 2: left chunk contributes 1 <= s < half -> right chunk contributes >= half bytes at b_pos
+    for ch_b in chunks:
+        data_b = ch_b.data
+        if len(data_b) < half:
+            continue
+        head_key = data_b[:half]
+        b_pos = eval_bytes.find(head_key, 1)
+        while b_pos != -1:
+            r_max = half
+            lim_r = min(window_len - 1, len(data_b), n_e - b_pos)
+            while r_max < lim_r and data_b[r_max] == eval_bytes[b_pos + r_max]:
+                r_max += 1
+            need_s = window_len - r_max
+            if 1 <= need_s <= window_len - 1 and b_pos >= need_s:
+                pref = eval_bytes[b_pos - need_s : b_pos]
+                for ch_a in chunks:
+                    if ch_a.chunk_id != ch_b.chunk_id and ch_a.data.endswith(pref):
+                        return True
+            b_pos = eval_bytes.find(head_key, b_pos + 1)
+
+    return False
+
+
+def _example_crosses_chunk_join(
+    chunks: tuple[DatasetChunk, ...],
+    example: bytes,
+) -> bool:
+    """Return True if a single ``example`` spans any distinct 2-chunk join (a != b) in O(1) extra RAM."""
+    window_len = len(example)
+    if window_len < 2 or len(chunks) < 2:
+        return False
+
+    half = max(1, window_len // 2)
+    left_half = example[:half]
+    right_half = example[-half:]
+
+    # Case A: split s >= half
+    for ch_a in chunks:
+        data_a = ch_a.data
+        tail_len = min(len(data_a), window_len - 1)
+        if tail_len < half:
+            continue
+        tail_start = len(data_a) - tail_len
+        pos = data_a.find(left_half, tail_start)
+        while pos != -1:
+            s = len(data_a) - pos
+            if half <= s < window_len and data_a.endswith(example[:s]):
+                rem = example[s:]
+                for ch_b in chunks:
+                    if ch_b.chunk_id != ch_a.chunk_id and ch_b.data.startswith(rem):
+                        return True
+            pos = data_a.find(left_half, pos + 1)
+
+    # Case B: split 1 <= s < half
+    for ch_b in chunks:
+        data_b = ch_b.data
+        head_len = min(len(data_b), window_len - 1)
+        if head_len < half:
+            continue
+        pos = data_b.find(right_half, 0, head_len)
+        while pos != -1:
+            r = pos + half
+            s = window_len - r
+            if 1 <= s < half and data_b.startswith(example[s:]):
+                pref = example[:s]
+                for ch_a in chunks:
+                    if ch_a.chunk_id != ch_b.chunk_id and ch_a.data.endswith(pref):
+                        return True
+            pos = data_b.find(right_half, pos + 1, head_len)
 
     return False
 
@@ -348,13 +482,12 @@ def _validate_train_eval_disjoint(
     eval_bytes: bytes,
     eval_digest: str,
 ) -> None:
-    """Enforce strict stride-1 and cross-chunk-join disjointness between train and eval shards."""
+    """Enforce strict stride-1 and cross-chunk-join disjointness in bounded O(1) extra RAM."""
     chunk_digests = {c.digest for c in chunks}
     if eval_digest in chunk_digests:
         raise ValidationError("Held-out eval shard digest matches a training chunk")
 
-    train_joined = b"".join(c.data for c in chunks)
-    if eval_bytes in raw_train or eval_bytes in train_joined:
+    if eval_bytes in raw_train:
         raise ValidationError("Held-out eval shard appears inside training corpus")
 
     for chunk in chunks:
@@ -365,21 +498,11 @@ def _validate_train_eval_disjoint(
 
     window = min(_DISJOINT_WINDOW_BYTES, len(eval_bytes))
     if window >= _DISJOINT_WINDOW_BYTES and len(raw_train) >= window:
-        # Index every training offset (stride 1) so no non-stride-aligned overlap can slip through.
-        train_windows = {
-            raw_train[i : i + window]
-            for i in range(0, len(raw_train) - window + 1)
-        }
-        eval_windows = [
-            eval_bytes[offset : offset + window]
-            for offset in range(0, len(eval_bytes) - window + 1)
-        ]
-        for ew in eval_windows:
-            if ew in train_windows:
-                raise ValidationError(
-                    "Held-out eval shard shares verbatim byte overlap with training corpus"
-                )
-        if _has_chunk_join_overlap(chunks, eval_windows, window):
+        if _has_substring_overlap_bounded(raw_train, eval_bytes, window):
+            raise ValidationError(
+                "Held-out eval shard shares verbatim byte overlap with training corpus"
+            )
+        if _has_chunk_join_overlap_bytes(chunks, eval_bytes, window):
             raise ValidationError(
                 "Held-out eval shard shares verbatim byte overlap across shuffled training chunk joins"
             )
@@ -394,10 +517,28 @@ class PublicCorpus:
         train_text: str | None = None,
         eval_text: str | None = None,
         chunk_size: int = 512,
+        execution_limits: ExecutionLimits | None = None,
     ) -> None:
         if chunk_size < 128:
             raise ValidationError(f"chunk_size must be >= 128, got {chunk_size}")
+        limits = execution_limits if execution_limits is not None else DEFAULT_EXECUTION_LIMITS
+        if not isinstance(limits, ExecutionLimits):
+            raise ValidationError("execution_limits must be an ExecutionLimits instance")
+
+        # Enforce raw corpus / eval size caps BEFORE UTF-8 encoding, chunking, or overlap checks
+        if train_text is not None and len(train_text) > limits.max_shard_bytes:
+            raise ResourceLimitError(
+                f"train_text length ({len(train_text)}) exceeds local max_shard_bytes "
+                f"({limits.max_shard_bytes})"
+            )
+        if eval_text is not None and len(eval_text) > limits.max_shard_bytes:
+            raise ResourceLimitError(
+                f"eval_text length ({len(eval_text)}) exceeds local max_shard_bytes "
+                f"({limits.max_shard_bytes})"
+            )
+
         self.chunk_size = chunk_size
+        self.execution_limits = limits
         raw_train = (
             train_text.encode("utf-8")
             if train_text is not None
@@ -408,6 +549,16 @@ class PublicCorpus:
             if eval_text is not None
             else _PUBLIC_DOMAIN_EVAL_TEXT.encode("utf-8")
         )
+        if len(raw_train) > limits.max_shard_bytes:
+            raise ResourceLimitError(
+                f"Training corpus ({len(raw_train)} bytes) exceeds local max_shard_bytes "
+                f"({limits.max_shard_bytes})"
+            )
+        if len(raw_eval) > limits.max_shard_bytes:
+            raise ResourceLimitError(
+                f"Eval shard ({len(raw_eval)} bytes) exceeds local max_shard_bytes "
+                f"({limits.max_shard_bytes})"
+            )
         if len(raw_train) < chunk_size * 5:
             raise ValidationError("Training corpus must contain at least 5 chunks")
         if len(raw_eval) < 256:
@@ -592,42 +743,48 @@ class PublicCorpus:
             raise ValidationError(
                 f"Eval shard length ({len(self._eval_bytes)}) is too short for seq_len={seq_len}"
             )
-        eval_examples = [
-            self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
-            for i in range(num_windows)
-        ]
 
-        # 1. Check every training byte offset in the raw corpus
-        for ex in eval_examples:
-            if ex in self._raw_train:
-                raise ValidationError(
-                    f"Held-out eval shard next-token example (len={example_len}) overlaps training corpus"
-                )
-
-        # 2. Check across any distinct chunk join (a != b)
-        if _has_chunk_join_overlap(self._chunks, eval_examples, example_len):
-            raise ValidationError(
-                f"Held-out eval shard next-token example (len={example_len}) overlaps shuffled chunk join"
-            )
-
-        # 3. Check every worker's actual concatenated shuffled slice for this round
-        if round_spec.worker_roster:
-            worker_slices = self.assign_disjoint_slices(
+        # When example_len >= _DISJOINT_WINDOW_BYTES and <= chunk_size, every complete
+        # eval example inside raw_train or across any 2-chunk join already contains a
+        # _DISJOINT_WINDOW_BYTES-byte substring verified disjoint in __init__().
+        if example_len < _DISJOINT_WINDOW_BYTES:
+            for i in range(num_windows):
+                ex = self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
+                if ex in self._raw_train:
+                    raise ValidationError(
+                        f"Held-out eval shard next-token example (len={example_len}) overlaps training corpus"
+                    )
+                if _example_crosses_chunk_join(self._chunks, ex):
+                    raise ValidationError(
+                        f"Held-out eval shard next-token example (len={example_len}) overlaps shuffled chunk join"
+                    )
+        elif example_len > self.chunk_size and round_spec.worker_roster:
+            # Multi-chunk spanning example (> chunk_size): stream bounded rolling windows per worker
+            span_chunks = (example_len + self.chunk_size - 1) // self.chunk_size + 1
+            chunk_map = self.assign_disjoint_chunk_ids(
                 round_id=round_spec.round_id,
                 shard_assignment_seed=round_spec.shard_assignment_seed,
                 worker_ids=round_spec.worker_roster,
             )
-            for wid, sl in worker_slices.items():
-                for ex in eval_examples:
-                    if ex in sl:
-                        raise ValidationError(
-                            f"Held-out eval shard next-token example (len={example_len}) overlaps "
-                            f"worker {wid!r} assigned training slice"
-                        )
+            for wid, cids in chunk_map.items():
+                if not cids:
+                    continue
+                for start_idx in range(0, max(1, len(cids) - span_chunks + 1)):
+                    window_slice = b"".join(
+                        self._chunks[cid].data for cid in cids[start_idx : start_idx + span_chunks]
+                    )
+                    for i in range(num_windows):
+                        ex = self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
+                        if ex in window_slice:
+                            raise ValidationError(
+                                f"Held-out eval shard next-token example (len={example_len}) overlaps "
+                                f"worker {wid!r} assigned training slice"
+                            )
 
-        # 4. Check any caller-supplied slices
+        # Check any caller-supplied slices lazily (one example at a time, O(1) extra RAM)
         for sl in extra_slices:
-            for ex in eval_examples:
+            for i in range(num_windows):
+                ex = self._eval_bytes[i * seq_len : (i + 1) * seq_len + 1]
                 if ex in sl:
                     raise ValidationError(
                         f"Held-out eval shard next-token example (len={example_len}) overlaps supplied slice"
