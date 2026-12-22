@@ -18,8 +18,8 @@ pub mod splitter;
 pub mod verifier;
 
 pub use binary_manifest::{
-    ModelManifestV1, ShardKind, ShardManifestV1, MAX_MODEL_LAYERS, MODEL_MANIFEST_V1_BYTES,
-    SHARD_MANIFEST_V1_BYTES,
+    ModelManifestV1, ShardKind, ShardManifestV1, MAX_MODEL_LAYERS, MAX_TOP_K,
+    MODEL_MANIFEST_V1_BYTES, SHARD_MANIFEST_V1_BYTES,
 };
 pub use classify::{
     classify_tensor, parse_layer_ranges, validate_layer_ranges, LayerRange, LayerTensorRole,
@@ -33,7 +33,8 @@ pub use error::{Result, ShardError};
 pub use json_bounds::{MAX_JSON_DEPTH, MAX_METADATA_KEY_BYTES, MAX_METADATA_VALUE_BYTES};
 pub use manifest::{
     ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
-    MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_MANIFEST_STRING_BYTES, MAX_SHARDS,
+    WeightResidency, MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES,
+    MAX_MANIFEST_STRING_BYTES, MAX_SHARDS,
 };
 pub use merkle::{
     compute_merkle_root, decode_chunks_index, encode_chunks_index, hash_chunk_leaf,
@@ -59,3 +60,16 @@ pub use verifier::{
     load_manifest_file, verify_manifest_dir, verify_manifest_file, verify_shard_entry,
     verify_stage_range, VerificationReport,
 };
+
+/// Allocate a fixed-size table without invoking the infallible allocation handler.
+fn try_default_vec<T: Default>(len: usize, context: &str) -> Result<Vec<T>> {
+    let mut table = Vec::new();
+    table
+        .try_reserve_exact(len)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: len.saturating_mul(std::mem::size_of::<T>()) as u64,
+            context: context.to_owned(),
+        })?;
+    table.resize_with(len, T::default);
+    Ok(table)
+}

@@ -334,9 +334,18 @@ impl HfModelConfig {
                 )));
             }
         }
+        if self
+            .num_experts_per_tok
+            .is_some_and(|k| k == 0 || k > crate::MAX_TOP_K)
+        {
+            return Err(ShardError::InvalidConfig(format!(
+                "num_experts_per_tok must be in 1..={} when specified",
+                crate::MAX_TOP_K
+            )));
+        }
         if let Some(pool) = self.routed_experts() {
             if let Some(top_k) = self.num_experts_per_tok {
-                if top_k == 0 || top_k > pool {
+                if top_k > pool {
                     return Err(ShardError::InvalidConfig(format!(
                         "num_experts_per_tok ({top_k}) must be in 1..={pool} when routed experts ({pool}) are declared"
                     )));

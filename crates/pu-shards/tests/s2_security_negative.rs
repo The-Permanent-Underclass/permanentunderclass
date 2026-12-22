@@ -136,7 +136,11 @@ fn rehash_tampered_shard_in_manifest(
     shard.chunk_root = hex::encode(root);
     let manifest_path = store_dir.join("manifest.json");
     make_writable(&manifest_path);
-    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -2784,6 +2788,115 @@ fn run_cli_under_64mb_rlimit_as(args: &[&str]) -> std::process::Output {
         });
     }
     cmd.output().unwrap()
+}
+
+/// Retained metadata fits by itself, but not alongside 20,000 layer tables,
+/// expected tensors and validation scratch. Reject before staging any of 10 ranges.
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_split_combined_live_budget_under_64mb_rlimit_as() {
+    let tmp = tempdir().unwrap();
+    let hf = tmp.path();
+    let store = hf.join("store");
+    fs::write(hf.join("config.json"), br#"{"model_type":"llama","num_hidden_layers":20000,"hidden_size":4,"vocab_size":16,"num_attention_heads":1,"torch_dtype":"float32"}"#).unwrap();
+    let tensors = (0..20_000)
+        .map(|i| {
+            (
+                format!("model.layers.{i}.self_attn.q_proj.weight"),
+                (TensorDtype::F32, vec![4, 4], vec![0x3a; 64]),
+            )
+        })
+        .collect();
+    let metadata = (0..10)
+        .map(|i| (format!("key{i}"), "a".repeat(4 * 1024 * 1024)))
+        .collect();
+    write_safetensors_from_slices(&hf.join("model.safetensors"), &tensors, &metadata).unwrap();
+    let ranges = (0..10)
+        .map(|i| format!("{}-{}", i * 2000, (i + 1) * 2000))
+        .collect::<Vec<_>>()
+        .join(",");
+    let args = [
+        "split",
+        "--input",
+        hf.to_str().unwrap(),
+        "--output",
+        store.to_str().unwrap(),
+        "--ranges",
+        &ranges,
+    ];
+    let out = run_cli_under_64mb_rlimit_as(&args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("memory budget") && stderr.contains("split"),
+        "{stderr}"
+    );
+    assert!(
+        !store.exists(),
+        "must reject before staging any .part files"
+    );
+
+    // The same input is valid with enough address space.
+    let ok = Command::new(env!("CARGO_BIN_EXE_pu-shards"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        verify_manifest_file(&store.join("manifest.json"))
+            .unwrap()
+            .verified_tensors,
+        20_000
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_duplicate_16mib_source_metadata_key_under_64mb_rlimit_as() {
+    let tmp = tempdir().unwrap();
+    let hf = tmp.path();
+    let store = hf.join("store");
+    fs::write(hf.join("config.json"), br#"{"model_type":"llama","num_hidden_layers":1,"hidden_size":1,"vocab_size":1,"torch_dtype":"float32"}"#).unwrap();
+    let marker = "PRIVATE_KEY_CANARY";
+    for (key, expected) in [
+        (
+            format!("{marker}{}", "x".repeat(16 * 1024 * 1024 - marker.len())),
+            "key length",
+        ),
+        (
+            format!("{marker}{}", "\\u0061".repeat(4097 - marker.len())),
+            "key length",
+        ),
+        (marker.to_owned(), "duplicate JSON key"),
+    ] {
+        let header = format!(
+            r#"{{"__metadata__":{{"{key}":"1","{key}":"2"}},"model.layers.0.self_attn.q_proj.weight":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#
+        );
+        let mut file = File::create(hf.join("model.safetensors")).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.write_all(&1f32.to_le_bytes()).unwrap();
+        drop(file);
+        let out = run_cli_under_64mb_rlimit_as(&[
+            "split",
+            "--input",
+            hf.to_str().unwrap(),
+            "--output",
+            store.to_str().unwrap(),
+            "--ranges",
+            "0-1",
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr.len() < 512 && !stderr.contains(marker));
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!store.exists());
+    }
 }
 
 /// F1 regression test: flipping 1 bit in the 8-byte header length prefix (106 -> 67,108,970)

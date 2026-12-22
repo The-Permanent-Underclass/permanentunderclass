@@ -1185,9 +1185,8 @@ pub(crate) fn deserialize_manifest_from_reader<R: Read>(
     deferred_error: &mut Option<ShardError>,
 ) -> std::result::Result<ModelManifest, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_reader(reader);
-    let manifest =
-        ManifestDeserializeSeed::new(retain_source_metadata, Some(deferred_error))
-            .deserialize(&mut de)?;
+    let manifest = ManifestDeserializeSeed::new(retain_source_metadata, Some(deferred_error))
+        .deserialize(&mut de)?;
     de.end()?;
     Ok(manifest)
 }
@@ -1255,7 +1254,7 @@ pub struct LayerByteBreakdown {
     pub num_routed_experts_present: u32,
 }
 
-/// Shared boundary tensors (`embed`, `norm`, `lm_head`, and optional offloaded `engram` tables)
+/// Shared boundary tensors (`embed`, `norm`, `lm_head`, and optional `engram` tables)
 /// separated for client boundary hosting (`INV-4`) and split storage vs active VRAM planning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SharedTensorsSummary {
@@ -1550,8 +1549,8 @@ pub struct ModelManifest {
     /// Derived from verified descriptors when omitted in base V1 manifests; rejected if contradictory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_total_bytes: Option<u64>,
-    /// Optional active compute weight bytes required in VRAM (`storage_total_bytes - total_engram_bytes`).
-    /// Derived from verified descriptors when omitted in base V1 manifests; rejected if contradictory.
+    /// Baseline VRAM bytes for all weights. V1 carries no local offload plan.
+    /// Use `weight_residency` to apply an explicit local plan after verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_vram_weight_bytes: Option<u64>,
     pub tied_embeddings: bool,
@@ -1579,7 +1578,62 @@ impl<'de> Deserialize<'de> for ModelManifest {
     }
 }
 
+/// Local placement accounting, not part of the V1 wire format. Shared tensors
+/// count towards the model totals but not individual transformer layers.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WeightResidency {
+    pub storage_total_bytes: u64,
+    pub active_vram_weight_bytes: u64,
+    pub per_layer_active_vram_bytes: Vec<u64>,
+}
+
 impl ModelManifest {
+    /// Apply an explicit local list of host-resident Engram tensors. Neither a
+    /// filename nor an untrusted manifest can authorize a VRAM discount.
+    pub fn weight_residency(&self, offloaded: &BTreeSet<&str>) -> Result<WeightResidency> {
+        self.validate()?;
+        let mut plan = WeightResidency {
+            storage_total_bytes: 0,
+            active_vram_weight_bytes: 0,
+            per_layer_active_vram_bytes: crate::try_default_vec(
+                self.num_layers as usize,
+                "weight residency",
+            )?,
+        };
+        let mut matched = 0;
+        // validate() proves uniqueness, layer bounds and that total bytes fit u64.
+        for tensor in self.shards.iter().flat_map(|s| &s.expected_tensors) {
+            let placement = classify_tensor(&tensor.name, self.num_layers)?;
+            plan.storage_total_bytes += tensor.byte_len;
+            if offloaded.contains(tensor.name.as_str()) {
+                if !matches!(
+                    placement,
+                    TensorPlacement::Shared(SharedBoundaryKind::Engram)
+                        | TensorPlacement::Layer {
+                            role: LayerTensorRole::EngramTable,
+                            ..
+                        }
+                ) {
+                    return Err(ShardError::ManifestValidation(
+                        "offload plan includes a non-Engram tensor".into(),
+                    ));
+                }
+                matched += 1;
+                continue;
+            }
+            plan.active_vram_weight_bytes += tensor.byte_len;
+            if let TensorPlacement::Layer { layer_idx, .. } = placement {
+                plan.per_layer_active_vram_bytes[layer_idx as usize] += tensor.byte_len;
+            }
+        }
+        if matched != offloaded.len() {
+            return Err(ShardError::ManifestValidation(
+                "offload plan includes an unknown tensor".into(),
+            ));
+        }
+        Ok(plan)
+    }
+
     /// Enforce the exact same cumulative descriptor count and expanded-memory budgets as
     /// streaming deserialization so `split` can never publish a manifest rejected on load (`INV-2`, `INV-7`, `S2`).
     fn validate_memory_budgets(&self) -> Result<()> {
@@ -1894,6 +1948,12 @@ impl ModelManifest {
                 "manifest declares num_routed_experts > 0 with is_moe=false".to_string(),
             ));
         }
+        if self.num_experts_per_tok > crate::MAX_TOP_K {
+            return Err(ShardError::ManifestValidation(format!(
+                "num_experts_per_tok exceeds {}",
+                crate::MAX_TOP_K
+            )));
+        }
         if self.num_experts_per_tok > 0 && !self.is_moe {
             return Err(ShardError::ManifestValidation(
                 "manifest declares num_experts_per_tok > 0 with is_moe=false".to_string(),
@@ -1950,7 +2010,6 @@ impl ModelManifest {
                 self.num_layers
             )));
         }
-        let legal_cuts: HashSet<u32> = self.legal_cut_indices.iter().copied().collect();
 
         if self.shards.is_empty() || self.shards.len() > MAX_SHARDS {
             return Err(ShardError::ManifestValidation(format!(
@@ -1959,11 +2018,8 @@ impl ModelManifest {
             )));
         }
 
-        let total_declared_tensors: usize = self
-            .shards
-            .iter()
-            .map(|s| s.expected_tensors.len())
-            .sum();
+        let total_declared_tensors: usize =
+            self.shards.iter().map(|s| s.expected_tensors.len()).sum();
         let mut seen_ids: HashSet<&str> = HashSet::new();
         seen_ids
             .try_reserve(self.shards.len())
@@ -1994,22 +2050,24 @@ impl ModelManifest {
                 context: "manifest validation layer ranges".to_string(),
             })?;
 
-        let mut computed_per_layer_bytes = vec![0u64; n_layers];
-        let mut computed_attn_bytes = vec![0u64; n_layers];
-        let mut computed_dense_bytes = vec![0u64; n_layers];
-        let mut computed_moe_routed_bytes = vec![0u64; n_layers];
-        let mut computed_moe_shared_bytes = vec![0u64; n_layers];
-        let mut computed_moe_router_bytes = vec![0u64; n_layers];
-        let mut computed_engram_bytes = vec![0u64; n_layers];
-        let mut computed_expert_ids: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_layers];
-        let mut computed_layer_tensor_counts = vec![0usize; n_layers];
+        let layer_bytes = || crate::try_default_vec::<u64>(n_layers, "manifest layer byte table");
+        let mut computed_per_layer_bytes = layer_bytes()?;
+        let mut computed_attn_bytes = layer_bytes()?;
+        let mut computed_dense_bytes = layer_bytes()?;
+        let mut computed_moe_routed_bytes = layer_bytes()?;
+        let mut computed_moe_shared_bytes = layer_bytes()?;
+        let mut computed_moe_router_bytes = layer_bytes()?;
+        let mut computed_engram_bytes = layer_bytes()?;
+        let mut computed_expert_ids: Vec<BTreeSet<u32>> =
+            crate::try_default_vec(n_layers, "manifest layer experts")?;
+        let mut computed_layer_tensor_counts =
+            crate::try_default_vec::<usize>(n_layers, "manifest tensor counts")?;
 
         let mut computed_embed: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_norm: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_lm_head: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_engram: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_storage_bytes: u64 = 0;
-        let mut computed_total_engram_bytes: u64 = 0;
         let mut total_model_bytes: u64 = 0;
 
         for shard in &self.shards {
@@ -2053,9 +2111,6 @@ impl ModelManifest {
                     }
                     TensorPlacement::Shared(SharedBoundaryKind::Engram) => {
                         computed_engram.push(t);
-                        computed_total_engram_bytes = computed_total_engram_bytes
-                            .checked_add(t.byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("engram_bytes"))?;
                     }
                     TensorPlacement::Layer { layer_idx, role } => {
                         let idx = layer_idx as usize;
@@ -2099,9 +2154,6 @@ impl ModelManifest {
                                 computed_engram_bytes[idx] = computed_engram_bytes[idx]
                                     .checked_add(t.byte_len)
                                     .ok_or(ShardError::ArithmeticOverflow("engram_bytes"))?;
-                                computed_total_engram_bytes = computed_total_engram_bytes
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("total_engram_bytes"))?;
                             }
                         }
                     }
@@ -2115,7 +2167,9 @@ impl ModelManifest {
                         shard.shard_id
                     ))
                 })?;
-                if !legal_cuts.contains(&range.start) || !legal_cuts.contains(&range.end) {
+                if self.legal_cut_indices.binary_search(&range.start).is_err()
+                    || self.legal_cut_indices.binary_search(&range.end).is_err()
+                {
                     return Err(ShardError::ManifestValidation(format!(
                         "LayerRange shard '{}' [{}, {}) boundaries are not in legal_cut_indices",
                         shard.shard_id, range.start, range.end
@@ -2172,13 +2226,12 @@ impl ModelManifest {
                     )));
                 }
             }
-            let expected_layer_active_vram =
-                computed_per_layer_bytes[idx].saturating_sub(computed_engram_bytes[idx]);
+            let expected_layer_active_vram = computed_per_layer_bytes[idx];
             let actual_stat = &self.per_layer_stats[idx];
             if let Some(declared_active) = actual_stat.active_vram_bytes {
                 if declared_active != expected_layer_active_vram {
                     return Err(ShardError::ManifestValidation(format!(
-                        "per_layer_stats[{idx}].active_vram_bytes ({declared_active}) does not match non-Engram active weights total ({expected_layer_active_vram})"
+                        "per_layer_stats[{idx}].active_vram_bytes ({declared_active}) does not match resident layer weights ({expected_layer_active_vram})"
                     )));
                 }
             }
@@ -2226,8 +2279,6 @@ impl ModelManifest {
 
         // Reconcile optional split storage vs active VRAM weight accounting (deriving omitted
         // values from verified descriptors for base V1 compatibility while rejecting contradictions).
-        let computed_active_vram_bytes =
-            computed_storage_bytes.saturating_sub(computed_total_engram_bytes);
         if let Some(declared_storage) = self.storage_total_bytes {
             if declared_storage != computed_storage_bytes {
                 return Err(ShardError::ManifestValidation(format!(
@@ -2236,9 +2287,9 @@ impl ModelManifest {
             }
         }
         if let Some(declared_active) = self.active_vram_weight_bytes {
-            if declared_active != computed_active_vram_bytes {
+            if declared_active != computed_storage_bytes {
                 return Err(ShardError::ManifestValidation(format!(
-                    "active_vram_weight_bytes ({declared_active}) does not match non-Engram active weights total ({computed_active_vram_bytes})"
+                    "active_vram_weight_bytes ({declared_active}) does not match resident model weights ({computed_storage_bytes})"
                 )));
             }
         }

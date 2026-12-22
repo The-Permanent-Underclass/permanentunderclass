@@ -356,6 +356,11 @@ fn model_manifest_v1_exact_176_byte_roundtrip_and_negative_checks() {
         ModelManifestV1::unpack(&frontier_packed).unwrap(),
         frontier_moe
     );
+    frontier_moe.num_experts_per_tok = 33;
+    assert!(frontier_moe.pack().is_err());
+    let mut oversized = frontier_packed;
+    oversized[36..40].copy_from_slice(&33u32.to_le_bytes());
+    assert!(ModelManifestV1::unpack(&oversized).is_err());
 }
 
 #[test]

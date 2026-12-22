@@ -178,6 +178,9 @@ where
                     })?;
                     v_copy.push_str(&v);
                     files.push(v_copy);
+                    file_ids.try_reserve(1).map_err(|_| {
+                        de::Error::custom("memory allocation failed for weight_map file index")
+                    })?;
                     file_ids.insert(v, idx);
                     idx
                 };
@@ -210,10 +213,7 @@ where
             tensor_to_file.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             for win in tensor_to_file.windows(2) {
                 if win[0].0 == win[1].0 {
-                    return Err(de::Error::custom(format!(
-                        "duplicate JSON key '{}'",
-                        win[0].0
-                    )));
+                    return Err(de::Error::custom("duplicate JSON key in weight_map"));
                 }
             }
 
@@ -251,6 +251,7 @@ struct LoadedHfModel {
     files: Vec<SourceFileEntry>,
     /// Sorted by `descriptor.name`, deduplicated, stored in a fallible Vec (zero `BTreeMap`).
     tensors: Vec<SourceTensorRef>,
+    descriptor_bytes: usize,
     metadata: BTreeMap<String, String>,
 }
 
@@ -426,7 +427,19 @@ fn load_hf_model_sources(
 
             // Validate and open each unique shard file deterministically, stream-parsing headers
             // under a single cumulative `SourceDescriptorBudget` without buffering raw headers (`INV-7`, `S2`).
+            files
+                .try_reserve_exact(index.weight_map.files.len())
+                .map_err(|_| ShardError::MemoryLimitExceeded {
+                    requested_bytes: index
+                        .weight_map
+                        .files
+                        .len()
+                        .saturating_mul(std::mem::size_of::<SourceFileEntry>())
+                        as u64,
+                    context: "input shard table".to_owned(),
+                })?;
             for rel_file in &index.weight_map.files {
+                probe_alloc_headroom(METADATA_ENTRY_HEADROOM_BYTES, "source header reader")?;
                 validate_safe_rel_path(rel_file)?;
                 let (full_path, mut file, _) = input_dir.open_regular_rel(rel_file)?;
                 let header =
@@ -548,8 +561,57 @@ fn load_hf_model_sources(
         config_digest,
         files,
         tensors,
+        descriptor_bytes: desc_budget.expanded_bytes,
         metadata,
     })
+}
+
+// Probe *additional* space while metadata, descriptors and open input files are
+// still live. The allocator thus accounts for actual String/Vec capacities, the
+// process image and the caller's allocations under the same address-space limit.
+// Reserve 4 MiB for fixed I/O buffers, allocator slack and error handling.
+const SPLIT_HEADROOM: usize = 4 * 1024 * 1024;
+
+impl LoadedHfModel {
+    fn check_planning_space(&self, ranges: usize) -> Result<()> {
+        // Parallel counters + BTreeSet heads, bucket growth + expert nodes, plans.
+        let bytes = SPLIT_HEADROOM
+            .saturating_add((self.config.num_hidden_layers as usize).saturating_mul(192))
+            .saturating_add(self.tensors.len().saturating_mul(128))
+            .saturating_add(ranges.saturating_mul(512));
+        probe_alloc_headroom(bytes, "split planning memory budget")
+    }
+
+    fn check_staging_space(
+        &self,
+        shards: usize,
+        output: &Path,
+        largest_header: usize,
+    ) -> Result<()> {
+        // Names and shapes move into expected_tensors. Only shared summaries
+        // duplicate them (bounded by one full expanded descriptor set). Include
+        // simultaneous spec/interval scratch, validation sets and expert nodes.
+        let tensors = self
+            .tensors
+            .len()
+            .saturating_mul(256)
+            .saturating_add(self.descriptor_bytes);
+        let layers = (self.config.num_hidden_layers as usize)
+            .saturating_mul(std::mem::size_of::<LayerByteBreakdown>() + 128);
+        // Each shard pins two paths and descriptors plus rollback names, JSON
+        // and binary entries. Allow path growth and the header writer's 1.5x capacity.
+        let per_shard = output
+            .as_os_str()
+            .len()
+            .saturating_mul(4)
+            .saturating_add(4096);
+        let bytes = SPLIT_HEADROOM
+            .saturating_add(tensors)
+            .saturating_add(layers)
+            .saturating_add(shards.saturating_mul(per_shard))
+            .saturating_add(largest_header.saturating_mul(2));
+        probe_alloc_headroom(bytes, "split staging memory budget")
+    }
 }
 
 struct PlannedShard {
@@ -722,6 +784,7 @@ where
     )?;
     let num_layers = loaded.config.num_hidden_layers;
     validate_layer_ranges(&options.ranges, num_layers)?;
+    loaded.check_planning_space(options.ranges.len())?;
 
     let model_id = options
         .model_id
@@ -743,19 +806,21 @@ where
     let mut norm_tensors: Vec<usize> = Vec::new();
     let mut lm_head_tensors: Vec<usize> = Vec::new();
     let mut engram_tensors: Vec<usize> = Vec::new();
-    let mut range_buckets: Vec<Vec<usize>> = vec![Vec::new(); options.ranges.len()];
+    let mut range_buckets: Vec<Vec<usize>> =
+        crate::try_default_vec(options.ranges.len(), "range buckets")?;
 
-    let mut per_layer_bytes = vec![0u64; n_layers];
-    let mut layer_attn_bytes = vec![0u64; n_layers];
-    let mut layer_dense_bytes = vec![0u64; n_layers];
-    let mut layer_moe_routed_bytes = vec![0u64; n_layers];
-    let mut layer_moe_shared_bytes = vec![0u64; n_layers];
-    let mut layer_moe_router_bytes = vec![0u64; n_layers];
-    let mut layer_engram_bytes = vec![0u64; n_layers];
-    let mut layer_expert_ids: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_layers];
-    let mut layer_tensor_counts = vec![0usize; n_layers];
+    let layer_bytes = || crate::try_default_vec::<u64>(n_layers, "split layer byte table");
+    let mut per_layer_bytes = layer_bytes()?;
+    let mut layer_attn_bytes = layer_bytes()?;
+    let mut layer_dense_bytes = layer_bytes()?;
+    let mut layer_moe_routed_bytes = layer_bytes()?;
+    let mut layer_moe_shared_bytes = layer_bytes()?;
+    let mut layer_moe_router_bytes = layer_bytes()?;
+    let mut layer_engram_bytes = layer_bytes()?;
+    let mut layer_expert_ids: Vec<BTreeSet<u32>> =
+        crate::try_default_vec(n_layers, "split layer experts")?;
+    let mut layer_tensor_counts = crate::try_default_vec::<usize>(n_layers, "split tensor counts")?;
     let mut storage_total_bytes: u64 = 0;
-    let mut total_engram_bytes: u64 = 0;
 
     let mut first_dtype: Option<TensorDtype> = None;
 
@@ -780,9 +845,6 @@ where
             }
             TensorPlacement::Shared(SharedBoundaryKind::Engram) => {
                 engram_tensors.push(tidx);
-                total_engram_bytes = total_engram_bytes
-                    .checked_add(byte_len)
-                    .ok_or(ShardError::ArithmeticOverflow("total_engram_bytes"))?;
             }
             TensorPlacement::Layer { layer_idx, role } => {
                 let idx = layer_idx as usize;
@@ -827,21 +889,11 @@ where
                         layer_engram_bytes[idx] = layer_engram_bytes[idx]
                             .checked_add(byte_len)
                             .ok_or(ShardError::ArithmeticOverflow("layer_engram_bytes"))?;
-                        total_engram_bytes = total_engram_bytes
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("total_engram_bytes"))?;
                     }
                 }
 
-                let range_pos = options
-                    .ranges
-                    .iter()
-                    .position(|r| r.contains(layer_idx))
-                    .ok_or_else(|| {
-                        ShardError::InvalidLayerRanges(format!(
-                            "layer {layer_idx} not covered by target ranges"
-                        ))
-                    })?;
+                // Ranges are validated, contiguous and sorted, and layer_idx < num_layers.
+                let range_pos = options.ranges.partition_point(|r| r.end <= layer_idx);
                 range_buckets[range_pos].push(tidx);
             }
         }
@@ -1010,6 +1062,7 @@ where
     // Preflight exact shard sizes, representable chunk counts (`<= u32::MAX`), chunks.idx byte
     // lengths, total model bytes, and binary V1 representability BEFORE touching output_dir (`INV-2`, `INV-7`).
     let mut planned_total_model_bytes: u64 = 0;
+    let mut largest_header = 0;
     for plan in &mut planned {
         let mut write_refs: Vec<WriteTensorSpecRef<'_>> = Vec::new();
         write_refs
@@ -1033,6 +1086,7 @@ where
             &BTreeMap::new(),
             MAX_SAFETENSORS_HEADER_BYTES,
         )?;
+        largest_header = largest_header.max(header_len as usize);
         let mut data_bytes: u64 = 0;
         for r in &write_refs {
             data_bytes = data_bytes
@@ -1110,6 +1164,8 @@ where
         )?;
     }
 
+    loaded.check_staging_space(planned.len(), &options.output_dir, largest_header)?;
+
     // Open/create output directory tree safely without following ANY symlink along any component.
     let output_dir = CheckedDir::ensure_dir_tree(&options.output_dir)?;
     // Refuse to clobber an already published immutable store (`INV-2`).
@@ -1162,12 +1218,13 @@ where
                 context: "shard expected_tensors".to_string(),
             })?;
         for &tidx in &plan.tensor_indices {
-            let desc = &loaded.tensors[tidx].descriptor;
+            // Assignment is one-to-one. Payload streaming only needs the offsets.
+            let desc = &mut loaded.tensors[tidx].descriptor;
             let byte_len = desc.byte_len();
             expected_tensors.push(ExpectedTensor {
-                name: desc.name.clone(),
+                name: std::mem::take(&mut desc.name),
                 dtype: desc.dtype,
-                shape: desc.shape.clone(),
+                shape: std::mem::take(&mut desc.shape),
                 byte_len,
             });
         }
@@ -1314,7 +1371,15 @@ where
 
     // Phase 2: Assemble, validate, stream-serialize (strictly enforcing `max_manifest_bytes`),
     // verify directly on the open descriptor, and pin `manifest.json` BEFORE publishing ANY file.
-    let mut per_layer_stats = Vec::with_capacity(n_layers);
+    drop(loaded.tensors);
+    drop(loaded.files);
+    let mut per_layer_stats = Vec::new();
+    per_layer_stats
+        .try_reserve_exact(n_layers)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: (n_layers * std::mem::size_of::<LayerByteBreakdown>()) as u64,
+            context: "split layer statistics".to_owned(),
+        })?;
     let mut observed_moe = false;
     for idx in 0..n_layers {
         let num_experts_present = u32::try_from(layer_expert_ids[idx].len())
@@ -1334,14 +1399,13 @@ where
             moe_shared_bytes: layer_moe_shared_bytes[idx],
             moe_router_bytes: layer_moe_router_bytes[idx],
             engram_bytes: layer_engram_bytes[idx],
-            active_vram_bytes: Some(per_layer_bytes[idx].saturating_sub(layer_engram_bytes[idx])),
+            active_vram_bytes: Some(per_layer_bytes[idx]),
             is_moe: is_moe_layer,
             num_routed_experts_present: num_experts_present,
         });
     }
 
     let legal_cut_indices: Vec<u32> = (0..=num_layers).collect();
-    let active_vram_weight_bytes = storage_total_bytes.saturating_sub(total_engram_bytes);
 
     let manifest = ModelManifest {
         manifest_version: MANIFEST_JSON_VERSION,
@@ -1370,7 +1434,7 @@ where
         recurrent_state_bytes_per_layer: loaded.config.recurrent_state_bytes_per_layer.unwrap_or(0),
         csa_window_size: loaded.config.csa_window_size,
         storage_total_bytes: Some(storage_total_bytes),
-        active_vram_weight_bytes: Some(active_vram_weight_bytes),
+        active_vram_weight_bytes: Some(storage_total_bytes),
         tied_embeddings: loaded.config.tie_word_embeddings.unwrap_or(false),
         chunk_size: options.chunk_size,
         config_digest: hex::encode(loaded.config_digest),
@@ -1383,7 +1447,7 @@ where
         source_metadata: loaded.metadata,
     };
 
-    manifest.validate()?;
+    // Conversion first validates the complete JSON manifest, then the V1 records.
     let _ = manifest.to_binary_v1()?;
 
     let mut manifest_staged = stage.dir.create_exclusive_staged("manifest.json", true)?;

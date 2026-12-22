@@ -26,6 +26,9 @@ pub const NONE_U16: u16 = u16::MAX;
 /// (`layer_end` is `u16` with `0xFFFF` reserved for `NONE_U16`).
 pub const MAX_MODEL_LAYERS: u32 = (NONE_U16 - 1) as u32;
 
+/// Maximum number of routed experts selected per token.
+pub const MAX_TOP_K: u32 = 32;
+
 /// Bit flags for `ModelManifestV1::flags` (V1 wire contract).
 pub const MODEL_FLAG_IS_MOE: u16 = 1 << 0;
 pub const MODEL_FLAG_HAS_MLA: u16 = 1 << 1;
@@ -171,6 +174,11 @@ impl ModelManifestV1 {
                 "ModelManifestV1 declares num_experts_per_tok > 0 without MODEL_FLAG_IS_MOE"
                     .to_string(),
             ));
+        }
+        if self.num_experts_per_tok > MAX_TOP_K {
+            return Err(ShardError::BinaryCodec(format!(
+                "ModelManifestV1 num_experts_per_tok exceeds {MAX_TOP_K}"
+            )));
         }
         if self.num_routed_experts > 0 && self.num_experts_per_tok > self.num_routed_experts {
             return Err(ShardError::BinaryCodec(format!(

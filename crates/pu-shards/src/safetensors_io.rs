@@ -492,10 +492,7 @@ pub(crate) fn validate_metadata_map_budget(
     let mut expanded: u64 = 0;
     for (k, v) in metadata {
         if k.len() > MAX_METADATA_KEY_BYTES {
-            return Err(ShardError::ManifestValidation(format!(
-                "source_metadata key length ({} bytes) exceeds maximum allowed {MAX_METADATA_KEY_BYTES} bytes",
-                k.len()
-            )));
+            return Err(metadata_key_too_long(k.len(), MAX_METADATA_KEY_BYTES));
         }
         if v.len() > MAX_METADATA_VALUE_BYTES {
             return Err(ShardError::ManifestValidation(format!(
@@ -599,7 +596,9 @@ struct FallibleMetadataStringSeed<'a, const MAX_BYTES: usize> {
     context: &'static str,
 }
 
-impl<'de, const MAX_BYTES: usize> DeserializeSeed<'de> for FallibleMetadataStringSeed<'_, MAX_BYTES> {
+impl<'de, const MAX_BYTES: usize> DeserializeSeed<'de>
+    for FallibleMetadataStringSeed<'_, MAX_BYTES>
+{
     type Value = String;
 
     fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
@@ -713,7 +712,7 @@ impl Visitor<'_> for DiscardedMetadataKeySeed<'_, '_> {
         }
         let digest = *blake3::hash(v.as_bytes()).as_bytes();
         if self.seen_hashes.contains(&digest) {
-            return Err(de::Error::custom(format!("duplicate JSON key '{v}'")));
+            return Err(de::Error::custom("duplicate JSON key in source_metadata"));
         }
         if self.seen_hashes.try_reserve(1).is_err() {
             let err = ShardError::MemoryLimitExceeded {
@@ -814,12 +813,11 @@ where
                 }
 
                 if self.retain {
-                    let Some(k) = map.next_key_seed(FallibleMetadataStringSeed::<
-                        MAX_METADATA_KEY_BYTES,
-                    > {
-                        deferred_error: self.deferred_error.as_deref_mut(),
-                        context: "manifest source_metadata key",
-                    })?
+                    let Some(k) =
+                        map.next_key_seed(FallibleMetadataStringSeed::<MAX_METADATA_KEY_BYTES> {
+                            deferred_error: self.deferred_error.as_deref_mut(),
+                            context: "manifest source_metadata key",
+                        })?
                     else {
                         break;
                     };
@@ -829,7 +827,7 @@ where
                         )));
                     }
                     if out.contains_key(&k) {
-                        return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
+                        return Err(de::Error::custom("duplicate JSON key in source_metadata"));
                     }
                     if let Err(err) = probe_alloc_headroom(
                         METADATA_VALUE_DECODE_HEADROOM_BYTES,
@@ -1003,16 +1001,6 @@ enum StringSink<'a> {
         max_bytes: usize,
         context: &'a str,
     },
-    /// Stream-hash decoded UTF-8 bytes with BLAKE3-256 and track length in O(1) stack memory
-    /// (zero heap allocation, used for key-uniqueness verification without retaining keys).
-    HashAndCount {
-        hasher: blake3::Hasher,
-        decoded_bytes: usize,
-        max_bytes: usize,
-        preview: [u8; 64],
-        preview_len: usize,
-        context: &'a str,
-    },
     /// Write into a fixed stack buffer (e.g. dtype or tensor object field name).
     Fixed {
         buf: &'a mut [u8],
@@ -1045,33 +1033,6 @@ impl StringSink<'_> {
                         ),
                     ));
                 }
-                *decoded_bytes = next;
-                Ok(())
-            }
-            Self::HashAndCount {
-                hasher,
-                decoded_bytes,
-                max_bytes,
-                preview,
-                preview_len,
-                context,
-            } => {
-                let next = decoded_bytes.saturating_add(bytes.len());
-                if next > *max_bytes {
-                    return Err(json_custom_err(
-                        *context,
-                        format!(
-                            "string length ({next} bytes) exceeds maximum allowed {} bytes",
-                            *max_bytes
-                        ),
-                    ));
-                }
-                if *preview_len < preview.len() {
-                    let take = (preview.len() - *preview_len).min(bytes.len());
-                    preview[*preview_len..*preview_len + take].copy_from_slice(&bytes[..take]);
-                    *preview_len += take;
-                }
-                hasher.update(bytes);
                 *decoded_bytes = next;
                 Ok(())
             }
@@ -1126,6 +1087,12 @@ impl StringSink<'_> {
             }
         }
     }
+}
+
+fn metadata_key_too_long(actual: usize, max: usize) -> ShardError {
+    ShardError::ManifestValidation(format!(
+        "source_metadata key length ({actual} bytes) exceeds maximum allowed {max} bytes"
+    ))
 }
 
 fn tensor_name_too_long(actual: usize, max: usize) -> ShardError {
@@ -1436,39 +1403,34 @@ impl<R: Read> SafetensorsJsonParser<R> {
         let mut expanded_bytes: u64 = 0;
         let max_expanded = MAX_METADATA_EXPANDED_BYTES as u64;
 
+        // Decode into one bounded scratch buffer in both modes. Escaped and literal
+        // keys have the same UTF-8 limit and are never included in diagnostics.
+        let mut key_buf = [0u8; MAX_METADATA_KEY_BYTES];
         loop {
-            if retain {
-                if metadata_out.len() >= MAX_METADATA_ENTRIES {
-                    return Err(self.syntax_err(format!(
-                        "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
-                    )));
-                }
-                let remaining_key_budget = max_expanded
-                    .saturating_sub(expanded_bytes)
-                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64);
-                let key_limit =
-                    usize::try_from(remaining_key_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
-                let mut key_sink = StringSink::FallibleString {
-                    out: String::new(),
-                    max_bytes: key_limit,
-                    context: "safetensors __metadata__ key",
-                };
-                self.read_string(&mut key_sink)?;
-                let key = match key_sink {
-                    StringSink::FallibleString { out, .. } => out,
-                    _ => unreachable!(),
-                };
-                self.expect_byte(b':')?;
+            if metadata_out.len().max(seen_key_hashes.len()) >= MAX_METADATA_ENTRIES {
+                return Err(self.syntax_err(format!(
+                    "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
+                )));
+            }
+            let mut key_len = 0;
+            self.read_string(&mut StringSink::Fixed {
+                buf: &mut key_buf,
+                len: &mut key_len,
+                too_long_err: metadata_key_too_long,
+            })?;
+            let key = std::str::from_utf8(&key_buf[..key_len])
+                .map_err(|_| self.syntax_err("invalid UTF-8 in metadata key"))?;
+            self.expect_byte(b':')?;
+            expanded_bytes += (MAP_ENTRY_OVERHEAD_BYTES + key_len) as u64;
+            let val_limit = max_expanded
+                .checked_sub(expanded_bytes)
+                .ok_or_else(|| self.syntax_err("metadata expanded memory budget exceeded"))?
+                as usize;
 
-                if metadata_out.contains_key(&key) {
-                    return Err(self.syntax_err(format!("duplicate JSON key '{key}'")));
+            if retain {
+                if metadata_out.contains_key(key) {
+                    return Err(self.syntax_err("duplicate JSON key in __metadata__"));
                 }
-                let remaining_val_budget = max_expanded
-                    .saturating_sub(expanded_bytes)
-                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64)
-                    .saturating_sub(key.len() as u64);
-                let val_limit =
-                    usize::try_from(remaining_val_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
                 let mut val_sink = StringSink::FallibleString {
                     out: String::new(),
                     max_bytes: val_limit,
@@ -1479,74 +1441,24 @@ impl<R: Read> SafetensorsJsonParser<R> {
                     StringSink::FallibleString { out, .. } => out,
                     _ => unreachable!(),
                 };
-                let entry_cost = metadata_entry_expanded_bytes(&key, &val)?;
-                expanded_bytes = expanded_bytes.saturating_add(entry_cost);
-                if expanded_bytes > max_expanded {
-                    return Err(self.syntax_err(format!(
-                        "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
-                    )));
-                }
-                probe_alloc_headroom(METADATA_ENTRY_HEADROOM_BYTES, "safetensors __metadata__ map")?;
-                metadata_out.insert(key, val);
+                expanded_bytes += val.len() as u64;
+                probe_alloc_headroom(
+                    METADATA_ENTRY_HEADROOM_BYTES,
+                    "safetensors __metadata__ map",
+                )?;
+                metadata_out.insert(key.to_owned(), val);
             } else {
-                // Stream-validate key and value in O(1) per-entry memory using BLAKE3-256 key
-                // digests (~192 KiB worst case for MAX_METADATA_ENTRIES) and enforce the EXACT
-                // same entry-count and expanded-byte policy as `retain == true` (`INV-2`, `INV-7`).
-                if seen_key_hashes.len() >= MAX_METADATA_ENTRIES {
-                    return Err(self.syntax_err(format!(
-                        "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
-                    )));
-                }
-                let remaining_key_budget = max_expanded
-                    .saturating_sub(expanded_bytes)
-                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64);
-                let key_limit =
-                    usize::try_from(remaining_key_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
-                let mut key_sink = StringSink::HashAndCount {
-                    hasher: blake3::Hasher::new(),
-                    decoded_bytes: 0,
-                    max_bytes: key_limit,
-                    preview: [0u8; 64],
-                    preview_len: 0,
-                    context: "safetensors __metadata__ key",
-                };
-                self.read_string(&mut key_sink)?;
-                let (key_hash, key_len, preview, preview_len) = match key_sink {
-                    StringSink::HashAndCount {
-                        hasher,
-                        decoded_bytes,
-                        preview,
-                        preview_len,
-                        ..
-                    } => (
-                        *hasher.finalize().as_bytes(),
-                        decoded_bytes,
-                        preview,
-                        preview_len,
-                    ),
-                    _ => unreachable!(),
-                };
-                self.expect_byte(b':')?;
-
-                if seen_key_hashes.contains(&key_hash) {
-                    let preview_str = String::from_utf8_lossy(&preview[..preview_len]);
-                    return Err(self.syntax_err(format!("duplicate JSON key '{preview_str}'")));
-                }
-                seen_key_hashes.try_reserve(1).map_err(|_| {
-                    ShardError::MemoryLimitExceeded {
+                let key_hash = *blake3::hash(key.as_bytes()).as_bytes();
+                seen_key_hashes
+                    .try_reserve(1)
+                    .map_err(|_| ShardError::MemoryLimitExceeded {
                         requested_bytes: (seen_key_hashes.len().saturating_add(1) as u64)
                             .saturating_mul(32),
                         context: "safetensors __metadata__ key index".to_string(),
-                    }
-                })?;
-                seen_key_hashes.insert(key_hash);
-
-                let remaining_val_budget = max_expanded
-                    .saturating_sub(expanded_bytes)
-                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64)
-                    .saturating_sub(key_len as u64);
-                let val_limit =
-                    usize::try_from(remaining_val_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
+                    })?;
+                if !seen_key_hashes.insert(key_hash) {
+                    return Err(self.syntax_err("duplicate JSON key in __metadata__"));
+                }
                 let mut val_sink = StringSink::Discard {
                     decoded_bytes: 0,
                     max_bytes: val_limit,
@@ -1557,15 +1469,7 @@ impl<R: Read> SafetensorsJsonParser<R> {
                     StringSink::Discard { decoded_bytes, .. } => decoded_bytes,
                     _ => unreachable!(),
                 };
-                let entry_cost = (MAP_ENTRY_OVERHEAD_BYTES as u64)
-                    .saturating_add(key_len as u64)
-                    .saturating_add(val_len as u64);
-                expanded_bytes = expanded_bytes.saturating_add(entry_cost);
-                if expanded_bytes > max_expanded {
-                    return Err(self.syntax_err(format!(
-                        "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
-                    )));
-                }
+                expanded_bytes += val_len as u64;
             }
 
             self.skip_ws()?;
@@ -1674,11 +1578,8 @@ impl<R: Read> SafetensorsJsonParser<R> {
                     self.expect_byte(b']')?;
                     data_offsets = Some([start, end]);
                 }
-                other => {
-                    let unknown = String::from_utf8_lossy(other);
-                    return Err(self.syntax_err(format!(
-                        "unexpected field '{unknown}' in safetensors tensor descriptor"
-                    )));
+                _ => {
+                    return Err(self.syntax_err("unexpected field in safetensors tensor descriptor"))
                 }
             }
 
@@ -1869,20 +1770,11 @@ pub(crate) fn parse_safetensors_header_for_expected<R: Read>(
                 let Ok(exp_idx) = expected.binary_search_by(|t| t.name.as_str().cmp(key)) else {
                     return Err(ShardError::TensorListMismatch {
                         shard_id: shard_id.to_string(),
-                        details: format!("unexpected extra tensor '{key}'"),
+                        details: "unexpected extra tensor".to_owned(),
                     });
                 };
                 if seen[exp_idx] {
                     return Err(ShardError::DuplicateTensor(key.to_string()));
-                }
-                if seen_count >= expected.len() {
-                    return Err(ShardError::TensorListMismatch {
-                        shard_id: shard_id.to_string(),
-                        details: format!(
-                            "unexpected extra tensor '{key}' (header exceeds expected {} tensor(s))",
-                            expected.len()
-                        ),
-                    });
                 }
 
                 let fields = parser.parse_tensor_fields()?;
@@ -2630,6 +2522,47 @@ pub fn write_safetensors_from_slices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_keys_are_bounded_before_retention_or_value_decode() {
+        let path = Path::new("header");
+        for retain in [false, true] {
+            // Surrogate pairs each decode to four bytes. The extra byte must
+            // fail on its own, without requiring a closing quote or a value.
+            let key = "\\uD83D\\uDE00".repeat(MAX_METADATA_KEY_BYTES / 4);
+            let valid = format!(r#"{{"{key}":"ok"}}"#);
+            let mut parser = SafetensorsJsonParser::new(valid.as_bytes(), path);
+            let mut map = BTreeMap::new();
+            parser.parse_metadata_object(retain, &mut map).unwrap();
+            assert_eq!(map.len(), usize::from(retain));
+
+            let invalid = format!(r#"{{"{key}x"#);
+            let mut parser = SafetensorsJsonParser::new(invalid.as_bytes(), path);
+            let mut map = BTreeMap::new();
+            let err = parser.parse_metadata_object(retain, &mut map).unwrap_err();
+            assert!(matches!(err, ShardError::ManifestValidation(_)));
+            assert!(err.to_string().contains("key length (4097 bytes)"));
+            assert!(map.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_metadata_keys_are_redacted_in_header_and_manifest_errors() {
+        let input = r#"{"CANARY":"1","\u0043ANARY":"2"}"#;
+        for retain in [false, true] {
+            let mut parser = SafetensorsJsonParser::new(input.as_bytes(), Path::new("header"));
+            let header_err = parser
+                .parse_metadata_object(retain, &mut BTreeMap::new())
+                .unwrap_err();
+            let mut de = serde_json::Deserializer::from_str(input);
+            let manifest_err =
+                deserialize_bounded_metadata_map_mode(&mut de, retain, None).unwrap_err();
+            for err in [header_err.to_string(), manifest_err.to_string()] {
+                assert!(err.contains("duplicate JSON key"));
+                assert!(!err.contains("CANARY"));
+            }
+        }
+    }
 
     #[test]
     fn stream_header_serializer_enforces_size_limit_and_tensor_rank_bound() {
