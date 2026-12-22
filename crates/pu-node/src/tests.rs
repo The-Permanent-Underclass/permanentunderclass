@@ -66,9 +66,11 @@ fn exact_expert_ids_and_wide_cut_even_under_spot_policy() {
         .compare(&l, &verify::evidence([4; 32], class(), meta(), &b))
         .unwrap());
     b.moe_expert_ids.as_mut().unwrap().data[0] ^= 1;
-    assert!(!policy
-        .compare(&l, &verify::evidence([4; 32], class(), meta(), &b))
-        .unwrap());
+    let right = verify::evidence([4; 32], class(), meta(), &b);
+    assert!(!policy.compare(&l, &right).unwrap());
+    // A skipped FP audit cannot authorize a different discrete choice.
+    let sparse = verify::Policy::new(Mode::Spot, f64::MIN_POSITIVE, 1).unwrap();
+    assert!(!sparse.accepts(0, &l, &right).unwrap());
 }
 #[test]
 fn manifest_preserves_wide_hybrid_mx_layout_and_separate_storage() {
@@ -170,6 +172,93 @@ fn manifest_preserves_wide_hybrid_mx_layout_and_separate_storage() {
     );
 }
 #[test]
+fn sandboxed_mixed_mx_layer_preserves_all_32_actual_expert_picks() {
+    use serde::Deserialize;
+    use std::{process::Command, time::Duration};
+
+    #[derive(Deserialize)]
+    struct Reference {
+        x: Vec<f32>,
+        y: Vec<f32>,
+        ids: Vec<i32>,
+        weights: Vec<f32>,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let output = Command::new("python3")
+        .args(["-IB", "-c", include_str!("../tests/routed.py")])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let oracle: Reference = serde_json::from_slice(&output.stdout).unwrap();
+    let store = root.join("store");
+    let stage_range = LayerRange::new(0, 1).unwrap();
+    pu_shards::split_model(&pu_shards::SplitOptions::new(
+        root,
+        &store,
+        vec![stage_range],
+    ))
+    .unwrap();
+    let args = DonorArgs {
+        common: Common {
+            manifest: store.join("manifest.json"),
+            config: Some(root.join("config.json")),
+            identity_key: PathBuf::new(),
+            tor_socks: LoopbackProxyAddr::new(9050).unwrap(),
+            worker_python: "python3".into(),
+        },
+        stage_range,
+        client_pubkey: None,
+        tor_control: LoopbackProxyAddr::new(9051).unwrap(),
+        tor_cookie: PathBuf::new(),
+        max_rss_bytes: 4 << 30,
+        max_wall_ms: 60000,
+        scratch_root: root.into(),
+        peer_descriptor_out: PathBuf::new(),
+    };
+    let model = model::Model::load(&args.common).unwrap();
+    let assignment = worker::Assignment::prepare(&args, &model).unwrap();
+    let mut process = assignment
+        .launch_unless_stopped(&std::sync::atomic::AtomicBool::new(false))
+        .unwrap()
+        .unwrap();
+    let m = SessionMeta {
+        deadline_ms: worker::now() + Duration::from_secs(10).as_millis() as u64,
+        ..meta()
+    };
+    worker::reserve(&mut process, stage_range, m, 2).unwrap();
+    let bytes: Vec<_> = oracle.x.into_iter().flat_map(f32::to_le_bytes).collect();
+    let input = model::row(&bytes, 0, model.width);
+    let mut cut = worker::forward(&mut process, &model, m, input).unwrap();
+    process.shutdown().unwrap();
+    assert_eq!(process.supervisor().active_reservations(), 0);
+    assert_eq!(cut.kv_anchor, worker::anchor([0; 32], m));
+    let ids = cut.moe_expert_ids.as_ref().unwrap();
+    assert_eq!(ids.shape, [1, 1, 32]);
+    assert_eq!(
+        ids.data,
+        oracle
+            .ids
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    for (tensor, expected) in [
+        (&cut.hidden_states, oracle.y),
+        (cut.moe_router_weights.as_ref().unwrap(), oracle.weights),
+    ] {
+        assert_eq!(tensor.data.len(), 4 * expected.len());
+        for (&bytes, y) in tensor.data.as_chunks::<4>().0.iter().zip(expected) {
+            assert!((f32::from_le_bytes(bytes) - y).abs() <= 1e-5);
+        }
+    }
+    assert!(verify::valid(&model, &cut, m));
+    cut.moe_router_weights.as_mut().unwrap().data.fill(0);
+    assert!(!verify::valid(&model, &cut, m));
+}
+
+#[test]
 fn pilot_rates_roundtrip_without_changing_the_observed_fraction() {
     // The pilot has three prompt rows and eight sampled rows in a trial.
     for selected in 0..=11 {
@@ -185,6 +274,31 @@ fn spot_probability_has_no_unverified_mode() {
     }
     assert!(verify::Policy::new(Mode::Spot, 1., 0).is_err());
 }
+#[test]
+fn local_inputs_reject_oversize_and_symlinks_including_parent_directories() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tokenizer.json");
+    fs::write(&file, b"data").unwrap();
+    assert_eq!(model::bounded(&file, 4).unwrap(), b"data");
+    assert!(model::bounded(&file, 3).is_err());
+    let alias = dir.path().join("alias");
+    symlink(&file, &alias).unwrap();
+    assert!(model::bounded(&alias, 4).is_err());
+    let parent = dir.path().join("parent");
+    symlink(dir.path(), &parent).unwrap();
+    assert!(model::bounded(&parent.join("tokenizer.json"), 4).is_err());
+}
+
+#[test]
+fn reject_weak_and_malformed_pins_before_publication_or_routing() {
+    for pin in ["00".repeat(32), "00".repeat(31), "zz".repeat(32)] {
+        assert!(donor::peer_key(&pin).is_err());
+    }
+    let valid = pu_net::NodeIdentity::generate().unwrap().public_key();
+    assert_eq!(donor::peer_key(&hex::encode(valid)).unwrap(), valid);
+}
+
 #[test]
 fn donor_boundary_rejects_wrong_positions_width_and_nan() {
     let mut cut = model::row(&1.0f32.to_le_bytes(), 0, 1);

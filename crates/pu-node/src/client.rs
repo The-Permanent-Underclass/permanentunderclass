@@ -1,6 +1,6 @@
 use crate::{
     admission::{Layer, Router},
-    donor::PeerDescriptor,
+    donor::{peer_key, PeerDescriptor},
     model::{self, Model},
     pilot::Measurement,
     random,
@@ -52,7 +52,7 @@ impl RoutePlan {
             let class = model.class(r);
             let pin = |d: PeerDescriptor| -> Fallible<Donor> {
                 let address: OnionV3Addr = d.onion.parse()?;
-                if d.ed25519_pubkey != hex::encode(address.ed25519_pubkey())
+                if peer_key(&d.ed25519_pubkey)? != address.ed25519_pubkey()
                     || d.stage_range != r
                     || d.arith_class_id != hex::encode(class.class_id())
                     || d.model_digest != hex::encode(model.digest)
@@ -374,9 +374,10 @@ pub fn run(args: Client) -> Fallible<()> {
         TorConfig::new(socks, control, GuardPolicy::PolicyA)?,
         &[0; 32],
     );
-    let route = Route::new(
+    let route = Route::for_model(
         TorDialer::new(Arc::new(backend), identity),
         Duration::from_millis(args.rpc_timeout_ms),
+        &model,
     )?;
     Driver {
         route,

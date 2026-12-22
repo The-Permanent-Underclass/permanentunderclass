@@ -66,9 +66,13 @@ fn rate(success: u64, n: u64) -> Option<f64> {
 
 fn cell(samples: &[Sample], trial: Trial, reference: &Reference) -> Fallible<Value> {
     let rows: Vec<_> = samples.iter().filter(|s| s.trial == trial).collect();
+    let controls: Vec<_> = samples
+        .iter()
+        .filter(|s| s.trial == Trial::Control)
+        .collect();
     let n = rows.len();
     let lost = rows.iter().filter(|s| s.tokens != reference.tokens).count();
-    if rows.is_empty() || rows.iter().any(|s| s.tokens.len() != TOKENS) {
+    if rows.is_empty() || n != controls.len() || rows.iter().any(|s| s.tokens.len() != TOKENS) {
         return Err("samples".into());
     }
     let itl = distribution(
@@ -91,6 +95,10 @@ fn cell(samples: &[Sample], trial: Trial, reference: &Reference) -> Fallible<Val
         }) {
             return Err("fault".into());
         }
+        cell["matches_control"] = json!(rows
+            .iter()
+            .zip(controls)
+            .all(|(s, control)| s.tokens == control.tokens));
         cell["detection_delay_ms"] = distribution(rows.iter().filter_map(|s| s.detection));
         cell["recovery_ms"] = distribution(rows.iter().filter_map(|s| s.recovery));
         cell["lost_tokens"] = json!(rows
@@ -159,10 +167,15 @@ pub(super) fn write(
     let clean = count(|c| c.clean);
     let hits = count(|c| c.detected);
     let alarms = count(|c| c.false_alarms);
-    let any = controls
-        .iter()
-        .filter(|s| s.last.counts.selections != 0)
-        .count();
+    // Repeated draws have a different statistical unit: a whole generation
+    // with at least one event, not the sum of its individual observations.
+    let trials_with = |get: fn(&Counts) -> u64| {
+        controls.iter().filter(|s| get(&s.last.counts) != 0).count() as u64
+    };
+    let any = trials_with(|c| c.selections);
+    let any_hit = trials_with(|c| c.detected);
+    let any_alarm = trials_with(|c| c.false_alarms);
+    let trials = controls.len() as u64;
     let inverted = controls.iter().map(|s| s.last.inverted).sum::<u64>();
     let tested = controls.iter().map(|s| s.last.tested).sum::<u64>();
     let p = 1. / STAGES.len() as f64;
@@ -190,11 +203,16 @@ pub(super) fn write(
         "perturbation":{
             "target_stage":TARGET, "selections":selected, "true_positives":hits, "tpr":rate(hits,selected),
             "clean_checks":clean, "false_alarms":alarms, "fpr":rate(alarms,clean),
-            "single_draw":{"n":draws,"selection_rate":rate(selected,draws),"expected":p},
+            "single_draw":{
+                "n":draws,"selection_rate":rate(selected,draws),"expected":p,
+                "selections":selected,"true_positives":hits,"tpr":rate(hits,selected),
+                "clean_checks":clean,"false_alarms":alarms,"fpr":rate(alarms,clean)
+            },
             "multi_draw":{
-                "n":controls.len(), "draws_per_trial":rounds,
-                "selection_rate":any as f64/controls.len() as f64,
-                "expected":1.-(1.-p).powf(rounds as f64)
+                "n":trials, "draws_per_trial":rounds,
+                "selection_rate":rate(any,trials),"expected":1.-(1.-p).powf(rounds as f64),
+                "selections":any,"true_positives":any_hit,"tpr":rate(any_hit,any),
+                "clean_checks":trials,"false_alarms":any_alarm,"fpr":rate(any_alarm,trials)
             }
         },
         "stage0_inversion":{"n":tested,"recovered":inverted,"recovery_rate":rate(inverted,tested)}

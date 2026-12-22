@@ -39,24 +39,31 @@ pub fn valid(model: &Model, cut: &Cut, meta: SessionMeta) -> bool {
                 && ids.dtype == DType::Int32
                 && w.dtype == DType::FP32
                 && ids.shape == [1, 1, k]
-                && w.shape == ids.shape =>
+                && w.shape == ids.shape
+                && ids.data.len() == k as usize * 4
+                && w.data.len() == ids.data.len() =>
         {
             let picks = ids.data.as_chunks::<4>().0;
+            // The closed routed SwiGLU kernel normalizes the selected scores
+            // in FP32. Bound roundoff without accepting all-zero routing.
+            let mut sum = 0.0f64;
             picks.iter().enumerate().all(|(i, id)| {
                 u32::from_le_bytes(*id) < model.manifest.num_routed_experts
                     && !picks[..i].contains(id)
-            }) && w
-                .data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|b| (0.0..=1.0).contains(&f32::from_le_bytes(*b)))
+            }) && w.data.as_chunks::<4>().0.iter().all(|b| {
+                let weight = f32::from_le_bytes(*b);
+                sum += f64::from(weight);
+                (0.0..=1.0).contains(&weight)
+            }) && (sum - 1.0).abs() <= f64::from(f32::EPSILON) * f64::from(k + 2)
         }
         _ => false,
     };
     route
         && cut.hidden_states.dtype == DType::FP32
         && cut.hidden_states.shape == [1, 1, model.width]
+        && cut.hidden_states.data.len() == model.width as usize * 4
+        && cut.position_ids.dtype == DType::Int32
+        && cut.position_ids.shape == [1, 1]
         && cut.position_ids.data == meta.seq_pos.to_le_bytes()
         && cut.logits_out.is_none()
         && cut.draft_mask.is_none()
@@ -96,9 +103,25 @@ impl Policy {
     }
     // Every checker maintains its own cache, even on unselected positions.
     // The selection secret never leaves this client.
-    pub fn selected(&self, pos: u32, stage: u16) -> bool {
-        self.spot
-            .is_none_or(|p| p.select_step(&self.secret, pos.into(), stage))
+    pub fn accepts(&self, stage: u16, a: &StepEvidence, b: &StepEvidence) -> Fallible<bool> {
+        // Sampling controls only the floating-point comparison. Both peers
+        // already sent discrete routing evidence; never ignore a disagreement.
+        if a.peer == b.peer || a.meta != b.meta || a.arith_class != b.arith_class {
+            return Err("assignment".into());
+        }
+        if a.cut.moe_expert_ids != b.cut.moe_expert_ids
+            || a.cut.kv_anchor != b.cut.kv_anchor
+            || a.cut.position_ids != b.cut.position_ids
+        {
+            return Ok(false);
+        }
+        if self
+            .spot
+            .is_some_and(|p| !p.select_step(&self.secret, a.meta.seq_pos.into(), stage))
+        {
+            return Ok(true);
+        }
+        self.compare(a, b)
     }
     pub fn compare(&self, a: &StepEvidence, b: &StepEvidence) -> Fallible<bool> {
         if a.peer == b.peer {
@@ -126,10 +149,16 @@ impl Policy {
     }
     // Matched clean/fault arms on the same real cut. Exactly one random
     // stage per wave, one fixed target. Never send the probe downstream.
-    pub fn probe(&mut self, stage: u16, a: &StepEvidence, b: &StepEvidence) -> Fallible<()> {
-        if stage == crate::pilot::TARGET {
-            self.counts.draws += 1;
-        }
+    pub fn probe(
+        &mut self,
+        stage: u16,
+        a: &StepEvidence,
+        b: &StepEvidence,
+        fault: Option<&Cut>,
+    ) -> Fallible<()> {
+        // The caller injected the fault before the draw. Count unselected
+        // injections in the selection denominator, never in conditional TPR.
+        self.counts.draws += u64::from(fault.is_some());
         if !self
             .experiment
             .select_step(&self.secret, a.meta.seq_pos.into(), stage)
@@ -138,29 +167,12 @@ impl Policy {
         }
         self.counts.clean += 1;
         self.counts.false_alarms += u64::from(!self.compare(a, b)?);
-        if stage == crate::pilot::TARGET {
+        if let Some(cut) = fault {
             self.counts.selections += 1;
-            let mut changed = crate::model::row(
-                &a.cut.hidden_states.data,
-                a.meta.seq_pos,
-                a.cut.hidden_states.shape[2],
-            );
-            changed.kv_anchor = a.cut.kv_anchor;
-            perturb(&mut changed);
-            self.counts.detected += u64::from(!self.compare(
-                &StepEvidence {
-                    cut: &changed,
-                    ..*a
-                },
-                b,
-            )?);
+            self.counts.detected += u64::from(!self.compare(&StepEvidence { cut, ..*a }, b)?);
         }
         Ok(())
     }
-}
-
-pub fn perturb(cut: &mut Cut) {
-    cut.hidden_states.data[3] ^= 0x80;
 }
 
 #[cfg(test)]

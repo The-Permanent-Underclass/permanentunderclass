@@ -5,11 +5,19 @@ use crate::{
     client::Local,
     pilot::{Measurement, Trial},
     verify::{self, Policy},
-    ClientError, Snapshot, StagePool,
+    worker, ClientError, Snapshot, StagePool,
 };
-use pu_net::StreamRole;
-use pu_proto::{Cut, Frame, MsgType, SessionMeta};
-use std::time::Duration;
+use pu_net::{FrameLimits, StreamRole, TorDialer};
+use pu_proto::{Cut, Frame, MsgType, SessionMeta, SessionQuota};
+use std::{sync::Arc, time::Duration};
+
+// Keep position, router evidence and anchors unchanged. Only one FP32
+// sign bit differs between the paired clean and faulty observations.
+fn perturbed(input: &Cut) -> Cut {
+    let mut cut = copy_boundary(input);
+    cut.hidden_states.data[3] ^= 0x80;
+    cut
+}
 
 pub(crate) struct Audit {
     pub policy: Policy,
@@ -17,6 +25,19 @@ pub(crate) struct Audit {
 }
 
 impl Route {
+    pub(crate) fn for_model(
+        dialer: TorDialer,
+        timeout: Duration,
+        model: &crate::model::Model,
+    ) -> crate::Result<Self> {
+        let mut route = Self::new(dialer, timeout)?;
+        let cap = model.frame_limit();
+        // Two charged replies (primary and audit), each at most one row.
+        route.limits = FrameLimits::new(cap, Arc::new(SessionQuota::new(2 * cap)))
+            .map_err(|_| ClientError::InvalidPlan)?;
+        Ok(route)
+    }
+
     // Launch the independent sandboxes concurrently. A cold start has its own
     // admission deadline; it is not governed by the decode ITL budget.
     pub(crate) fn reserve_all(
@@ -96,35 +117,41 @@ impl Audit {
                         end,
                     };
                     let i = usize::from(id);
+                    // The position chain is deterministic, not an opaque vote.
+                    // Reject a bad primary before waiting for a second peer.
+                    let next = worker::anchor(anchors[i], expected.meta);
+                    let check = |e: &pu_verify::StepEvidence<'_>| {
+                        if !verify::valid(local.model, e.cut, expected.meta)
+                            || e.cut.kv_anchor != next
+                            || target.is_some_and(|a| a[i] != e.cut.kv_anchor)
+                        {
+                            return Err(Fault::Peer(e.peer));
+                        }
+                        Ok(())
+                    };
                     primary.evidence(MsgType::ForwardResp, expected, |left| {
+                        check(&left)?;
                         checker.evidence(MsgType::VerifyResp, expected, |right| {
-                            for e in [&left, &right] {
-                                if !verify::valid(local.model, e.cut, expected.meta)
-                                    || target.is_some_and(|a| a[i] != e.cut.kv_anchor)
-                                {
-                                    return Err(Fault::Peer(e.peer));
-                                }
-                            }
+                            check(&right)?;
                             let mut left = left;
-                            let mut modified;
+                            let modified;
                             if id == pool.layers.start {
                                 if self.measurement.trial == Some(Trial::Control) {
+                                    let fault = (stage == crate::pilot::TARGET)
+                                        .then(|| perturbed(left.cut));
                                     self.policy
-                                        .probe(stage, &left, &right)
+                                        .probe(stage, &left, &right, fault.as_ref())
                                         .map_err(|_| ClientError::Runtime)?;
                                 }
                                 if self.measurement.inject(stage, pos) {
-                                    modified = copy_boundary(left.cut);
-                                    verify::perturb(&mut modified);
+                                    modified = perturbed(left.cut);
                                     left.cut = &modified;
                                 }
                             }
-                            if left.cut.kv_anchor != right.cut.kv_anchor
-                                || (self.policy.selected(pos, stage)
-                                    && !self
-                                        .policy
-                                        .compare(&left, &right)
-                                        .map_err(|_| ClientError::Runtime)?)
+                            if !self
+                                .policy
+                                .accepts(stage, &left, &right)
+                                .map_err(|_| ClientError::Runtime)?
                             {
                                 return Err(Fault::Dispute(Box::new(Dispute {
                                     layer: id,

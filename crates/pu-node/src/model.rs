@@ -1,6 +1,8 @@
 use crate::{worker, Common, Fallible};
 use pu_proto::{Cut, DType, TensorCut, MAX_VERIFY_FRAME_BYTES};
-use pu_shards::{load_manifest_file, LayerRange, ModelManifest, TensorDtype};
+use pu_shards::{
+    load_manifest_file, path_safety::CheckedDir, LayerRange, ModelManifest, TensorDtype,
+};
 use pu_verify::{ArithmeticClass, VendorId, WeightQuant};
 use serde_json::json;
 use std::{
@@ -11,9 +13,16 @@ use std::{
 };
 
 pub fn bounded(path: &Path, limit: u64) -> Fallible<Vec<u8>> {
+    let path = std::path::absolute(path)?;
+    let parent = CheckedDir::open_existing(path.parent().ok_or("path")?)?;
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or("path")?;
+    let (_, file, size) = parent.open_regular_name(name)?;
+    if size > limit {
+        return Err("limit".into());
+    }
     let mut result = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut result)?;
-    if result.len() as u64 > limit {
+    file.take(size + 1).read_to_end(&mut result)?;
+    if result.len() as u64 != size {
         return Err("limit".into());
     }
     Ok(result)
@@ -169,13 +178,26 @@ impl Boundary {
         if !eps.is_finite() || eps <= 0.0 {
             return Err("boundary".into());
         }
-        let tokenizer = model.store.join("tokenizer.json");
-        let text = args.prompt_file.is_some() && tokenizer.is_file();
         let dir = tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()?;
-        let paths = worker::snapshot(model, dir.path(), None)?;
-        worker::package(dir.path())?;
+        // The manifest controls shard and chunk-index names. Never put a
+        // directory containing either on the interpreter's module search path.
+        let weights = dir.path().join("weights");
+        std::fs::create_dir(&weights)?;
+        let paths = worker::snapshot(model, &weights, None)?;
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir(&runtime)?;
+        worker::package(&runtime)?;
+        let tokenizer = dir.path().join("tokenizer.json");
+        let text = args.prompt_file.is_some()
+            && CheckedDir::open_existing(&model.store)?
+                .exists_no_follow("tokenizer.json")?
+                .is_some();
+        if text {
+            let data = bounded(&model.store.join("tokenizer.json"), 128 << 20)?;
+            File::create_new(&tokenizer)?.write_all(&data)?;
+        }
         let vocab = model.manifest.vocab_size;
         let width = model.width;
         let cfg = json!({
@@ -185,7 +207,7 @@ impl Boundary {
         });
         let child = Command::new(&args.common.worker_python)
             .args(["-IB", "-c", include_str!("../python/boundary.py")])
-            .arg(dir.path())
+            .arg(runtime)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

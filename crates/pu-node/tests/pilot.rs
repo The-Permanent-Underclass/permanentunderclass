@@ -49,6 +49,7 @@ fn live_tor_public_pilot() {
             assert!(d["p95"].as_f64().unwrap() >= d["p50"].as_f64().unwrap());
         }
         if suite != "control" {
+            assert_eq!(cell["matches_control"], true);
             for key in [
                 "leaked_workers",
                 "lost_tokens",
@@ -97,6 +98,12 @@ fn live_tor_public_pilot() {
         assert!(p["tpr"].is_null());
     }
     assert_eq!(p["fpr"], 0.);
+    for arm in ["single_draw", "multi_draw"] {
+        assert_eq!(p[arm]["tpr"], p["tpr"]);
+        assert_eq!(p[arm]["fpr"], 0.);
+        assert_eq!(p[arm]["selections"], p[arm]["true_positives"]);
+        assert_eq!(p[arm]["clean_checks"], p[arm]["n"]);
+    }
     assert_eq!(r["stage0_inversion"]["n"], 3);
     assert_eq!(r["stage0_inversion"]["recovery_rate"], 1.);
     let sums = fs::read_to_string(work.join("BLAKE3SUMS")).unwrap();

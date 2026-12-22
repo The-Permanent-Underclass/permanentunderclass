@@ -9,13 +9,16 @@ pub(crate) use super::{
     session::now,
 };
 use crate::{model::Model, DonorArgs, Fallible};
-use pu_proto::{Cut, DType, Frame, SessionMeta, SessionQuota, TensorCut, MAX_VERIFY_FRAME_BYTES};
+use pu_proto::{Cut, DType, Frame, SessionMeta, SessionQuota, TensorCut};
 use pu_sandbox::{Opcode, PythonRuntime, SandboxConfig, SandboxedWorker};
 use pu_shards::LayerRange;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -104,20 +107,45 @@ impl Assignment {
         })
     }
 
-    pub fn launch(&self) -> Fallible<SandboxedWorker> {
+    pub fn launch_unless_stopped(&self, stop: &AtomicBool) -> Fallible<Option<SandboxedWorker>> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut worker = SandboxedWorker::spawn(self.config.clone())?;
         let status = worker.isolation_status();
         if !status.landlock_fs_enforced || !status.rlimits_applied || !status.seccomp_net_denied {
             return Err("isolation".into());
         }
-        echo(
-            &mut worker,
-            Opcode::LoadStage,
-            Frame::Hello {
-                nonce: self.stage.commitment,
-            },
-        )?;
-        Ok(worker)
+        // A signal can arrive during a cold LoadStage, before a peer stream
+        // exists. Interrupt the IPC rather than waiting for its 30 s deadline.
+        let kill = worker.cancellation();
+        let loaded = thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                echo(
+                    &mut worker,
+                    Opcode::LoadStage,
+                    Frame::Hello {
+                        nonce: self.stage.commitment,
+                    },
+                )
+                .is_ok()
+            });
+            while !task.is_finished() {
+                if stop.load(Ordering::Acquire) {
+                    kill.cancel();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            task.join().unwrap_or(false)
+        });
+        if stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if !loaded {
+            return Err("exchange".into());
+        }
+        Ok(Some(worker))
     }
 }
 
@@ -154,6 +182,18 @@ pub(crate) fn valid(cut: &Cut, width: u32, pos: u32) -> bool {
     cuts::valid(cut, width, pos) && cut.position_ids.data == pos.to_le_bytes()
 }
 
+pub(crate) fn anchor(previous: [u8; 32], meta: SessionMeta) -> [u8; 32] {
+    let start = u32::from(meta.stage_id);
+    cuts::next(
+        previous,
+        meta.seq_pos,
+        LayerRange {
+            start,
+            end: start + 1,
+        },
+    )
+}
+
 pub(crate) fn forward(
     worker: &mut SandboxedWorker,
     model: &Model,
@@ -161,9 +201,9 @@ pub(crate) fn forward(
     input: Cut,
 ) -> Fallible<Cut> {
     let id = u32::from(meta.stage_id);
-    let expected = cuts::next(input.kv_anchor, meta.seq_pos, LayerRange::new(id, id + 1)?);
+    let expected = anchor(input.kv_anchor, meta);
     let request = Frame::ForwardReq { meta, cut: input };
-    let quota = SessionQuota::new(MAX_VERIFY_FRAME_BYTES);
+    let quota = SessionQuota::new(model.frame_limit());
     let reply = exchange(worker, Opcode::StageFwd, &request, &quota).map_err(|_| "exchange")?;
     let Frame::ForwardResp { cut, .. } = &*reply else {
         return Err("reply".into());
@@ -191,6 +231,9 @@ pub(crate) fn forward(
             shape: vec![1, 1, k],
             data: weights.to_vec(),
         });
+    }
+    if !crate::verify::valid(model, &out, meta) {
+        return Err("reply".into());
     }
     Ok(out)
 }

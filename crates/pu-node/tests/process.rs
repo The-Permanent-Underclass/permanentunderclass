@@ -212,6 +212,107 @@ fn measured(root: &Path, port: u16, reference: &Value, host: &Child, trial: &str
     fs::remove_file(path).unwrap();
 }
 
+// Exercise the donor independently of the well-behaved coordinator. Each
+// transport connection uses a fresh isolation scope, including the replay.
+fn stale_and_shutdown(
+    host: &mut Child,
+    client: NodeIdentity,
+    descriptor: &Value,
+    proxy: &proxy::Proxy,
+) {
+    use pu_net::{
+        CTorBackend, FrameLimits, GuardPolicy, IsolationCred, OnionV3Addr, StreamRole, TorConfig,
+        TorDialer,
+    };
+    use pu_proto::{Cut, DType, Frame, SessionMeta, TensorCut};
+    use std::{sync::Arc, time::SystemTime};
+
+    let (socks, control) = proxy.endpoints();
+    let config = TorConfig::new(socks, control, GuardPolicy::PolicyA).unwrap();
+    let backend = CTorBackend::new(config, &[0; 32]);
+    let dialer = TorDialer::new(Arc::new(backend), client);
+    let addr: OnionV3Addr = descriptor["onion"].as_str().unwrap().parse().unwrap();
+    let connect = |slot, nonce| {
+        let auth = IsolationCred::new(nonce, StreamRole::Activation, slot).unwrap();
+        dialer
+            .dial_peer(&addr, &addr.ed25519_pubkey(), &auth, FrameLimits::default())
+            .unwrap()
+    };
+    let meta = SessionMeta {
+        session_nonce: [12; 16],
+        attempt_id: 27,
+        generation: 5,
+        stage_id: 0,
+        seq_pos: 0,
+        deadline_ms: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60000,
+    };
+    let reserve = Frame::ReserveKv {
+        meta,
+        max_tokens: 2,
+    };
+    let mut first = connect(0, meta.session_nonce);
+    first.write_frame(&reserve).unwrap();
+    assert!(*first.read_frame().unwrap() == reserve);
+    let pid = worker(host);
+    let cut = Cut {
+        hidden_states: TensorCut {
+            dtype: DType::FP32,
+            shape: vec![1, 1, 64],
+            data: vec![0; 256],
+        },
+        position_ids: TensorCut {
+            dtype: DType::Int32,
+            shape: vec![1, 1],
+            data: vec![0; 4],
+        },
+        kv_anchor: [0; 32],
+        moe_expert_ids: None,
+        moe_router_weights: None,
+        draft_mask: None,
+        logits_out: None,
+    };
+    first
+        .write_frame(&Frame::ForwardReq {
+            meta: SessionMeta {
+                generation: 4,
+                ..meta
+            },
+            cut,
+        })
+        .unwrap();
+    assert!(first.read_frame().is_err());
+    reaped(pid);
+
+    let mut replay = connect(1, meta.session_nonce);
+    replay.write_frame(&reserve).unwrap();
+    assert!(replay.read_frame().is_err());
+
+    let meta = SessionMeta {
+        session_nonce: [13; 16],
+        ..meta
+    };
+    let mut blocked = connect(0, meta.session_nonce);
+    let reserve = Frame::ReserveKv {
+        meta,
+        max_tokens: 2,
+    };
+    blocked.write_frame(&reserve).unwrap();
+    assert!(*blocked.read_frame().unwrap() == reserve);
+    let pid = worker(host);
+    kill_process(
+        Pid::from_raw(host.id().try_into().unwrap()).unwrap(),
+        Signal::INT,
+    )
+    .unwrap();
+    reaped(pid);
+    assert!(host.wait().unwrap().success());
+    assert!(blocked.read_frame().is_err());
+}
+
 #[test]
 fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     set_child_subreaper(Pid::from_raw(1)).unwrap();
@@ -295,9 +396,15 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     let plan = json!({"stages":[{"primary":d[0],"checker":d[3]},{"primary":d[1],"checker":d[4],"standbys":[d[2]]}]});
     let trap = proxy::local();
     trap.set_nonblocking(true).unwrap();
-    for addr in ["127.0.0.1:1", "CANARY.example:443"] {
+    for (field, bad) in [
+        ("onion", json!("127.0.0.1:1")),
+        ("onion", json!("CANARY.example:443")),
+        ("ed25519_pubkey", d[0]["ed25519_pubkey"].clone()),
+        ("arith_class_id", json!("00".repeat(32))),
+        ("model_digest", json!("00".repeat(32))),
+    ] {
         let mut invalid = plan.clone();
-        invalid["stages"][1]["standbys"][0]["onion"] = json!(addr);
+        invalid["stages"][1]["standbys"][0][field] = bad;
         fs::write(root.join("route.json"), invalid.to_string()).unwrap();
         let reply = client(root, trap.local_addr().unwrap().port())
             .arg("--acknowledge-tier0-warning")
@@ -353,6 +460,7 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
             .collect::<Vec<_>>(),
         expected[5..]
     );
+    stale_and_shutdown(&mut hosts.0[0], identity, &d[0], &proxy);
     for h in &mut hosts.0 {
         if h.try_wait().unwrap().is_none() {
             kill_process(

@@ -32,6 +32,17 @@ pub struct PeerDescriptor {
     pub max_rss_bytes: u64,
 }
 
+// TorListener::accept constructs its TLS verifier before blocking on a
+// connection. Reject unusable pins before ADD_ONION, not in the accept loop.
+pub(crate) fn peer_key(hex_key: &str) -> Fallible<[u8; 32]> {
+    let mut key = [0; 32];
+    hex::decode_to_slice(hex_key, &mut key)?;
+    if ed25519_dalek::VerifyingKey::from_bytes(&key)?.is_weak() {
+        return Err("pin".into());
+    }
+    Ok(key)
+}
+
 fn limits(model: &Model) -> Fallible<FrameLimits> {
     // Reserve space for exactly one FP32 row plus PU01 metadata, descriptors,
     // position, anchor and both routing columns (up to 32 experts).
@@ -47,17 +58,14 @@ pub fn run(args: DonorArgs) -> Fallible<()> {
     let model = Model::load(&args.common)?;
     let range = args.stage_range;
     model.check_range(range)?;
-    let assignment = worker::Assignment::prepare(&args, &model)?;
-    let (context, _) = worker::settings(&model)?;
     let identity = NodeIdentity::load(&args.common.identity_key)?;
-    let pin = match args.client_pubkey {
-        Some(key) => key,
-        None => String::from_utf8(model::bounded(
-            &args.common.identity_key.with_extension("client"),
-            128,
-        )?)?,
+    let client = match &args.client_pubkey {
+        Some(pin) => peer_key(pin)?,
+        None => {
+            let file = model::bounded(&args.common.identity_key.with_extension("client"), 128)?;
+            peer_key(std::str::from_utf8(&file)?.trim())?
+        }
     };
-    let client: [u8; 32] = hex::decode(pin.trim())?.try_into().map_err(|_| "pin")?;
     if client == identity.public_key() {
         return Err("pin".into());
     }
@@ -67,7 +75,9 @@ pub fn run(args: DonorArgs) -> Fallible<()> {
         GuardPolicy::PolicyA,
     )?;
     let backend = CTorBackend::from_cookie_file(config, &args.tor_cookie)?;
-    let mut warm = Some(assignment.launch()?);
+    let assignment = worker::Assignment::prepare(&args, &model)?;
+    let (context, _) = worker::settings(&model)?;
+    let mut warm = assignment.launch_unless_stopped(&stop)?;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -106,7 +116,10 @@ pub fn run(args: DonorArgs) -> Fallible<()> {
         };
         let mut worker = match warm.take() {
             Some(w) if w.supervisor().active_reservations() > 0 => w,
-            _ => assignment.launch()?,
+            _ => match assignment.launch_unless_stopped(&stop)? {
+                Some(worker) => worker,
+                None => break,
+            },
         };
         let cancel = link.cancel_handle()?;
         let kill = worker.cancellation();
