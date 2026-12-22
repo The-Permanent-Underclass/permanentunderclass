@@ -1,0 +1,156 @@
+use super::*;
+use std::{
+    fs,
+    os::unix::fs::{symlink, PermissionsExt},
+};
+
+fn create(path: &Path) -> CommitJournal {
+    CommitJournal::create(path, [2; 32], [3; 32], 2, &[1, 3, 5]).unwrap()
+}
+
+#[test]
+fn private_exclusive_regular_file_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let journal = create(&path);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    assert!(matches!(
+        CommitJournal::recover(&path),
+        Err(ClientError::JournalIo)
+    ));
+    assert!(CommitJournal::create(&path, [0; 32], [0; 32], 1, &[1]).is_err());
+    drop(journal);
+    let link = dir.path().join("link");
+    symlink(&path, &link).unwrap();
+    assert!(CommitJournal::recover(&link).is_err());
+    let alias = dir.path().join("alias");
+    symlink(dir.path(), &alias).unwrap();
+    assert!(CommitJournal::recover(alias.join("journal")).is_err());
+    assert!(CommitJournal::create(&alias.join("another"), [0; 32], [0; 32], 1, &[1]).is_err());
+    assert!(!dir.path().join("another").exists());
+    let hard = dir.path().join("hard");
+    fs::hard_link(&path, &hard).unwrap();
+    assert!(CommitJournal::recover(&path).is_err());
+    fs::remove_file(hard).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(CommitJournal::recover(&path).is_err());
+    assert!(CommitJournal::recover(dir.path()).is_err());
+}
+
+#[test]
+fn every_torn_commit_offset_recovers_then_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut journal = create(&path);
+    journal.commit(7, &[[4; 32], [5; 32]]).unwrap();
+    journal.rotate(Some([6; 32])).unwrap();
+    let nonce = journal.snapshot().session_nonce;
+    let id = journal.snapshot().attempt_id;
+    let prefix = fs::read(&path).unwrap();
+    journal.commit(9, &[[7; 32], [8; 32]]).unwrap();
+    drop(journal);
+    let full = fs::read(&path).unwrap();
+    for end in prefix.len()..full.len() {
+        fs::write(&path, &full[..end]).unwrap();
+        let mut recovered = CommitJournal::recover(&path).unwrap();
+        let s = recovered.snapshot();
+        assert!(fs::read(&path).unwrap() == prefix);
+        assert!(
+            s.session_nonce == nonce
+                && s.model_id_hash == [2; 32]
+                && s.generation == 1
+                && s.attempt_id == id
+        );
+        assert!(
+            s.committed_prefix == [1, 3, 5, 7]
+                && s.sampler_state
+                    == SamplerState {
+                        seed: [3; 32],
+                        draws: 1
+                    }
+        );
+        assert!(s.kv_anchors == [[4; 32], [5; 32]] && s.banned_peers == [[6; 32]]);
+        recovered.commit(9, &[[7; 32], [8; 32]]).unwrap();
+        assert!(fs::read(&path).unwrap() == full);
+    }
+}
+
+#[test]
+fn bad_crc_bad_chain_corrupt_length_and_splice_are_not_torn_tails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut journal = create(&path);
+    let genesis = fs::read(&path).unwrap().len();
+    journal.commit(7, &[[1; 32]; 2]).unwrap();
+    let first = fs::read(&path).unwrap().len();
+    journal.commit(9, &[[2; 32]; 2]).unwrap();
+    drop(journal);
+    let bytes = fs::read(&path).unwrap();
+    let reject = |bad: &[u8]| {
+        fs::write(&path, bad).unwrap();
+        assert!(matches!(
+            CommitJournal::recover(&path),
+            Err(ClientError::CorruptJournal)
+        ));
+        assert!(fs::read(&path).unwrap() == bad);
+    };
+    reject(&bytes[..genesis - 1]);
+    for pos in [
+        0,
+        HEADER,
+        genesis + HEADER + 1,
+        first + 4,
+        first + 8,
+        bytes.len() - 1,
+    ] {
+        let mut bad = bytes.clone();
+        bad[pos] ^= 1;
+        reject(&bad);
+    }
+    // A valid chain with an invalid CRC still fails, and vice versa.
+    let chain_start = bytes.len() - 32;
+    let crc_start = chain_start - 4;
+    let mut bad = bytes.clone();
+    bad[crc_start] ^= 1;
+    let updated = digest(
+        bytes[first - 32..first].try_into().unwrap(),
+        &bad[first..chain_start],
+    );
+    bad[chain_start..].copy_from_slice(&updated);
+    reject(&bad);
+    let mut bad = bytes.clone();
+    bad[first + HEADER + 1] ^= 1;
+    let crc = crc32c::crc32c(&bad[first..crc_start]);
+    bad[crc_start..chain_start].copy_from_slice(&crc.to_le_bytes());
+    reject(&bad);
+    // Splice identical-layout records from a second, valid session.
+    let other = dir.path().join("other");
+    let mut second = create(&other);
+    second.commit(7, &[[1; 32]; 2]).unwrap();
+    reject(&[&bytes[..genesis], &fs::read(other).unwrap()[genesis..]].concat());
+}
+
+#[test]
+fn successful_write_failed_sync_never_advances_snapshot_or_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-prompt-canary");
+    let mut journal = create(&path);
+    // A pipe accepts write_all but not fsync. This exercises the actual I/O
+    // error after the record left userspace, without a mock durability flag.
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    journal.file = File::from(std::os::fd::OwnedFd::from(writer));
+    let error = journal.commit(7, &[[1; 32]; 2]).unwrap_err();
+    assert_eq!(error, ClientError::JournalIo);
+    assert_eq!(
+        format!("{error:?} {error}"),
+        "JournalIo journal unavailable"
+    );
+    assert!(journal.snapshot().committed_prefix == [1, 3, 5]);
+    assert_eq!(journal.snapshot().sampler_state.draws, 0);
+    assert!(journal.poisoned);
+    assert_eq!(journal.rotate(None), Err(ClientError::JournalIo));
+    drop(journal);
+    let mut record = vec![];
+    reader.read_to_end(&mut record).unwrap();
+    assert_eq!(record.len(), HEADER + 1 + 4 + 8 + 64 + TRAILER);
+}
