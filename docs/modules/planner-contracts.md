@@ -8,6 +8,8 @@ This module is the **shared measurement contract** for Issue #28. It makes three
 
 The reference [pu-planner guide](pu-planner.md) covers pre-existing sizing/DP mechanics; this page documents the Issue #28 contract, evidence split, CPU budgets, and training preflight together.
 
+Related: [Architecture](../../ARCHITECTURE.md) · [Invariants](../../INVARIANTS.md) · [Security](../../SECURITY.md) · [Roadmap](../../ROADMAP.md) · [Protocol](../PROTOCOL.md) · [Training](../TRAINING.md)
+
 ---
 
 ## 1. Plain-English Overview
@@ -128,7 +130,11 @@ A `3,000,000`-byte slot fails; so does `4,980,735`. An exact `4,980,736`-byte sl
 
 The runtime derives placement from actual header projection widths, not fixture labels: changing `num_key_value_heads` to 4 doubles `bf16_kv` to `2,048` and adds `131,072` stored bytes for the wider K/V projections.
 
-#### Decoder resolution order (`python/pu_planner/_decoder.py`, Rust `config.rs`)
+#### Decoder contract
+
+Both runtimes implement this same field-resolution contract: `_decoder.py` in Python and `config.rs` in Rust. The corpus below is the executable specification; neither runtime branches on fixture IDs.
+
+##### Decoder resolution order (`python/pu_planner/_decoder.py`, Rust `config.rs`)
 
 1. **Aliases first** (reject duplicate aliases): `n_layer→num_hidden_layers`, `n_embd→hidden_size`, `n_head→num_attention_heads`, `dtype→torch_dtype`, `num_experts→num_routed_experts`, `moe_top_k`/`router_top_k→num_experts_per_tok`, `hyper_connection_streams`/`state_width_multiplier→mhc_expansion_rate`.
 2. **`text_config` merge:** wrapper fields + nested decoder fields. Shared numeric/boolean fields in both locations must agree; `torch_dtype` strings may differ only if both map to the same physical dtype. Decoder identity for defaults comes from `text_config` if it declares `model_type` or `architectures`, otherwise the wrapper.
@@ -149,7 +155,7 @@ The runtime derives placement from actual header projection widths, not fixture 
 6. **Expert pools and router fan-out:** `num_routed_experts`, `n_routed_experts`, `num_local_experts` are aliases; disagreeing values reject. Router fan-out comes only from `num_experts_per_tok` / `moe_top_k` / `router_top_k`, must be `1..min(experts, 32)`, and must not exceed the pool. Bare `top_k` is sampling only — `qwen3-moe-sampling-only` with `num_experts: 48, top_k: 50` has `experts=48, router=null` and is valid.
 7. **Native K/V projection reconciliation:** for standard BF16/F16/F32/F64/FP8 K/V weights, headers may fill missing axes (infer `num_key_value_heads` from `out_features / head_dim`), but may never override an existing/defaulted axis and never guess packed expert projections. MLA checks `kv_a_layernorm`, `kv_a_proj_with_mqa` (`rows >= kv_lora_rank`, derives `qk_rope_head_dim`), etc.
 
-#### Nested dtype agreement and physical format
+##### Nested dtype agreement and physical format
 
 The nested `dtype`/`torch_dtype` pair is reconciled **before** storage overrides: identical strings agree; different strings must resolve to the same physical format. Physical aliases live in `_PHYSICAL_DTYPES` and Rust `TensorDtype::from_torch_dtype`.
 
@@ -167,7 +173,7 @@ The nested `dtype`/`torch_dtype` pair is reconciled **before** storage overrides
 
 Physical dtype and storage rate are distinct: `F8_E5M2` has the same 1-byte width as `F8_E4M3` for cache math, but remains a different physical tag. `mxfp8`/`mxfp4` rates include block scales; `mxfp8` spelling alone changes the inferred weight rate, not the cache width.
 
-#### V1 state schedules vs offline overrides
+##### V1 state schedules vs offline overrides
 
 The `state` fixture uses one Llama layer of four `4×4` BF16 projections (`4 * 4 * 4 * 2 = 128` stored bytes, `hidden=4`, `heads=1`, BF16 KV row `2 * 1 * 4 * 2 = 16 B/token`). At 4,096 positions V1 `stage_state_bytes` charges:
 
@@ -224,7 +230,8 @@ distinct remote hosts [176, 232]:
 co-located full span [280]:
   weights 96 layers + 128 embed + 8 norm + 128 alias - 128 refund = 232; KV 48; total 280
 explicit lm_head example (2 layers, earlier fixture):
-  remote full span total 360 (weights 328 + KV 32); local one-stage total 104
+  remote full span total 360 (weights 328 + KV 32)
+  local one-stage stage total 104, plus 256 B client weights (embed + separate lm_head)
 ```
 
 #### Planning algorithms and result JSON
@@ -383,7 +390,18 @@ python3 -m pu_planner plan --config "$d/config.json" --index "$d/index.json" \
 # exit 1, empty stdout, stderr starts with "infeasible:"
 ```
 
-Add `--strategy largest-remainder`, `--kv-dtype fp8`, `--weight-dtype int4_g128`, `--forbidden-cuts 1,2`, `--batch-size 2`, or `--remote-boundary` as needed. `size` omits `--fleet`/`--strategy`.
+Both subcommands accept `--config --index --ctx-len --batch-size --kv-dtype {fp8,bf16} --weight-dtype {auto,int4_g128,mxfp4,fp8,mxfp8,int8,fp16,bf16,fp32} --json`. `plan` also accepts:
+
+| Flag | Meaning |
+| --- | --- |
+| `--fleet PATH` | Aggregate hardware-class histogram (`fleet.json`), required |
+| `--strategy {dp,largest-remainder}` | Offline placement strategy, default `dp` |
+| `--forbidden-cuts 1,2` | Comma-separated internal boundaries `c` (`0 < c < L`) that no stage may cross |
+| `--profile {offline,local-cpu}` | `offline` estimate (default) or fixed-cut two-worker CPU preflight |
+| `--split K` | Published internal cut for `--profile local-cpu`; invalid/omitted handling is in §3.6 |
+| `--remote-boundary` | Offline only: put embed/head on donor spans instead of client |
+
+`size` omits `--fleet`, `--strategy`, `--forbidden-cuts`, `--profile`, `--split` and `--remote-boundary`; for the same inputs it returns the same `evidence: "offline_estimate", admitted: false` JSON envelope without `stages`.
 
 ### 4.2 Python API (catch all three outcomes)
 
@@ -425,21 +443,20 @@ The config/index must point at complete local safetensors headers with a support
 ### 4.4 DiLoCo preflight check
 
 ```python
-from pu_diloco.aggregator import ByzantineResilientAggregator
 from pu_diloco.compression import compute_expected_wire_bytes
-from pu_diloco.spec import default_outer_optimizer_config, ResourceLimitError
+from pu_diloco.model import ModelConfig
+from pu_diloco.spec import default_outer_optimizer_config
 
+cfg = ModelConfig(vocab_size=256, d_model=64, n_heads=4, n_layers=2,
+                  d_ff=176, max_seq_len=128)
 frame = compute_expected_wire_bytes(cfg.expected_parameter_shapes(), "fp16")
+assert frame == 267_466          # int8 frame for same shapes is 150_706
 outer = default_outer_optimizer_config(compression="fp16", min_quorum=3)
-outer["max_round_bytes"] = 3 * frame - 1   # impossible by 1 byte
-agg = ByzantineResilientAggregator(store, cfg, corpus=corpus)
-try:
-    agg.open_round(spec_with_outer(outer))  # raises before _active / worker work
-except ResourceLimitError as exc:
-    assert agg._active is None
+outer["max_round_bytes"] = 3 * frame        # exact quorum fit opens
+# outer["max_round_bytes"] = 3 * frame - 1  # one byte short -> ResourceLimitError
 ```
 
-Use `max_round_bytes = 3 * frame` for an exact quorum fit with a 4-worker roster; the 4th reveal is rejected with `round_byte_budget_exceeded` before copy and the round finalizes with the 3 retained reveals. See [pu-diloco](pu-diloco.md) for full training-loop setup.
+Pass `outer` in `RoundSpec.outer_optimizer_config` and call `agg.open_round(spec)` (see [pu-diloco](pu-diloco.md) for genesis/store setup). At `3 * frame - 1`, `open_round()` raises `ResourceLimitError` with `agg._active is None`; no worker request is issued. At `3 * frame` with a 4-worker roster, the first 3 reveals are retained, the 4th is terminally rejected with `round_byte_budget_exceeded` before copy, and the round finalizes with the 3 retained reveals.
 
 ---
 
@@ -505,11 +522,16 @@ Use `max_round_bytes = 3 * frame` for an exact quorum fit with a 4-worker roster
 | --- | --- |
 | [tests/test_planner_contract.py](../../tests/test_planner_contract.py) | Stdlib corpus parity: decoder cases, nested dtypes, V1 state vs overrides, tied placement/untied controls, rank/descriptor budget, K/V reconciliation, CPU evidence, CLI reasons, both strategies |
 | [tests/test_redteam_issue_28.py](../../tests/test_redteam_issue_28.py) | Permanent Issue #28 root regressions: Qwen3 3M reject, runtime-from-header, full tied matrix ±1, CPU caps/reasons/CLI exits, nested unknown dtype |
+| [tests/test_redteam_issue_28_cpu_evidence.py](../../tests/test_redteam_issue_28_cpu_evidence.py) | CPU evidence edges: unconsumed extra tensor, F16 stage vs F16 client, router declared without inventory, CLI exact/−1/malformed split/remote |
+| [tests/test_redteam_issue_28_moe.py](../../tests/test_redteam_issue_28_moe.py) | Complete gate + all expert projections match fixture stored/KV/router bytes on both strategies; header expert width drives bytes |
 | [crates/pu-shards/tests/planner_contract.rs](../../crates/pu-shards/tests/planner_contract.rs) | Rust reads same corpus; physical `split_dense` BF16 projections, nested dtype split, V1 `stage_state_bytes` |
 | [crates/pu-shards/tests/planner_contract_redteam_issue_28.rs](../../crates/pu-shards/tests/planner_contract_redteam_issue_28.rs) | Physically splits every positive fixture case; checks 4,980,736 vs 3M and tied/untied boundary shards (`embed`, `norm`, `lm_head`) |
+| [crates/pu-shards/tests/planner_contract_redteam_issue_28_moe.rs](../../crates/pu-shards/tests/planner_contract_redteam_issue_28_moe.rs) | Physically splits complete MoE inventories (gate + every expert), matches Python stored bytes/KV/router; missing experts reject, header width changes bytes only |
+| [python/pu_planner/tests/__init__.py](../../python/pu_planner/tests/__init__.py) | Package marker for pytest collection of planner integration tests |
 | [python/pu_planner/tests/test_cpu_reservation.py](../../python/pu_planner/tests/test_cpu_reservation.py) | Real `pu-shards split` + `SplitModel`: supervisor cap row FP32/FP64, router inventory variants, six native storage-role combinations, mixed MX/FP8, `reserve`/forward/`FreeSession` parity |
 | [python/pu_planner/tests/test_redteam_issue_28.py](../../python/pu_planner/tests/test_redteam_issue_28.py) | Tied/untied Qwen2 1+2 split, offline vs CPU host accounting, exact total / −1 / invalid split, real reserve+forward+free |
 | [python/pu_diloco/tests/test_redteam_issue_28.py](../../python/pu_diloco/tests/test_redteam_issue_28.py) | FP16/INT8 min-quorum exact/−1 across all caps, partial reveal pre-copy reject, runner stops before worker work, invalid caps reject |
+| [python/pu_diloco/tests/test_redteam_issue_28_caps.py](../../python/pu_diloco/tests/test_redteam_issue_28_caps.py) | Each cap alone (local/pinned/hard-wire) exact fits and −1 refuses with `_active is None`; terminal pre-copy partial rejection; malformed outer caps reject |
 | [python/pu_diloco/tests/test_diloco.py](../../python/pu_diloco/tests/test_diloco.py) | Existing suite updated for explicit quorum budgets + new fixed-wire admission/retention regressions (old negative controls retained) |
 | [docs/modules/planner-contracts.md](planner-contracts.md) | This document |
 
@@ -517,12 +539,15 @@ Use `max_round_bytes = 3 * frame` for an exact quorum fit with a 4-worker roster
 
 ```sh
 # Rust contract + red-team fixture parity (physical safetensors splits)
-cargo test -p pu-shards --test planner_contract --test planner_contract_redteam_issue_28
+cargo test -p pu-shards --test planner_contract \
+  --test planner_contract_redteam_issue_28 \
+  --test planner_contract_redteam_issue_28_moe
 
 # Python planner + DiLoCo suites (includes Linux sandbox integration tests)
 pytest -q python/pu_planner/tests python/pu_diloco/tests
 
-# Root stdlib contract/red-team tests + offline Markdown link/mission check
+# Root stdlib contract/red-team tests (test_planner_contract, test_redteam_issue_28*)
+# plus offline Markdown link/mission check
 python3 check.py
 
 # Diff whitespace hygiene
