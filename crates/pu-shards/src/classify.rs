@@ -184,9 +184,17 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
             name.escape_debug().to_string(),
         ));
     }
+    // Composite HF checkpoints wrap the decoder. Match only known roots,
+    // never an arbitrary embedded `.layers.` (e.g. a separate vision encoder).
+    // Keep the full source name in descriptors, digests and diagnostics.
+    let decoder = name
+        .strip_prefix("model.language_model.")
+        .or_else(|| name.strip_prefix("language_model.model."))
+        .or_else(|| name.strip_prefix("language_model."))
+        .or_else(|| name.strip_prefix("model."));
+
     // 1. Shared boundary tensors
-    if name.starts_with("model.embed_tokens.")
-        || name == "model.embed_tokens"
+    if decoder.is_some_and(|s| s == "embed_tokens" || s.starts_with("embed_tokens."))
         || name.starts_with("transformer.wte.")
         || name.starts_with("transformer.wpe.")
         || name.starts_with("gpt_neox.embed_in.")
@@ -194,52 +202,48 @@ pub fn classify_tensor(name: &str, num_layers: u32) -> Result<TensorPlacement> {
         return Ok(TensorPlacement::Shared(SharedBoundaryKind::Embed));
     }
 
-    if name.starts_with("model.engram.")
-        || name.starts_with("model.engram_tables.")
+    if decoder.is_some_and(|s| s.starts_with("engram.") || s.starts_with("engram_tables."))
         || name.starts_with("engram.")
         || name.starts_with("engram_tables.")
     {
         return Ok(TensorPlacement::Shared(SharedBoundaryKind::Engram));
     }
 
-    if name.starts_with("model.norm.")
-        || name.starts_with("model.mhc.")
-        || name.starts_with("model.attn_res.")
-        || name.starts_with("transformer.ln_f.")
+    if decoder.is_some_and(|s| {
+        s.starts_with("norm.") || s.starts_with("mhc.") || s.starts_with("attn_res.")
+    }) || name.starts_with("transformer.ln_f.")
         || name.starts_with("gpt_neox.final_layer_norm.")
     {
         return Ok(TensorPlacement::Shared(SharedBoundaryKind::Norm));
     }
 
-    if name.starts_with("lm_head.") || name == "lm_head" || name.starts_with("embed_out.") {
+    if name.starts_with("lm_head.")
+        || name == "lm_head"
+        || name.starts_with("embed_out.")
+        || decoder.is_some_and(|s| s.starts_with("lm_head."))
+    {
         return Ok(TensorPlacement::Shared(SharedBoundaryKind::LmHead));
     }
 
     // 2. Per-layer tensors
-    for prefix in [
-        "model.layers.",
-        "transformer.h.",
-        "gpt_neox.layers.",
-        "layers.",
-    ] {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            if let Some((idx_str, suffix)) = rest.split_once('.') {
-                let layer_idx = parse_strict_u32(idx_str)
-                    .ok_or_else(|| ShardError::UnclassifiedTensor(name.to_string()))?;
-                if layer_idx >= num_layers {
-                    return Err(ShardError::LayerOutOfRange {
-                        tensor: name.to_string(),
-                        layer: layer_idx,
-                        num_layers,
-                    });
-                }
-                let role = classify_layer_suffix(suffix)?;
-                return Ok(TensorPlacement::Layer { layer_idx, role });
-            }
-        }
+    let (idx_str, suffix) = decoder
+        .and_then(|s| s.strip_prefix("layers."))
+        .or_else(|| name.strip_prefix("transformer.h."))
+        .or_else(|| name.strip_prefix("gpt_neox.layers."))
+        .or_else(|| name.strip_prefix("layers."))
+        .and_then(|rest| rest.split_once('.'))
+        .ok_or_else(|| ShardError::UnclassifiedTensor(name.to_string()))?;
+    let layer_idx = parse_strict_u32(idx_str)
+        .ok_or_else(|| ShardError::UnclassifiedTensor(name.to_string()))?;
+    if layer_idx >= num_layers {
+        return Err(ShardError::LayerOutOfRange {
+            tensor: name.to_string(),
+            layer: layer_idx,
+            num_layers,
+        });
     }
-
-    Err(ShardError::UnclassifiedTensor(name.to_string()))
+    let role = classify_layer_suffix(suffix)?;
+    Ok(TensorPlacement::Layer { layer_idx, role })
 }
 
 fn classify_layer_suffix(suffix: &str) -> Result<LayerTensorRole> {
@@ -272,16 +276,16 @@ fn classify_non_routed_suffix(suffix: &str) -> LayerTensorRole {
     }
 
     // Per-layer Engram lookup tables (split storage vs active VRAM).
-    if suffix.starts_with("engram.")
-        || suffix.starts_with("engram_table.")
-        || suffix.contains(".engram.")
-        || suffix.contains(".engram_table.")
+    if suffix
+        .split('.')
+        .any(|part| matches!(part, "engram" | "engram_table" | "engram_tables"))
     {
         return LayerTensorRole::EngramTable;
     }
 
     // MoE router / gate (not `gate_proj` or `gate_up_proj`).
     if suffix.starts_with("mlp.gate.")
+        || suffix.starts_with("mlp.shared_expert_gate.")
         || suffix.starts_with("block_sparse_moe.gate.")
         || suffix.starts_with("moe.gate.")
         || suffix.starts_with("router.")

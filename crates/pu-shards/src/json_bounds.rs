@@ -47,6 +47,7 @@ enum KeyTag {
     TensorName,
     ManifestString,
     // Config fields
+    TextConfig,
     ConfigString,
     ConfigArchitectures,
     // HF index fields
@@ -342,13 +343,23 @@ impl<R> BoundedJsonReader<R> {
                 | b"chunk_root" => KeyTag::ManifestString,
                 _ => KeyTag::None,
             },
-            JsonPolicy::HfConfig => match key {
-                b"model_type" | b"torch_dtype" | b"dtype" if self.depth == 1 => {
-                    KeyTag::ConfigString
+            JsonPolicy::HfConfig => {
+                let in_text_config = self.depth == 2
+                    && matches!(
+                        self.containers[0],
+                        Container::Object {
+                            active_key: KeyTag::TextConfig,
+                            ..
+                        }
+                    );
+                match key {
+                    b"text_config" if self.depth == 1 => KeyTag::TextConfig,
+                    _ if self.depth != 1 && !in_text_config => KeyTag::None,
+                    b"model_type" | b"torch_dtype" | b"dtype" => KeyTag::ConfigString,
+                    b"architectures" | b"layer_types" => KeyTag::ConfigArchitectures,
+                    _ => KeyTag::None,
                 }
-                b"architectures" | b"layer_types" if self.depth == 1 => KeyTag::ConfigArchitectures,
-                _ => KeyTag::None,
-            },
+            }
             JsonPolicy::HfIndex => match key {
                 b"weight_map" if self.depth == 1 => KeyTag::WeightMap,
                 _ => KeyTag::None,

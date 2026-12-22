@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::str::FromStr;
@@ -21,8 +21,8 @@ use crate::merkle::{compute_merkle_root, validate_chunk_size};
 use crate::path_safety::validate_safe_rel_path;
 use crate::safetensors_io::{
     deserialize_bounded_metadata_map_mode, deserialize_bounded_shape, deserialize_bounded_string,
-    validate_metadata_map_budget, TensorDtype, MAX_METADATA_EXPANDED_BYTES, MAX_TENSOR_NAME_BYTES,
-    MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
+    validate_metadata_map_budget, TensorDtype, MAX_METADATA_EXPANDED_BYTES,
+    MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_NAME_BYTES, MAX_TENSOR_RANK, MAX_TOTAL_TENSORS,
 };
 
 /// Current JSON manifest schema version.
@@ -1318,7 +1318,7 @@ impl ExpectedTensor {
 
 /// Exact per-layer byte accounting (distinguishing dense vs MoE and split-storage
 /// Engram lookup tables vs active VRAM compute weights).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerByteBreakdown {
     pub layer_index: u32,
     pub total_bytes: u64,
@@ -1333,6 +1333,98 @@ pub struct LayerByteBreakdown {
     pub active_vram_bytes: Option<u64>,
     pub is_moe: bool,
     pub num_routed_experts_present: u32,
+}
+
+/// The splitter and verifier derive the same inventory independently from
+/// source headers and manifest descriptors. Never allocate by expert ID or by
+/// the declared pool size: only distinct observed (layer, expert) pairs count.
+pub(crate) struct LayerInventory {
+    stats: Vec<LayerByteBreakdown>,
+    populated: Vec<bool>,
+    experts: HashSet<(u32, u32)>,
+}
+
+impl LayerInventory {
+    pub(crate) fn new(layers: usize) -> Result<Self> {
+        Ok(Self {
+            stats: crate::try_default_vec(layers, "layer byte breakdown")?,
+            populated: crate::try_default_vec(layers, "layer coverage")?,
+            experts: HashSet::new(),
+        })
+    }
+
+    pub(crate) fn record(&mut self, layer: u32, role: LayerTensorRole, bytes: u64) -> Result<()> {
+        // classify_tensor has already checked the layer bound. Even an empty
+        // tensor contributes to coverage, routing and dense-prefix checks.
+        self.populated[layer as usize] = true;
+        let stat = &mut self.stats[layer as usize];
+        stat.layer_index = layer;
+        stat.is_moe |= role.is_moe();
+        stat.total_bytes = stat
+            .total_bytes
+            .checked_add(bytes)
+            .ok_or(ShardError::ArithmeticOverflow("per_layer_bytes"))?;
+        if let LayerTensorRole::RoutedExpert(id) = role {
+            self.experts
+                .try_reserve(1)
+                .map_err(|_| ShardError::MemoryLimitExceeded {
+                    requested_bytes: (self.experts.len() as u64 + 1) * 16,
+                    context: "distinct routed experts".into(),
+                })?;
+            if self.experts.insert((layer, id)) {
+                stat.num_routed_experts_present += 1;
+            }
+        }
+        let category = match role {
+            LayerTensorRole::Attention => &mut stat.attention_bytes,
+            LayerTensorRole::Dense => &mut stat.dense_bytes,
+            LayerTensorRole::MoeRouter => &mut stat.moe_router_bytes,
+            LayerTensorRole::SharedExpert => &mut stat.moe_shared_bytes,
+            LayerTensorRole::RoutedExpert(_) | LayerTensorRole::FusedRoutedExperts => {
+                &mut stat.moe_routed_bytes
+            }
+            LayerTensorRole::EngramTable => &mut stat.engram_bytes,
+        };
+        // Each category is a subset of the checked total above.
+        *category += bytes;
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        pool: u32,
+        top_k: u32,
+        dense_prefix: u32,
+        invalid: fn(String) -> ShardError,
+    ) -> Result<Vec<LayerByteBreakdown>> {
+        if pool != 0 {
+            if let Some(&(layer, id)) = self.experts.iter().filter(|(_, id)| *id >= pool).min() {
+                return Err(invalid(format!(
+                    "layer {layer} contains routed expert id {id}, which is out of range for num_routed_experts ({pool})"
+                )));
+            }
+        }
+        for (idx, stat) in self.stats.iter_mut().enumerate() {
+            if !self.populated[idx] {
+                return Err(invalid(format!("layer {idx} contains zero tensors")));
+            }
+            if stat.is_moe && stat.layer_index < dense_prefix {
+                return Err(invalid(format!(
+                    "layer {idx} lies within first_k_dense_replace ({dense_prefix}) dense prefix but contains MoE tensors"
+                )));
+            }
+            // Without an explicit pool, a wider layer cannot supply another
+            // layer's experts. Fused-only projections do not expose numeric IDs.
+            let present = stat.num_routed_experts_present;
+            if pool == 0 && present != 0 && top_k > present {
+                return Err(invalid(format!(
+                    "num_experts_per_tok ({top_k}) exceeds observed routed expert count ({present}) at layer {idx}"
+                )));
+            }
+            stat.active_vram_bytes = Some(stat.total_bytes);
+        }
+        Ok(self.stats)
+    }
 }
 
 impl From<JsonObject<Self>> for LayerByteBreakdown {
@@ -1540,9 +1632,18 @@ impl ShardEntry {
             _ => None,
         };
 
+        let mut payload_bytes = 0u64;
+        let mut min_header_bytes = 1u64; // opening brace
         let mut prev_name: Option<&str> = None;
         for t in &self.expected_tensors {
             t.validate()?;
+            payload_bytes = payload_bytes
+                .checked_add(t.byte_len)
+                .ok_or(ShardError::ArithmeticOverflow("shard tensor payload"))?;
+            // One separator or closing brace per record. Escaping, nonempty
+            // shapes, wider offsets, metadata and padding can only add bytes.
+            const RECORD: &str = r#""":{"dtype":"","shape":[],"data_offsets":[0,0]},"#;
+            min_header_bytes += (RECORD.len() + t.name.len() + t.dtype.as_str().len()) as u64;
             if let Some(prev) = prev_name {
                 if t.name.as_str() <= prev {
                     return Err(ShardError::ManifestValidation(format!(
@@ -1609,6 +1710,23 @@ impl ShardEntry {
                     )));
                 }
             }
+        }
+
+        // Tight offsets leave exactly the length prefix and JSON header.
+        // Check this even for shards outside a requested stage, before reading
+        // any index whose length is derived from the advertised file size.
+        let header_bytes = self
+            .total_bytes
+            .checked_sub(payload_bytes)
+            .and_then(|framing| framing.checked_sub(8));
+        if !header_bytes
+            .is_some_and(|n| (min_header_bytes..=MAX_SAFETENSORS_HEADER_BYTES).contains(&n))
+        {
+            return Err(ShardError::TensorListMismatch {
+                shard_id: self.shard_id.clone(),
+                details: "declared file size is incompatible with tensor payload and header bounds"
+                    .into(),
+            });
         }
 
         if let (Some(range), Some(cov)) = (required_range, covered_layers) {
@@ -2041,19 +2159,7 @@ impl ModelManifest {
                 context: "manifest validation layer ranges".to_string(),
             })?;
 
-        let layer_bytes = || crate::try_default_vec::<u64>(n_layers, "manifest layer byte table");
-        let mut computed_per_layer_bytes = layer_bytes()?;
-        let mut computed_attn_bytes = layer_bytes()?;
-        let mut computed_dense_bytes = layer_bytes()?;
-        let mut computed_moe_routed_bytes = layer_bytes()?;
-        let mut computed_moe_shared_bytes = layer_bytes()?;
-        let mut computed_moe_router_bytes = layer_bytes()?;
-        let mut computed_engram_bytes = layer_bytes()?;
-        let mut computed_expert_ids: Vec<BTreeSet<u32>> =
-            crate::try_default_vec(n_layers, "manifest layer experts")?;
-        let mut computed_moe = crate::try_default_vec::<bool>(n_layers, "manifest MoE layers")?;
-        let mut computed_layer_tensor_counts =
-            crate::try_default_vec::<usize>(n_layers, "manifest tensor counts")?;
+        let mut inventory = LayerInventory::new(n_layers)?;
 
         let mut computed_embed: Vec<&ExpectedTensor> = Vec::new();
         let mut computed_norm: Vec<&ExpectedTensor> = Vec::new();
@@ -2105,50 +2211,7 @@ impl ModelManifest {
                         computed_engram.push(t);
                     }
                     TensorPlacement::Layer { layer_idx, role } => {
-                        let idx = layer_idx as usize;
-                        computed_layer_tensor_counts[idx] += 1;
-                        computed_moe[idx] |= role.is_moe();
-                        computed_per_layer_bytes[idx] = computed_per_layer_bytes[idx]
-                            .checked_add(t.byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("per_layer_bytes"))?;
-                        match role {
-                            LayerTensorRole::Attention => {
-                                computed_attn_bytes[idx] = computed_attn_bytes[idx]
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("attention_bytes"))?;
-                            }
-                            LayerTensorRole::Dense => {
-                                computed_dense_bytes[idx] = computed_dense_bytes[idx]
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("dense_bytes"))?;
-                            }
-                            LayerTensorRole::MoeRouter => {
-                                computed_moe_router_bytes[idx] = computed_moe_router_bytes[idx]
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("moe_router_bytes"))?;
-                            }
-                            LayerTensorRole::SharedExpert => {
-                                computed_moe_shared_bytes[idx] = computed_moe_shared_bytes[idx]
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("moe_shared_bytes"))?;
-                            }
-                            LayerTensorRole::RoutedExpert(eid) => {
-                                computed_moe_routed_bytes[idx] = computed_moe_routed_bytes[idx]
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("moe_routed_bytes"))?;
-                                computed_expert_ids[idx].insert(eid);
-                            }
-                            LayerTensorRole::FusedRoutedExperts => {
-                                computed_moe_routed_bytes[idx] = computed_moe_routed_bytes[idx]
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("moe_routed_bytes"))?;
-                            }
-                            LayerTensorRole::EngramTable => {
-                                computed_engram_bytes[idx] = computed_engram_bytes[idx]
-                                    .checked_add(t.byte_len)
-                                    .ok_or(ShardError::ArithmeticOverflow("engram_bytes"))?;
-                            }
-                        }
+                        inventory.record(layer_idx, role, t.byte_len)?;
                     }
                 }
             }
@@ -2176,69 +2239,26 @@ impl ModelManifest {
         validate_layer_ranges(&layer_ranges, self.num_layers)?;
 
         // Reconcile per-layer byte totals, detailed per-layer stats, and MoE routing invariants.
-        let mut observed_moe = false;
-        let mut max_observed_routed_experts: u32 = 0;
-        for idx in 0..n_layers {
-            if computed_layer_tensor_counts[idx] == 0 {
-                return Err(ShardError::ManifestValidation(format!(
-                    "layer {idx} has zero tensors across manifest shards"
-                )));
-            }
-            if self.per_layer_bytes[idx] != computed_per_layer_bytes[idx] {
+        let stats = inventory.finish(
+            self.num_routed_experts,
+            self.num_experts_per_tok,
+            self.first_k_dense_replace,
+            ShardError::ManifestValidation,
+        )?;
+        let observed_moe = stats.iter().any(|s| s.is_moe);
+        for (idx, mut expected_stat) in stats.into_iter().enumerate() {
+            if self.per_layer_bytes[idx] != expected_stat.total_bytes {
                 return Err(ShardError::ManifestValidation(format!(
                     "per_layer_bytes[{idx}] ({}) does not match expected tensors total ({})",
-                    self.per_layer_bytes[idx], computed_per_layer_bytes[idx]
+                    self.per_layer_bytes[idx], expected_stat.total_bytes
                 )));
             }
-
-            if self.num_routed_experts > 0 {
-                if let Some(&max_eid) = computed_expert_ids[idx].iter().next_back() {
-                    if max_eid >= self.num_routed_experts {
-                        return Err(ShardError::ManifestValidation(format!(
-                            "layer {idx} contains routed expert id {max_eid}, which is out of range for num_routed_experts ({})",
-                            self.num_routed_experts
-                        )));
-                    }
-                }
-            }
-
-            let num_experts = u32::try_from(computed_expert_ids[idx].len())
-                .map_err(|_| ShardError::ArithmeticOverflow("num_routed_experts_present"))?;
-            if num_experts > max_observed_routed_experts {
-                max_observed_routed_experts = num_experts;
-            }
-            let layer_is_moe = computed_moe[idx];
-            if layer_is_moe {
-                observed_moe = true;
-                if (idx as u32) < self.first_k_dense_replace {
-                    return Err(ShardError::ManifestValidation(format!(
-                        "layer {idx} lies within first_k_dense_replace ({}) dense prefix but contains MoE tensors",
-                        self.first_k_dense_replace
-                    )));
-                }
-            }
-            let expected_layer_active_vram = computed_per_layer_bytes[idx];
             let actual_stat = &self.per_layer_stats[idx];
-            if let Some(declared_active) = actual_stat.active_vram_bytes {
-                if declared_active != expected_layer_active_vram {
-                    return Err(ShardError::ManifestValidation(format!(
-                        "per_layer_stats[{idx}].active_vram_bytes ({declared_active}) does not match resident layer weights ({expected_layer_active_vram})"
-                    )));
-                }
+            // Base V1 manifests may omit the resident weight total, but cannot
+            // replace it with a smaller, unauthenticated offload estimate.
+            if actual_stat.active_vram_bytes.is_none() {
+                expected_stat.active_vram_bytes = None;
             }
-            let expected_stat = LayerByteBreakdown {
-                layer_index: idx as u32,
-                total_bytes: computed_per_layer_bytes[idx],
-                attention_bytes: computed_attn_bytes[idx],
-                dense_bytes: computed_dense_bytes[idx],
-                moe_routed_bytes: computed_moe_routed_bytes[idx],
-                moe_shared_bytes: computed_moe_shared_bytes[idx],
-                moe_router_bytes: computed_moe_router_bytes[idx],
-                engram_bytes: computed_engram_bytes[idx],
-                active_vram_bytes: actual_stat.active_vram_bytes,
-                is_moe: layer_is_moe,
-                num_routed_experts_present: num_experts,
-            };
             if actual_stat != &expected_stat {
                 return Err(ShardError::ManifestValidation(format!(
                     "per_layer_stats[{idx}] does not match expected tensors breakdown"
@@ -2251,21 +2271,11 @@ impl ModelManifest {
                 "manifest declares is_moe=false despite MoE layer tensors".to_string(),
             ));
         }
-        if self.num_routed_experts == 0 && self.num_experts_per_tok > 0 {
-            if !observed_moe {
-                return Err(ShardError::ManifestValidation(format!(
-                    "num_experts_per_tok ({}) declared without any routed experts or MoE layers",
-                    self.num_experts_per_tok
-                )));
-            }
-            if max_observed_routed_experts > 0
-                && self.num_experts_per_tok > max_observed_routed_experts
-            {
-                return Err(ShardError::ManifestValidation(format!(
-                    "num_experts_per_tok ({}) exceeds observed routed expert count ({max_observed_routed_experts})",
-                    self.num_experts_per_tok
-                )));
-            }
+        if self.num_routed_experts == 0 && self.num_experts_per_tok > 0 && !observed_moe {
+            return Err(ShardError::ManifestValidation(format!(
+                "num_experts_per_tok ({}) declared without any routed experts or MoE layers",
+                self.num_experts_per_tok
+            )));
         }
 
         // Reconcile optional split storage vs active VRAM weight accounting (deriving omitted
@@ -2433,6 +2443,28 @@ pub(crate) fn decode_hex_32(s: &str, field: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_counts_empty_tensors_and_checks_total_across_roles() {
+        let mut inventory = LayerInventory::new(1).unwrap();
+        inventory
+            .record(0, LayerTensorRole::SharedExpert, 0)
+            .unwrap();
+        let stats = inventory
+            .finish(0, 0, 0, ShardError::InvalidConfig)
+            .unwrap();
+        assert!(stats[0].is_moe);
+        assert_eq!(stats[0].total_bytes, 0);
+
+        let mut inventory = LayerInventory::new(1).unwrap();
+        inventory
+            .record(0, LayerTensorRole::Attention, u64::MAX)
+            .unwrap();
+        assert!(matches!(
+            inventory.record(0, LayerTensorRole::Dense, 1),
+            Err(ShardError::ArithmeticOverflow("per_layer_bytes"))
+        ));
+    }
 
     #[test]
     fn preflight_and_decoder_charge_old_slots_only_at_growth() {

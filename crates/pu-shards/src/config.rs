@@ -192,76 +192,140 @@ where
     Option::<BoundedLayerTypesVec>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
 }
 
-/// Parsed Hugging Face `config.json` metadata needed for sharding and capacity planning.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct HfModelConfig {
+// Decode flat and composite HF configs in one bounded pass. Only the outer
+// object may contain a text_config object; the inner type has no recursion.
+// Do not use serde(flatten) or untagged enums: both buffer unknown fields.
+type ConfigDocument = ConfigFields<JsonObject<ConfigFields<()>>>;
+
+#[derive(Default, Deserialize)]
+struct ConfigFields<Text> {
+    text_config: Option<Text>,
     #[serde(default, deserialize_with = "deserialize_bounded_opt_string")]
-    pub model_type: Option<String>,
+    model_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_bounded_architectures")]
-    pub architectures: Option<Vec<String>>,
+    architectures: Option<Vec<String>>,
     #[serde(alias = "n_layer")]
-    pub num_hidden_layers: u32,
+    num_hidden_layers: Option<u32>,
     #[serde(alias = "n_embd")]
-    pub hidden_size: u32,
-    pub vocab_size: u32,
+    hidden_size: Option<u32>,
+    vocab_size: Option<u32>,
     #[serde(
         default,
         alias = "dtype",
         deserialize_with = "deserialize_bounded_opt_string"
     )]
-    pub torch_dtype: Option<String>,
-    #[serde(default, alias = "n_head")]
-    pub num_attention_heads: Option<u32>,
-    #[serde(default)]
-    pub num_key_value_heads: Option<u32>,
-    #[serde(default)]
-    pub head_dim: Option<u32>,
-
-    // Optional MoE fields across DeepSeek-V2/V3/V4, Kimi K3, GLM-5, Qwen3.5/3.8 MoE, Mixtral
-    #[serde(default, alias = "num_experts")]
-    pub num_routed_experts: Option<u32>,
-    #[serde(default)]
-    pub n_routed_experts: Option<u32>,
-    #[serde(default)]
-    pub num_local_experts: Option<u32>,
+    torch_dtype: Option<String>,
+    #[serde(alias = "n_head")]
+    num_attention_heads: Option<u32>,
+    num_key_value_heads: Option<u32>,
+    head_dim: Option<u32>,
+    #[serde(alias = "num_experts")]
+    num_routed_experts: Option<u32>,
+    n_routed_experts: Option<u32>,
+    num_local_experts: Option<u32>,
     // Bare `top_k` in HF configs can be a generation (sampling) parameter.
-    #[serde(default, alias = "moe_top_k", alias = "router_top_k")]
-    pub num_experts_per_tok: Option<u32>,
-    #[serde(default)]
-    pub first_k_dense_replace: Option<u32>,
-
-    // Optional Multi-head Latent Attention (MLA) fields (DeepSeek-V2/V3/V4, Kimi K3)
-    #[serde(default)]
-    pub kv_lora_rank: Option<u32>,
-    #[serde(default)]
-    pub qk_rope_head_dim: Option<u32>,
-
-    // Optional 2026+ wide-state boundary fields (mHC hyper-connections / AttnRes)
-    #[serde(
-        default,
-        alias = "hyper_connection_streams",
-        alias = "state_width_multiplier"
-    )]
-    pub mhc_expansion_rate: Option<u32>,
-    #[serde(default)]
-    pub attn_res_blocks: Option<u32>,
-
-    // Optional 2026+ hybrid recurrent + KV state fields (KDA / CSA2 / GatedDeltaNet / Mamba)
-    #[serde(default)]
-    pub recurrent_state_bytes_per_layer: Option<u64>,
-    #[serde(default)]
-    pub csa_window_size: Option<u32>,
+    #[serde(alias = "moe_top_k", alias = "router_top_k")]
+    num_experts_per_tok: Option<u32>,
+    first_k_dense_replace: Option<u32>,
+    kv_lora_rank: Option<u32>,
+    qk_rope_head_dim: Option<u32>,
+    #[serde(alias = "hyper_connection_streams", alias = "state_width_multiplier")]
+    mhc_expansion_rate: Option<u32>,
+    attn_res_blocks: Option<u32>,
+    recurrent_state_bytes_per_layer: Option<u64>,
+    csa_window_size: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_bounded_layer_types")]
+    layer_types: Option<Vec<String>>,
+    engram_vocab_size: Option<u64>,
+    engram_embed_dim: Option<u32>,
+    tie_word_embeddings: Option<bool>,
+}
+
+/// Resolved Hugging Face decoder metadata needed for sharding and capacity planning.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(try_from = "ConfigDocument")]
+pub struct HfModelConfig {
+    pub model_type: Option<String>,
+    pub architectures: Option<Vec<String>>,
+    pub num_hidden_layers: u32,
+    pub hidden_size: u32,
+    pub vocab_size: u32,
+    pub torch_dtype: Option<String>,
+    pub num_attention_heads: Option<u32>,
+    pub num_key_value_heads: Option<u32>,
+    pub head_dim: Option<u32>,
+    pub num_routed_experts: Option<u32>,
+    pub n_routed_experts: Option<u32>,
+    pub num_local_experts: Option<u32>,
+    pub num_experts_per_tok: Option<u32>,
+    pub first_k_dense_replace: Option<u32>,
+    pub kv_lora_rank: Option<u32>,
+    pub qk_rope_head_dim: Option<u32>,
+    pub mhc_expansion_rate: Option<u32>,
+    pub attn_res_blocks: Option<u32>,
+    pub recurrent_state_bytes_per_layer: Option<u64>,
+    pub csa_window_size: Option<u32>,
     pub layer_types: Option<Vec<String>>,
-
-    // Optional 2026+ split storage vs active VRAM fields (Engram lookup tables)
-    #[serde(default)]
     pub engram_vocab_size: Option<u64>,
-    #[serde(default)]
     pub engram_embed_dim: Option<u32>,
-
-    #[serde(default)]
     pub tie_word_embeddings: Option<bool>,
+}
+
+impl TryFrom<ConfigDocument> for HfModelConfig {
+    type Error = &'static str;
+
+    fn try_from(root: ConfigDocument) -> std::result::Result<Self, Self::Error> {
+        let text = root.text_config.map(|JsonObject(t)| t).unwrap_or_default();
+        // A wrapper can carry defaults but may not contradict the decoder.
+        // Check both locations even when one would otherwise take precedence.
+        macro_rules! resolve {
+            ($field:ident) => {
+                match (root.$field, text.$field) {
+                    (Some(a), Some(b)) if a != b => {
+                        return Err(concat!("conflicting text_config.", stringify!($field)))
+                    }
+                    (outer, inner) => inner.or(outer),
+                }
+            };
+        }
+        let torch_dtype = match (&root.torch_dtype, &text.torch_dtype) {
+            (Some(a), Some(b)) if a != b => {
+                let dtype = TensorDtype::from_torch_dtype(a);
+                if dtype.is_none() || dtype != TensorDtype::from_torch_dtype(b) {
+                    return Err("conflicting text_config.torch_dtype");
+                }
+                text.torch_dtype
+            }
+            _ => text.torch_dtype.or(root.torch_dtype),
+        };
+        Ok(Self {
+            // Wrapper and decoder identities are distinct by design.
+            model_type: root.model_type.or(text.model_type),
+            architectures: root.architectures.or(text.architectures),
+            num_hidden_layers: resolve!(num_hidden_layers).ok_or("missing num_hidden_layers")?,
+            hidden_size: resolve!(hidden_size).ok_or("missing hidden_size")?,
+            vocab_size: resolve!(vocab_size).ok_or("missing vocab_size")?,
+            torch_dtype,
+            num_attention_heads: resolve!(num_attention_heads),
+            num_key_value_heads: resolve!(num_key_value_heads),
+            head_dim: resolve!(head_dim),
+            num_routed_experts: resolve!(num_routed_experts),
+            n_routed_experts: resolve!(n_routed_experts),
+            num_local_experts: resolve!(num_local_experts),
+            num_experts_per_tok: resolve!(num_experts_per_tok),
+            first_k_dense_replace: resolve!(first_k_dense_replace),
+            kv_lora_rank: resolve!(kv_lora_rank),
+            qk_rope_head_dim: resolve!(qk_rope_head_dim),
+            mhc_expansion_rate: resolve!(mhc_expansion_rate),
+            attn_res_blocks: resolve!(attn_res_blocks),
+            recurrent_state_bytes_per_layer: resolve!(recurrent_state_bytes_per_layer),
+            csa_window_size: resolve!(csa_window_size),
+            layer_types: resolve!(layer_types),
+            engram_vocab_size: resolve!(engram_vocab_size),
+            engram_embed_dim: resolve!(engram_embed_dim),
+            tie_word_embeddings: resolve!(tie_word_embeddings),
+        })
+    }
 }
 
 impl HfModelConfig {
@@ -593,6 +657,32 @@ pub(crate) fn validate_layer_types(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_config_accepts_equivalent_aliases_but_not_conflicting_or_repeated_keys() {
+        let parse = |fields: &str| {
+            let json = format!(
+                r#"{{"dtype":"bfloat16","n_layer":2,"text_config":{{"num_hidden_layers":2,"hidden_size":4,"vocab_size":16,{fields}}}}}"#
+            );
+            HfModelConfig::from_json_bytes(json.as_bytes())
+        };
+        let cfg = parse(r#""torch_dtype":"bf16""#).unwrap();
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.torch_dtype.as_deref(), Some("bf16"));
+        for fields in [
+            r#""torch_dtype":"float16""#,
+            r#""n_layer":2"#,
+            r#""router_top_k":32,"num_experts_per_tok":1"#,
+            r#""layer_types":[],"layer_types":["kda","mla"]"#,
+        ] {
+            assert!(parse(fields).is_err());
+        }
+    }
 }
 
 /// Unknown kinds survive sharding. A layer label alone does not establish

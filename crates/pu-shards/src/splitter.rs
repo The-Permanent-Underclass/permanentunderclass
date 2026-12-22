@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -9,15 +9,14 @@ use serde::{Deserialize, Deserializer};
 
 use crate::binary_manifest::{ShardKind, NONE_U16};
 use crate::classify::{
-    classify_tensor, validate_layer_ranges, LayerRange, LayerTensorRole, SharedBoundaryKind,
-    TensorPlacement,
+    classify_tensor, validate_layer_ranges, LayerRange, SharedBoundaryKind, TensorPlacement,
 };
 use crate::config::HfModelConfig;
 use crate::error::{Result, ShardError};
 use crate::json_bounds::{BoundedJsonReader, JsonObject, JsonPolicy};
 use crate::manifest::{
-    ExpectedTensor, LayerByteBreakdown, ManifestPreflight, ModelManifest, ShardEntry,
-    SharedTensorsSummary, MANIFEST_JSON_VERSION, MAX_MANIFEST_EXPANDED_BYTES,
+    ExpectedTensor, LayerByteBreakdown, LayerInventory, ManifestPreflight, ModelManifest,
+    ShardEntry, SharedTensorsSummary, MANIFEST_JSON_VERSION, MAX_MANIFEST_EXPANDED_BYTES,
     MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
 };
 use crate::merkle::{validate_chunk_size, StreamingShardWriter, DEFAULT_CHUNK_SIZE};
@@ -580,7 +579,7 @@ const SPLIT_HEADROOM: usize = 4 * 1024 * 1024;
 
 impl LoadedHfModel {
     fn check_planning_space(&self, ranges: usize) -> Result<()> {
-        // Parallel counters + BTreeSet heads, bucket growth + expert nodes, plans.
+        // Layer statistics, bucket growth, distinct expert pairs and plans.
         let bytes = SPLIT_HEADROOM
             .saturating_add((self.config.num_hidden_layers as usize).saturating_mul(192))
             .saturating_add(self.tensors.len().saturating_mul(128))
@@ -824,18 +823,7 @@ where
     let mut range_buckets: Vec<Vec<usize>> =
         crate::try_default_vec(options.ranges.len(), "range buckets")?;
 
-    let layer_bytes = || crate::try_default_vec::<u64>(n_layers, "split layer byte table");
-    let mut per_layer_bytes = layer_bytes()?;
-    let mut layer_attn_bytes = layer_bytes()?;
-    let mut layer_dense_bytes = layer_bytes()?;
-    let mut layer_moe_routed_bytes = layer_bytes()?;
-    let mut layer_moe_shared_bytes = layer_bytes()?;
-    let mut layer_moe_router_bytes = layer_bytes()?;
-    let mut layer_engram_bytes = layer_bytes()?;
-    let mut layer_expert_ids: Vec<BTreeSet<u32>> =
-        crate::try_default_vec(n_layers, "split layer experts")?;
-    let mut layer_tensor_counts = crate::try_default_vec::<usize>(n_layers, "split tensor counts")?;
-    let mut layer_moe = crate::try_default_vec::<bool>(n_layers, "split MoE layers")?;
+    let mut inventory = LayerInventory::new(n_layers)?;
     let mut storage_total_bytes: u64 = 0;
 
     let mut first_dtype: Option<TensorDtype> = None;
@@ -863,51 +851,7 @@ where
                 engram_tensors.push(tidx);
             }
             TensorPlacement::Layer { layer_idx, role } => {
-                let idx = layer_idx as usize;
-                layer_tensor_counts[idx] += 1;
-                layer_moe[idx] |= role.is_moe();
-                per_layer_bytes[idx] = per_layer_bytes[idx]
-                    .checked_add(byte_len)
-                    .ok_or(ShardError::ArithmeticOverflow("per_layer_bytes"))?;
-
-                match role {
-                    LayerTensorRole::Attention => {
-                        layer_attn_bytes[idx] = layer_attn_bytes[idx]
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("layer_attn_bytes"))?;
-                    }
-                    LayerTensorRole::Dense => {
-                        layer_dense_bytes[idx] = layer_dense_bytes[idx]
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("layer_dense_bytes"))?;
-                    }
-                    LayerTensorRole::MoeRouter => {
-                        layer_moe_router_bytes[idx] = layer_moe_router_bytes[idx]
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("layer_moe_router_bytes"))?;
-                    }
-                    LayerTensorRole::SharedExpert => {
-                        layer_moe_shared_bytes[idx] = layer_moe_shared_bytes[idx]
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("layer_moe_shared_bytes"))?;
-                    }
-                    LayerTensorRole::RoutedExpert(eid) => {
-                        layer_moe_routed_bytes[idx] = layer_moe_routed_bytes[idx]
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("layer_moe_routed_bytes"))?;
-                        layer_expert_ids[idx].insert(eid);
-                    }
-                    LayerTensorRole::FusedRoutedExperts => {
-                        layer_moe_routed_bytes[idx] = layer_moe_routed_bytes[idx]
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("layer_moe_routed_bytes"))?;
-                    }
-                    LayerTensorRole::EngramTable => {
-                        layer_engram_bytes[idx] = layer_engram_bytes[idx]
-                            .checked_add(byte_len)
-                            .ok_or(ShardError::ArithmeticOverflow("layer_engram_bytes"))?;
-                    }
-                }
+                inventory.record(layer_idx, role, byte_len)?;
 
                 // Ranges are validated, contiguous and sorted, and layer_idx < num_layers.
                 let range_pos = options.ranges.partition_point(|r| r.end <= layer_idx);
@@ -920,52 +864,20 @@ where
     let declared_routed_experts = loaded.config.routed_experts().unwrap_or(0);
     let declared_top_k = loaded.config.num_experts_per_tok.unwrap_or(0);
     let declared_first_k_dense = loaded.config.first_k_dense_replace.unwrap_or(0);
-    let mut preflight_max_experts: u32 = 0;
-
-    for idx in 0..n_layers {
-        if layer_tensor_counts[idx] == 0 {
-            return Err(ShardError::InvalidConfig(format!(
-                "incomplete source model: layer {idx} contains zero tensors"
-            )));
-        }
-        if declared_routed_experts > 0 {
-            if let Some(&max_eid) = layer_expert_ids[idx].iter().next_back() {
-                if max_eid >= declared_routed_experts {
-                    return Err(ShardError::InvalidConfig(format!(
-                        "layer {idx} contains routed expert id {max_eid}, which is out of range for num_routed_experts ({declared_routed_experts})"
-                    )));
-                }
-            }
-        }
-        let present = u32::try_from(layer_expert_ids[idx].len())
-            .map_err(|_| ShardError::ArithmeticOverflow("num_routed_experts_present"))?;
-        if present > preflight_max_experts {
-            preflight_max_experts = present;
-        }
-        if layer_moe[idx] && (idx as u32) < declared_first_k_dense {
-            return Err(ShardError::InvalidConfig(format!(
-                "layer {idx} lies within first_k_dense_replace ({declared_first_k_dense}) dense prefix but contains MoE tensors"
-            )));
-        }
+    let per_layer_stats = inventory.finish(
+        declared_routed_experts,
+        declared_top_k,
+        declared_first_k_dense,
+        ShardError::InvalidConfig,
+    )?;
+    let mut per_layer_bytes = crate::try_default_vec(n_layers, "split layer byte table")?;
+    for (bytes, stat) in per_layer_bytes.iter_mut().zip(&per_layer_stats) {
+        *bytes = stat.total_bytes;
     }
-    let preflight_is_moe = loaded.config.is_moe() || layer_moe.contains(&true);
+    let preflight_is_moe = loaded.config.is_moe() || per_layer_stats.iter().any(|s| s.is_moe);
     if declared_top_k > 0 && !preflight_is_moe {
         return Err(ShardError::InvalidConfig(format!(
             "num_experts_per_tok ({declared_top_k}) declared on a non-MoE model"
-        )));
-    }
-    if declared_routed_experts > 0 && declared_top_k > declared_routed_experts {
-        return Err(ShardError::InvalidConfig(format!(
-            "num_experts_per_tok ({declared_top_k}) exceeds declared num_routed_experts ({declared_routed_experts})"
-        )));
-    }
-    if declared_routed_experts == 0
-        && declared_top_k > 0
-        && preflight_max_experts > 0
-        && declared_top_k > preflight_max_experts
-    {
-        return Err(ShardError::InvalidConfig(format!(
-            "num_experts_per_tok ({declared_top_k}) exceeds observed routed expert count ({preflight_max_experts})"
         )));
     }
     if preflight_is_moe && declared_first_k_dense == num_layers {
@@ -1410,31 +1322,6 @@ where
     // verify directly on the open descriptor, and pin `manifest.json` BEFORE publishing ANY file.
     drop(loaded.tensors);
     drop(loaded.files);
-    let mut per_layer_stats = Vec::new();
-    per_layer_stats
-        .try_reserve_exact(n_layers)
-        .map_err(|_| ShardError::MemoryLimitExceeded {
-            requested_bytes: (n_layers * std::mem::size_of::<LayerByteBreakdown>()) as u64,
-            context: "split layer statistics".to_owned(),
-        })?;
-    for idx in 0..n_layers {
-        let num_experts_present = u32::try_from(layer_expert_ids[idx].len())
-            .map_err(|_| ShardError::ArithmeticOverflow("num_routed_experts_present"))?;
-        per_layer_stats.push(LayerByteBreakdown {
-            layer_index: idx as u32,
-            total_bytes: per_layer_bytes[idx],
-            attention_bytes: layer_attn_bytes[idx],
-            dense_bytes: layer_dense_bytes[idx],
-            moe_routed_bytes: layer_moe_routed_bytes[idx],
-            moe_shared_bytes: layer_moe_shared_bytes[idx],
-            moe_router_bytes: layer_moe_router_bytes[idx],
-            engram_bytes: layer_engram_bytes[idx],
-            active_vram_bytes: Some(per_layer_bytes[idx]),
-            is_moe: layer_moe[idx],
-            num_routed_experts_present: num_experts_present,
-        });
-    }
-
     let legal_cut_indices: Vec<u32> = (0..=num_layers).collect();
 
     let manifest = ModelManifest {
