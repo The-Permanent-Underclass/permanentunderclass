@@ -8,6 +8,7 @@ pub mod binary_manifest;
 pub mod classify;
 pub mod config;
 pub mod error;
+pub(crate) mod json_bounds;
 pub mod manifest;
 pub mod merkle;
 pub mod path_safety;
@@ -29,6 +30,7 @@ pub use config::{
     MAX_CONFIG_STRING_BYTES,
 };
 pub use error::{Result, ShardError};
+pub use json_bounds::{MAX_JSON_DEPTH, MAX_METADATA_KEY_BYTES, MAX_METADATA_VALUE_BYTES};
 pub use manifest::{
     ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
     MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_MANIFEST_STRING_BYTES, MAX_SHARDS,

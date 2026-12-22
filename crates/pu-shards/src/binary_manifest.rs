@@ -166,6 +166,24 @@ impl ModelManifestV1 {
                     .to_string(),
             ));
         }
+        if self.num_experts_per_tok > 0 && (self.flags & MODEL_FLAG_IS_MOE) == 0 {
+            return Err(ShardError::BinaryCodec(
+                "ModelManifestV1 declares num_experts_per_tok > 0 without MODEL_FLAG_IS_MOE"
+                    .to_string(),
+            ));
+        }
+        if self.num_routed_experts > 0 && self.num_experts_per_tok > self.num_routed_experts {
+            return Err(ShardError::BinaryCodec(format!(
+                "ModelManifestV1 num_experts_per_tok ({}) exceeds num_routed_experts ({})",
+                self.num_experts_per_tok, self.num_routed_experts
+            )));
+        }
+        if (self.flags & MODEL_FLAG_IS_MOE) != 0 && self.first_k_dense_replace == self.num_layers {
+            return Err(ShardError::BinaryCodec(format!(
+                "ModelManifestV1 marks all {} layers dense via first_k_dense_replace despite MODEL_FLAG_IS_MOE",
+                self.num_layers
+            )));
+        }
         if self.shard_count == 0 || self.shard_count > MAX_SHARDS as u32 {
             return Err(ShardError::BinaryCodec(format!(
                 "ModelManifestV1 shard_count {} must be in 1..={MAX_SHARDS}",

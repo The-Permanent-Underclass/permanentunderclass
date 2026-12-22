@@ -3611,3 +3611,986 @@ fn s2_merged_metadata_budget_consistent_across_split_validate_verify_reassemble(
         );
     }
 }
+
+/// F1 (cycle 4) regression test: 33 MiB single JSON string tokens (including `relative_path`,
+/// `model_id`, escaped keys/strings, arbitrary JSON keys, `source_metadata` values, HF
+/// `weight_map` filenames/keys, and oversize `config.json` strings) MUST be rejected before
+/// `serde_json` allocates the full token, exiting cleanly with code 1 (never SIGABRT / -6)
+/// and a specific rejection error under Linux `RLIMIT_AS = 64 MiB` (`INV-7`, `S2`).
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_f1_33mb_single_json_tokens_rejected_under_64mb_rlimit_as() {
+    use std::io::BufWriter;
+
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    // Build a 2-layer model and split with `--ranges 0-2 --chunk-size 29` matching the F1 repro.
+    let cfg = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 2,
+        "hidden_size": 4,
+        "vocab_size": 8,
+        "num_attention_heads": 2,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "lm_head.weight".to_string(),
+        (TensorDtype::F32, vec![8, 4], vec![0x11u8; 128]),
+    );
+    tensors.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![4, 4], vec![0x22u8; 64]),
+    );
+    tensors.insert(
+        "model.layers.1.self_attn.q_proj.weight".to_string(),
+        (TensorDtype::F32, vec![4, 4], vec![0x33u8; 64]),
+    );
+    write_safetensors_from_slices(
+        &hf_dir.join("model.safetensors"),
+        &tensors,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let mut opts = SplitOptions::new(&hf_dir, &store_dir, vec![LayerRange::new(0, 2).unwrap()]);
+    opts.chunk_size = 29;
+    let base_manifest = split_model(&opts).unwrap();
+    let base_manifest_path = store_dir.join("manifest.json");
+
+    // Confirm baseline verifies cleanly under 64 MiB RLIMIT_AS.
+    let ok = run_cli_under_64mb_rlimit_as(&[
+        "verify",
+        "--manifest",
+        base_manifest_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "baseline verify failed ({:?}): {}",
+        ok.status,
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let write_repeated = |w: &mut BufWriter<File>, unit: &[u8], count: usize| {
+        let block = unit.repeat(1024);
+        let full_blocks = count / 1024;
+        let rem = count % 1024;
+        for _ in 0..full_blocks {
+            w.write_all(&block).unwrap();
+        }
+        for _ in 0..rem {
+            w.write_all(unit).unwrap();
+        }
+    };
+
+    let base_json = serde_json::to_string(&base_manifest).unwrap();
+    let reassemble_out = tmp.path().join("reassembled_should_not_exist.safetensors");
+
+    // 1. 33 MiB `shards[0].relative_path` -> UnsafePath on verify, stage verify, and reassemble.
+    let rel_manifest = store_dir.join("big_relpath_33mb.json");
+    {
+        let needle = format!(
+            "\"relative_path\":\"{}\"",
+            base_manifest.shards[0].relative_path
+        );
+        let (before, after) = base_json.split_once(&needle).unwrap();
+        let mut w = BufWriter::new(File::create(&rel_manifest).unwrap());
+        w.write_all(before.as_bytes()).unwrap();
+        w.write_all(br#""relative_path":""#).unwrap();
+        write_repeated(&mut w, b"a", 33 << 20);
+        w.write_all(br#"""#).unwrap();
+        w.write_all(after.as_bytes()).unwrap();
+        w.flush().unwrap();
+    }
+
+    // 2. 33 MiB `model_id` -> ManifestValidation on verify, stage verify, and reassemble.
+    let model_id_manifest = store_dir.join("big_model_id_33mb.json");
+    {
+        let needle = format!("\"model_id\":\"{}\"", base_manifest.model_id);
+        let (before, after) = base_json.split_once(&needle).unwrap();
+        let mut w = BufWriter::new(File::create(&model_id_manifest).unwrap());
+        w.write_all(before.as_bytes()).unwrap();
+        w.write_all(br#""model_id":""#).unwrap();
+        write_repeated(&mut w, b"a", 33 << 20);
+        w.write_all(br#"""#).unwrap();
+        w.write_all(after.as_bytes()).unwrap();
+        w.flush().unwrap();
+    }
+
+    // 3. Escaped key `\u0072elative_path` with 6M `\u0061` escapes (36 MiB raw, 6 MiB decoded) -> UnsafePath.
+    let escaped_manifest = store_dir.join("big_escaped_relpath.json");
+    {
+        let needle = format!(
+            "\"relative_path\":\"{}\"",
+            base_manifest.shards[0].relative_path
+        );
+        let (before, after) = base_json.split_once(&needle).unwrap();
+        let mut w = BufWriter::new(File::create(&escaped_manifest).unwrap());
+        w.write_all(before.as_bytes()).unwrap();
+        w.write_all(br#""\u0072elative_path":""#).unwrap();
+        write_repeated(&mut w, br"\u0061", 6 << 20);
+        w.write_all(br#"""#).unwrap();
+        w.write_all(after.as_bytes()).unwrap();
+        w.flush().unwrap();
+    }
+
+    // 4. 33 MiB arbitrary JSON object key -> ManifestValidation.
+    let big_key_manifest = store_dir.join("big_json_key_33mb.json");
+    {
+        let mut w = BufWriter::new(File::create(&big_key_manifest).unwrap());
+        w.write_all(br#"{"#).unwrap();
+        w.write_all(br#"""#).unwrap();
+        write_repeated(&mut w, b"k", 33 << 20);
+        w.write_all(br#"":1,"#).unwrap();
+        w.write_all(&base_json.as_bytes()[1..]).unwrap();
+        w.flush().unwrap();
+    }
+
+    // 5. 33 MiB `source_metadata` value -> ManifestValidation (capped at MAX_METADATA_VALUE_BYTES).
+    let big_meta_manifest = store_dir.join("big_source_metadata_33mb.json");
+    {
+        let needle = "\"source_metadata\":{}";
+        let (before, after) = base_json.split_once(needle).unwrap();
+        let mut w = BufWriter::new(File::create(&big_meta_manifest).unwrap());
+        w.write_all(before.as_bytes()).unwrap();
+        w.write_all(br#""source_metadata":{"pad":""#).unwrap();
+        write_repeated(&mut w, b"m", 33 << 20);
+        w.write_all(br#""}"#).unwrap();
+        w.write_all(after.as_bytes()).unwrap();
+        w.flush().unwrap();
+    }
+
+    for (label, path, expected_substr) in [
+        ("33mb_relative_path", &rel_manifest, "unsafe relative path"),
+        (
+            "33mb_model_id",
+            &model_id_manifest,
+            "manifest validation failed",
+        ),
+        ("escaped_relpath", &escaped_manifest, "unsafe relative path"),
+        ("33mb_json_key", &big_key_manifest, "JSON key"),
+        (
+            "33mb_source_metadata",
+            &big_meta_manifest,
+            "source_metadata value",
+        ),
+    ] {
+        for (cmd_label, args) in [
+            (
+                "verify",
+                vec!["verify", "--manifest", path.to_str().unwrap()],
+            ),
+            (
+                "verify_stage",
+                vec![
+                    "verify",
+                    "--manifest",
+                    path.to_str().unwrap(),
+                    "--stage-range",
+                    "0-2",
+                ],
+            ),
+            (
+                "reassemble",
+                vec![
+                    "reassemble",
+                    "--manifest",
+                    path.to_str().unwrap(),
+                    "--output",
+                    reassemble_out.to_str().unwrap(),
+                ],
+            ),
+        ] {
+            let out = run_cli_under_64mb_rlimit_as(&args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "F1 {label} ({cmd_label}) must exit cleanly with code 1 (no SIGABRT), got {:?}; stderr: {stderr}",
+                out.status
+            );
+            assert!(
+                stderr.contains(expected_substr),
+                "F1 {label} ({cmd_label}) expected '{expected_substr}' in stderr, got: {stderr}"
+            );
+            assert!(
+                !reassemble_out.exists(),
+                "F1 {label} ({cmd_label}) must not publish output"
+            );
+        }
+    }
+
+    // 6. 33 MiB filename AND 33 MiB key in HF `model.safetensors.index.json` `weight_map` -> split exits 1.
+    for (case_label, is_key, expected_substr) in [
+        ("weight_map_33mb_filename", false, "unsafe relative path"),
+        ("weight_map_33mb_key", true, "weight_map tensor name"),
+    ] {
+        let bad_hf = tmp.path().join(format!("hf_{case_label}"));
+        let bad_out = tmp.path().join(format!("out_{case_label}"));
+        fs::create_dir_all(&bad_hf).unwrap();
+        fs::copy(hf_dir.join("config.json"), bad_hf.join("config.json")).unwrap();
+        fs::copy(
+            hf_dir.join("model.safetensors"),
+            bad_hf.join("model.safetensors"),
+        )
+        .unwrap();
+
+        let mut w =
+            BufWriter::new(File::create(bad_hf.join("model.safetensors.index.json")).unwrap());
+        if is_key {
+            w.write_all(br#"{"weight_map":{""#).unwrap();
+            write_repeated(&mut w, b"t", 33 << 20);
+            w.write_all(br#"":"model.safetensors"}}"#).unwrap();
+        } else {
+            w.write_all(br#"{"weight_map":{"lm_head.weight":""#)
+                .unwrap();
+            write_repeated(&mut w, b"a", 33 << 20);
+            w.write_all(br#""}}"#).unwrap();
+        }
+        w.flush().unwrap();
+
+        let out = run_cli_under_64mb_rlimit_as(&[
+            "split",
+            "--input",
+            bad_hf.to_str().unwrap(),
+            "--output",
+            bad_out.to_str().unwrap(),
+            "--ranges",
+            "0-2",
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "F1 {case_label} split must exit 1 (no SIGABRT), got {:?}; stderr: {stderr}",
+            out.status
+        );
+        assert!(
+            stderr.contains(expected_substr),
+            "F1 {case_label} expected '{expected_substr}' in stderr, got: {stderr}"
+        );
+        assert!(
+            !bad_out.exists(),
+            "F1 {case_label} must not create output directory or staging artifacts"
+        );
+    }
+
+    // 7. 15 MiB string in `config.json` `model_type` (under MAX_CONFIG_JSON_BYTES=16 MiB) -> split exits 1.
+    {
+        let bad_hf = tmp.path().join("hf_config_15mb_str");
+        let bad_out = tmp.path().join("out_config_15mb_str");
+        fs::create_dir_all(&bad_hf).unwrap();
+        fs::copy(
+            hf_dir.join("model.safetensors"),
+            bad_hf.join("model.safetensors"),
+        )
+        .unwrap();
+
+        let mut w = BufWriter::new(File::create(bad_hf.join("config.json")).unwrap());
+        w.write_all(br#"{"model_type":""#).unwrap();
+        write_repeated(&mut w, b"z", 15 << 20);
+        w.write_all(br#"","num_hidden_layers":2,"hidden_size":4,"vocab_size":8,"num_attention_heads":2,"torch_dtype":"float32"}"#)
+            .unwrap();
+        w.flush().unwrap();
+
+        let out = run_cli_under_64mb_rlimit_as(&[
+            "split",
+            "--input",
+            bad_hf.to_str().unwrap(),
+            "--output",
+            bad_out.to_str().unwrap(),
+            "--ranges",
+            "0-2",
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "F1 config 15 MiB string split must exit 1 (no SIGABRT), got {:?}; stderr: {stderr}",
+            out.status
+        );
+        assert!(
+            stderr.contains("invalid model config"),
+            "F1 config 15 MiB string expected 'invalid model config', got: {stderr}"
+        );
+        assert!(!bad_out.exists());
+    }
+}
+
+/// F2 (cycle 4) regression test: rehashed shard header containing 200,000 extra descriptors
+/// (`model.layers.0.t000000..t199999`, ~16.38 MiB header) while `expected_tensors` has 1 entry
+/// MUST be rejected on the first unknown entry under Linux `RLIMIT_AS = 64 MiB` across full
+/// `verify`, `verify --stage-range`, and `reassemble` with capped diagnostics and exit code 1
+/// (never SIGABRT / -6); splitting the same 200,001-tensor source file under `RLIMIT_AS = 64 MiB`
+/// MUST also exit 1 without signal, published output, or leftover `.part` files (`INV-7`, `S2`).
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_f2_rehashed_200k_extra_descriptors_and_source_split_under_64mb_rlimit_as() {
+    use std::io::BufWriter;
+
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let cfg = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "num_hidden_layers": 1,
+        "hidden_size": 4,
+        "vocab_size": 8,
+        "num_attention_heads": 2,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let mut base_tensors = BTreeMap::new();
+    base_tensors.insert(
+        "model.layers.0.a".to_string(),
+        (TensorDtype::F32, vec![1], vec![0x11u8; 4]),
+    );
+    write_safetensors_from_slices(
+        &hf_dir.join("model.safetensors"),
+        &base_tensors,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let mut opts = SplitOptions::new(&hf_dir, &store_dir, vec![LayerRange::new(0, 1).unwrap()]);
+    opts.chunk_size = MAX_CHUNK_SIZE; // 67,108,864
+    let mut manifest = split_model(&opts).unwrap();
+    let manifest_path = store_dir.join("manifest.json");
+
+    // Baseline verifies cleanly under 64 MiB RLIMIT_AS.
+    let ok =
+        run_cli_under_64mb_rlimit_as(&["verify", "--manifest", manifest_path.to_str().unwrap()]);
+    assert_eq!(ok.status.code(), Some(0));
+
+    // Stream-write the exact 200,001-tensor safetensors file (1 expected + 200,000 extra U8 [1])
+    // without allocating the full 16.58 MiB file in test memory.
+    let extra_count: usize = 200_000;
+    let build_200k_safetensors = |out_path: &Path| -> u64 {
+        let mut header = String::new();
+        header.push_str(r#"{"model.layers.0.a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}"#);
+        for i in 0..extra_count {
+            use std::fmt::Write as _;
+            let start = 4 + i;
+            let end = start + 1;
+            let _ = write!(
+                header,
+                r#","model.layers.0.t{i:06}":{{"dtype":"U8","shape":[1],"data_offsets":[{start},{end}]}}"#
+            );
+        }
+        header.push('}');
+        let hdr_len = header.len() as u64;
+
+        let mut w = BufWriter::new(File::create(out_path).unwrap());
+        w.write_all(&hdr_len.to_le_bytes()).unwrap();
+        w.write_all(header.as_bytes()).unwrap();
+        w.write_all(&[0x11u8; 4]).unwrap();
+        let pad = vec![0x22u8; 4096];
+        let mut rem = extra_count;
+        while rem > 0 {
+            let take = rem.min(pad.len());
+            w.write_all(&pad[..take]).unwrap();
+            rem -= take;
+        }
+        w.flush().unwrap();
+        8 + hdr_len + 4 + (extra_count as u64)
+    };
+
+    // Overwrite shard 0 with the 200,001-tensor file and recompute 1-leaf chunks.idx + chunk_root
+    // while keeping `expected_tensors` unchanged (1 entry).
+    let shard_path = store_dir.join(&manifest.shards[0].relative_path);
+    let idx_path = store_dir.join(&manifest.shards[0].chunks_index_path);
+    fs::remove_file(&shard_path).unwrap();
+    let total_bytes = build_200k_safetensors(&shard_path);
+
+    let mut hasher = pu_shards::StreamingChunkHasher::new(manifest.chunk_size).unwrap();
+    {
+        let mut rf = File::open(&shard_path).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut rf, &mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]).unwrap();
+        }
+    }
+    let (hashed_bytes, leaves, root) = hasher.finalize().unwrap();
+    assert_eq!(hashed_bytes, total_bytes);
+    assert_eq!(leaves.len(), 1);
+    fs::write(&idx_path, pu_shards::encode_chunks_index(&leaves)).unwrap();
+    manifest.shards[0].total_bytes = total_bytes;
+    manifest.shards[0].n_chunks = 1;
+    manifest.shards[0].chunk_root = hex::encode(root);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Full verify, stage verify, and reassemble under 64 MiB RLIMIT_AS -> exit code 1,
+    //    specific unexpected-extra-tensor rejection, compact diagnostic (< 1 KiB), zero output.
+    let reassemble_out = tmp.path().join("reassembled_200k.safetensors");
+    for (label, args) in [
+        (
+            "verify",
+            vec!["verify", "--manifest", manifest_path.to_str().unwrap()],
+        ),
+        (
+            "verify_stage",
+            vec![
+                "verify",
+                "--manifest",
+                manifest_path.to_str().unwrap(),
+                "--stage-range",
+                "0-1",
+            ],
+        ),
+        (
+            "reassemble",
+            vec![
+                "reassemble",
+                "--manifest",
+                manifest_path.to_str().unwrap(),
+                "--output",
+                reassemble_out.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let out = run_cli_under_64mb_rlimit_as(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "F2 {label} must exit cleanly with code 1 (no SIGABRT), got {:?}; stderr: {stderr}",
+            out.status
+        );
+        assert!(
+            stderr.contains("unexpected extra tensor"),
+            "F2 {label} expected 'unexpected extra tensor' in stderr, got: {stderr}"
+        );
+        assert!(
+            stderr.len() < 1024,
+            "F2 {label} diagnostic must be bounded (< 1 KiB), got {} bytes",
+            stderr.len()
+        );
+        assert!(
+            !reassemble_out.exists(),
+            "F2 {label} must not publish reassembled output"
+        );
+    }
+
+    // 2. Splitting the exact same 200,001-tensor source file under 64 MiB RLIMIT_AS -> exit code 1,
+    //    no signal, zero output directory or leftover `.part` files.
+    let split_src = tmp.path().join("hf_200k");
+    let split_out = tmp.path().join("store_200k");
+    fs::create_dir_all(&split_src).unwrap();
+    fs::copy(hf_dir.join("config.json"), split_src.join("config.json")).unwrap();
+    fs::copy(&shard_path, split_src.join("model.safetensors")).unwrap();
+
+    let out = run_cli_under_64mb_rlimit_as(&[
+        "split",
+        "--input",
+        split_src.to_str().unwrap(),
+        "--output",
+        split_out.to_str().unwrap(),
+        "--ranges",
+        "0-1",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "F2 split (200k descriptors) must exit cleanly with code 1 (no SIGABRT), got {:?}; stderr: {stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains("memory budget") || stderr.contains("exceeds"),
+        "F2 split expected bounded memory/budget error, got: {stderr}"
+    );
+    assert!(
+        !split_out.exists(),
+        "F2 split must not publish output or leave .part files"
+    );
+}
+
+/// F3 (cycle 4) regression test: contradictory MoE declarations (out-of-range expert ID vs
+/// `num_routed_experts`, `num_experts_per_tok` > pool, routed experts in `first_k_dense_replace`
+/// dense prefix) MUST be rejected across `split`, full `verify`, and `verify --stage-range`,
+/// while valid MoE controls (including omitted optional fields and frontier `top_k=32 / 512`
+/// experts) MUST continue to pass (`INV-2`).
+#[test]
+fn s2_f3_contradictory_moe_declarations_rejected_and_controls_accepted() {
+    let tmp = tempdir().unwrap();
+
+    // 1. Valid 1-layer DeepSeek-style MoE control (experts 0, 1; num_routed_experts=2; top_k=2; first_k=0).
+    let hf_dir = tmp.path().join("hf_moe_ctrl");
+    let store_dir = tmp.path().join("store_moe_ctrl");
+    fs::create_dir_all(&hf_dir).unwrap();
+    let valid_cfg = serde_json::json!({
+        "architectures": ["DeepseekV3ForCausalLM"],
+        "model_type": "deepseek_v3",
+        "num_hidden_layers": 1,
+        "hidden_size": 4,
+        "vocab_size": 8,
+        "num_attention_heads": 2,
+        "num_routed_experts": 2,
+        "num_experts_per_tok": 2,
+        "first_k_dense_replace": 0,
+        "torch_dtype": "float32"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&valid_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let mut moe_tensors = BTreeMap::new();
+    moe_tensors.insert(
+        "model.layers.0.mlp.experts.0.gate_proj.weight".to_string(),
+        (TensorDtype::F32, vec![1, 1], vec![0x11u8; 4]),
+    );
+    moe_tensors.insert(
+        "model.layers.0.mlp.experts.1.gate_proj.weight".to_string(),
+        (TensorDtype::F32, vec![1, 1], vec![0x22u8; 4]),
+    );
+    write_safetensors_from_slices(
+        &hf_dir.join("model.safetensors"),
+        &moe_tensors,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let opts = SplitOptions::new(&hf_dir, &store_dir, vec![LayerRange::new(0, 1).unwrap()]);
+    let base_manifest = split_model(&opts).unwrap();
+    let report = verify_manifest_file(&store_dir.join("manifest.json")).unwrap();
+    assert_eq!(report.verified_tensors, 2);
+    let stage_report = verify_stage_range(
+        &store_dir.join("manifest.json"),
+        LayerRange::new(0, 1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stage_report.verified_tensors, 2);
+    let _ = base_manifest.to_binary_v1().unwrap();
+
+    // 2. Three independent contradictions mutated one field at a time in `manifest.json`,
+    //    verified in BOTH full verify and stage verify.
+    type ManifestMutator = fn(&mut ModelManifest);
+    let cases: [(&str, ManifestMutator, &str); 5] = [
+        (
+            "num_routed_experts_1_only",
+            |m: &mut ModelManifest| m.num_routed_experts = 1,
+            "num_routed_experts",
+        ),
+        (
+            "num_routed_experts_1_isolated_oob_id",
+            |m: &mut ModelManifest| {
+                m.num_routed_experts = 1;
+                m.num_experts_per_tok = 1;
+            },
+            "out of range for num_routed_experts",
+        ),
+        (
+            "top_k_u32_max",
+            |m: &mut ModelManifest| m.num_experts_per_tok = u32::MAX,
+            "num_experts_per_tok",
+        ),
+        (
+            "top_k_3_gt_2",
+            |m: &mut ModelManifest| m.num_experts_per_tok = 3,
+            "num_experts_per_tok",
+        ),
+        (
+            "first_k_dense_replace_1",
+            |m: &mut ModelManifest| m.first_k_dense_replace = 1,
+            "first_k_dense_replace",
+        ),
+    ];
+
+    for (label, mutate, expected_substr) in &cases {
+        let mut bad = base_manifest.clone();
+        mutate(&mut bad);
+        let bad_manifest_path = store_dir.join(format!("manifest_{label}.json"));
+        fs::write(&bad_manifest_path, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+
+        let err_full = verify_manifest_file(&bad_manifest_path).unwrap_err();
+        assert!(
+            matches!(err_full, ShardError::ManifestValidation(_))
+                && err_full.to_string().contains(expected_substr),
+            "full verify ({label}) expected ManifestValidation containing '{expected_substr}', got: {err_full}"
+        );
+
+        let err_stage =
+            verify_stage_range(&bad_manifest_path, LayerRange::new(0, 1).unwrap()).unwrap_err();
+        assert!(
+            matches!(err_stage, ShardError::ManifestValidation(_))
+                && err_stage.to_string().contains(expected_substr),
+            "stage verify ({label}) expected ManifestValidation containing '{expected_substr}', got: {err_stage}"
+        );
+    }
+
+    // 3. Same three contradictions in `config.json` rejected by `split_model` BEFORE creating output dir.
+    for (label, cfg_patch) in [
+        (
+            "split_routed_1_oob",
+            serde_json::json!({
+                "architectures": ["DeepseekV3ForCausalLM"],
+                "model_type": "deepseek_v3",
+                "num_hidden_layers": 1,
+                "hidden_size": 4,
+                "vocab_size": 8,
+                "num_attention_heads": 2,
+                "num_routed_experts": 1,
+                "num_experts_per_tok": 1,
+                "first_k_dense_replace": 0,
+                "torch_dtype": "float32"
+            }),
+        ),
+        (
+            "split_top_k_u32_max",
+            serde_json::json!({
+                "architectures": ["DeepseekV3ForCausalLM"],
+                "model_type": "deepseek_v3",
+                "num_hidden_layers": 1,
+                "hidden_size": 4,
+                "vocab_size": 8,
+                "num_attention_heads": 2,
+                "num_routed_experts": 2,
+                "num_experts_per_tok": u32::MAX,
+                "first_k_dense_replace": 0,
+                "torch_dtype": "float32"
+            }),
+        ),
+        (
+            "split_first_k_dense_1",
+            serde_json::json!({
+                "architectures": ["DeepseekV3ForCausalLM"],
+                "model_type": "deepseek_v3",
+                "num_hidden_layers": 1,
+                "hidden_size": 4,
+                "vocab_size": 8,
+                "num_attention_heads": 2,
+                "num_routed_experts": 2,
+                "num_experts_per_tok": 2,
+                "first_k_dense_replace": 1,
+                "torch_dtype": "float32"
+            }),
+        ),
+    ] {
+        let bad_hf = tmp.path().join(format!("hf_{label}"));
+        let bad_out = tmp.path().join(format!("out_{label}"));
+        fs::create_dir_all(&bad_hf).unwrap();
+        fs::write(
+            bad_hf.join("config.json"),
+            serde_json::to_vec_pretty(&cfg_patch).unwrap(),
+        )
+        .unwrap();
+        fs::copy(
+            hf_dir.join("model.safetensors"),
+            bad_hf.join("model.safetensors"),
+        )
+        .unwrap();
+
+        let err = split_model(&SplitOptions::new(
+            &bad_hf,
+            &bad_out,
+            vec![LayerRange::new(0, 1).unwrap()],
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, ShardError::InvalidConfig(_)),
+            "split ({label}) expected InvalidConfig, got: {err}"
+        );
+        assert!(
+            !bad_out.exists(),
+            "split ({label}) must not create output dir on invalid MoE config"
+        );
+    }
+
+    // 4. Multi-layer dense prefix contradiction: 2-layer MoE with `first_k_dense_replace=1`,
+    //    layer 0 has routed experts AND layer 1 has routed experts -> rejected in split & verify.
+    {
+        let bad_hf = tmp.path().join("hf_multilayer_dense_prefix_violation");
+        let bad_out = tmp.path().join("out_multilayer_dense_prefix_violation");
+        fs::create_dir_all(&bad_hf).unwrap();
+        let cfg = serde_json::json!({
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "model_type": "deepseek_v3",
+            "num_hidden_layers": 2,
+            "hidden_size": 4,
+            "vocab_size": 8,
+            "num_attention_heads": 2,
+            "num_routed_experts": 2,
+            "num_experts_per_tok": 2,
+            "first_k_dense_replace": 1,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            bad_hf.join("config.json"),
+            serde_json::to_vec_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        let mut t = BTreeMap::new();
+        t.insert(
+            "model.layers.0.mlp.experts.0.gate_proj.weight".to_string(),
+            (TensorDtype::F32, vec![1, 1], vec![0x11u8; 4]),
+        );
+        t.insert(
+            "model.layers.1.mlp.experts.0.gate_proj.weight".to_string(),
+            (TensorDtype::F32, vec![1, 1], vec![0x22u8; 4]),
+        );
+        write_safetensors_from_slices(&bad_hf.join("model.safetensors"), &t, &BTreeMap::new())
+            .unwrap();
+        let err = split_model(&SplitOptions::new(
+            &bad_hf,
+            &bad_out,
+            vec![LayerRange::new(0, 2).unwrap()],
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, ShardError::InvalidConfig(_))
+                && err.to_string().contains("first_k_dense_replace"),
+            "expected dense-prefix contradiction error, got: {err}"
+        );
+        assert!(!bad_out.exists());
+    }
+
+    // 5. Optional absent MoE fields control (all MoE config fields omitted; and frontier top_k=32 / 512).
+    {
+        let opt_hf = tmp.path().join("hf_moe_optional_absent");
+        let opt_out = tmp.path().join("out_moe_optional_absent");
+        fs::create_dir_all(&opt_hf).unwrap();
+        let opt_cfg = serde_json::json!({
+            "architectures": ["DeepseekV3ForCausalLM"],
+            "model_type": "deepseek_v3",
+            "num_hidden_layers": 1,
+            "hidden_size": 4,
+            "vocab_size": 8,
+            "num_attention_heads": 2,
+            "torch_dtype": "float32"
+        });
+        fs::write(
+            opt_hf.join("config.json"),
+            serde_json::to_vec_pretty(&opt_cfg).unwrap(),
+        )
+        .unwrap();
+        fs::copy(
+            hf_dir.join("model.safetensors"),
+            opt_hf.join("model.safetensors"),
+        )
+        .unwrap();
+
+        let m = split_model(&SplitOptions::new(
+            &opt_hf,
+            &opt_out,
+            vec![LayerRange::new(0, 1).unwrap()],
+        ))
+        .unwrap();
+        assert!(m.is_moe);
+        assert_eq!(m.num_routed_experts, 0);
+        assert_eq!(m.num_experts_per_tok, 0);
+        assert_eq!(m.first_k_dense_replace, 0);
+        verify_manifest_file(&opt_out.join("manifest.json")).unwrap();
+        verify_stage_range(
+            &opt_out.join("manifest.json"),
+            LayerRange::new(0, 1).unwrap(),
+        )
+        .unwrap();
+        let _ = m.to_binary_v1().unwrap();
+    }
+
+    // 6. Frontier 2026+ MoE control: 512 routed experts, top_k=32, first_k_dense_replace=1.
+    {
+        let f_hf = tmp.path().join("hf_frontier_moe");
+        let f_out = tmp.path().join("out_frontier_moe");
+        fs::create_dir_all(&f_hf).unwrap();
+        let f_cfg = serde_json::json!({
+            "architectures": ["FrontierMoeForCausalLM"],
+            "model_type": "frontier_moe",
+            "num_hidden_layers": 2,
+            "hidden_size": 4,
+            "vocab_size": 8,
+            "num_attention_heads": 2,
+            "num_routed_experts": 512,
+            "num_experts_per_tok": 32,
+            "first_k_dense_replace": 1,
+            "torch_dtype": "bfloat16"
+        });
+        fs::write(
+            f_hf.join("config.json"),
+            serde_json::to_vec_pretty(&f_cfg).unwrap(),
+        )
+        .unwrap();
+        let mut ft = BTreeMap::new();
+        ft.insert(
+            "model.layers.0.mlp.gate_proj.weight".to_string(),
+            (TensorDtype::BF16, vec![2, 2], vec![0x10u8; 8]),
+        );
+        ft.insert(
+            "model.layers.1.mlp.gate.weight".to_string(),
+            (TensorDtype::BF16, vec![2, 2], vec![0x20u8; 8]),
+        );
+        ft.insert(
+            "model.layers.1.mlp.experts.0.gate_proj.weight".to_string(),
+            (TensorDtype::BF16, vec![2, 2], vec![0x30u8; 8]),
+        );
+        ft.insert(
+            "model.layers.1.mlp.experts.511.gate_proj.weight".to_string(),
+            (TensorDtype::BF16, vec![2, 2], vec![0x40u8; 8]),
+        );
+        write_safetensors_from_slices(&f_hf.join("model.safetensors"), &ft, &BTreeMap::new())
+            .unwrap();
+
+        let m = split_model(&SplitOptions::new(
+            &f_hf,
+            &f_out,
+            vec![
+                LayerRange::new(0, 1).unwrap(),
+                LayerRange::new(1, 2).unwrap(),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(m.num_routed_experts, 512);
+        assert_eq!(m.num_experts_per_tok, 32);
+        assert_eq!(m.first_k_dense_replace, 1);
+        verify_manifest_file(&f_out.join("manifest.json")).unwrap();
+        verify_stage_range(&f_out.join("manifest.json"), LayerRange::new(1, 2).unwrap()).unwrap();
+        let _ = m.to_binary_v1().unwrap();
+    }
+}
+
+/// Large valid descriptor-count control: 90,305-tensor, 61-layer DeepSeek-V3-scale MoE model
+/// MUST continue to split and verify cleanly across single-stage (`0-61`), two-stage (`0-31,31-61`),
+/// and per-layer (`0-1,...,60-61`) partitions without hitting memory or descriptor limits.
+#[test]
+fn s2_large_90305_tensor_61_layer_moe_roundtrip_control() {
+    use std::fmt::Write as _;
+    use std::io::BufWriter;
+
+    let tmp = tempdir().unwrap();
+    let hf_dir = tmp.path().join("hf_90k");
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let cfg = serde_json::json!({
+        "architectures": ["DeepseekV3ForCausalLM"],
+        "model_type": "deepseek_v3",
+        "num_hidden_layers": 61,
+        "hidden_size": 7168,
+        "vocab_size": 129280,
+        "num_attention_heads": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "num_routed_experts": 256,
+        "num_experts_per_tok": 8,
+        "first_k_dense_replace": 3,
+        "torch_dtype": "bfloat16"
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    // Build exact 90,305 tensors:
+    // - 3 shared boundary tensors (embed, norm, lm_head)
+    // - 3 dense layers (0..3) x 4 tensors = 12
+    // - 58 MoE layers (3..61) x (256 experts x 6 tensors + 21 attn/router/shared) = 58 * 1557 = 90,306?
+    //   Use 256 experts x 6 + 20 = 1,556 * 58 = 90,248 + 3 + 3*18 (54) = 90,305 tensors!
+    let mut header = String::with_capacity(11 * 1024 * 1024);
+    header.push('{');
+    let mut offset: u64 = 0;
+    let mut count: usize = 0;
+    let mut add_tensor = |name: &str| {
+        if count > 0 {
+            header.push(',');
+        }
+        let next = offset + 2;
+        let _ = write!(
+            header,
+            r#""{name}":{{"dtype":"BF16","shape":[1],"data_offsets":[{offset},{next}]}}"#
+        );
+        offset = next;
+        count += 1;
+    };
+
+    add_tensor("lm_head.weight");
+    add_tensor("model.embed_tokens.weight");
+    add_tensor("model.norm.weight");
+
+    for layer in 0..3u32 {
+        for k in 0..18u32 {
+            add_tensor(&format!("model.layers.{layer}.self_attn.p{k}.weight"));
+        }
+    }
+    for layer in 3..61u32 {
+        add_tensor(&format!("model.layers.{layer}.mlp.gate.weight"));
+        for k in 0..19u32 {
+            add_tensor(&format!("model.layers.{layer}.self_attn.p{k}.weight"));
+        }
+        for e in 0..256u32 {
+            for proj in ["g", "u", "d", "gs", "us", "ds"] {
+                add_tensor(&format!("model.layers.{layer}.mlp.experts.{e}.{proj}"));
+            }
+        }
+    }
+    header.push('}');
+    assert_eq!(count, 90_305);
+
+    {
+        let mut w = BufWriter::new(File::create(hf_dir.join("model.safetensors")).unwrap());
+        w.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        w.write_all(header.as_bytes()).unwrap();
+        let payload = vec![0x5Au8; 4096];
+        let mut rem = offset as usize;
+        while rem > 0 {
+            let take = rem.min(payload.len());
+            w.write_all(&payload[..take]).unwrap();
+            rem -= take;
+        }
+        w.flush().unwrap();
+    }
+    drop(header);
+
+    let partitions: [(&str, Vec<LayerRange>); 3] = [
+        ("single_0_61", vec![LayerRange::new(0, 61).unwrap()]),
+        (
+            "two_stage",
+            vec![
+                LayerRange::new(0, 31).unwrap(),
+                LayerRange::new(31, 61).unwrap(),
+            ],
+        ),
+        (
+            "per_layer_61",
+            (0..61u32)
+                .map(|l| LayerRange::new(l, l + 1).unwrap())
+                .collect(),
+        ),
+    ];
+
+    for (label, ranges) in partitions {
+        let store_dir = tmp.path().join(format!("store_{label}"));
+        let opts = SplitOptions::new(&hf_dir, &store_dir, ranges);
+        let manifest = split_model(&opts).unwrap();
+        assert_eq!(manifest.num_layers, 61);
+        let report = verify_manifest_file(&store_dir.join("manifest.json")).unwrap();
+        assert_eq!(report.verified_tensors, 90_305);
+    }
+}

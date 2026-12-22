@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -6,13 +5,15 @@ use std::path::{Path, PathBuf};
 use crate::binary_manifest::ShardKind;
 use crate::classify::{classify_tensor, LayerRange, TensorPlacement};
 use crate::error::{Result, ShardError};
+use crate::json_bounds::{BoundedJsonReader, JsonPolicy};
 use crate::manifest::{
     deserialize_manifest_from_reader, ModelManifest, ShardEntry, MAX_MANIFEST_JSON_BYTES,
 };
 use crate::merkle::{validate_chunk_size, StreamingMerkleRoot, CHUNK_DOMAIN};
 use crate::path_safety::{open_standalone_regular_file_anchored, BoundedReader, CheckedDir};
 use crate::safetensors_io::{
-    parse_safetensors_header_bytes_opts, SafetensorsHeader, MAX_SAFETENSORS_HEADER_BYTES,
+    parse_safetensors_header_for_expected, SafetensorsHeader, VerifiedExpectedHeader,
+    MAX_SAFETENSORS_HEADER_BYTES,
 };
 use crate::splitter::read_up_to;
 
@@ -21,6 +22,10 @@ const VERIFY_READ_BUF_BYTES: usize = 64 * 1024;
 
 /// Fixed streaming buffer for `chunks.idx` reads (`8 KiB`).
 const IDX_READ_BUF_BYTES: usize = 8 * 1024;
+
+/// Maximum extra tensor names rendered in a single diagnostic error message (`INV-7`, `S2`).
+#[allow(dead_code)]
+const MAX_DIAGNOSTIC_EXTRA_TENSORS: usize = 8;
 
 /// Summary returned upon successful fail-closed shard verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +42,10 @@ pub(crate) struct VerifiedShardHandle {
     pub(crate) shard_id: String,
     pub(crate) path: PathBuf,
     pub(crate) file: File,
-    pub(crate) header: SafetensorsHeader,
-    pub(crate) tensor_digests: BTreeMap<String, [u8; 32]>,
+    pub(crate) header: VerifiedExpectedHeader,
+    /// Per-tensor BLAKE3 digests indexed 1-to-1 with `shard.expected_tensors` when
+    /// `collect_tensor_digests` is true (empty otherwise).
+    pub(crate) tensor_digests: Vec<[u8; 32]>,
 }
 
 /// Load and strictly validate `manifest.json` while anchoring the store root directory
@@ -55,17 +62,25 @@ pub(crate) fn load_manifest_anchored(manifest_path: &Path) -> Result<(CheckedDir
     }
     let mut reader = BufReader::with_capacity(
         VERIFY_READ_BUF_BYTES,
-        BoundedReader::new(file, MAX_MANIFEST_JSON_BYTES),
+        BoundedJsonReader::new(
+            BoundedReader::new(file, MAX_MANIFEST_JSON_BYTES),
+            JsonPolicy::Manifest,
+        ),
     );
     let mut deferred_error: Option<ShardError> = None;
     let parsed_res = deserialize_manifest_from_reader(&mut reader, &mut deferred_error);
-    let bounded = reader.into_inner();
+    let mut json_guard = reader.into_inner();
+    let json_err = json_guard.take_error();
+    let bounded = json_guard.into_inner();
     if bounded.exceeded() {
         return Err(ShardError::FileTooLarge {
             path: full_path,
             size: bounded.read_bytes(),
             max: MAX_MANIFEST_JSON_BYTES,
         });
+    }
+    if let Some(err) = json_err {
+        return Err(err);
     }
     if let Some(err) = deferred_error {
         return Err(err);
@@ -116,9 +131,11 @@ pub fn verify_manifest_file(manifest_path: &Path) -> Result<VerificationReport> 
 ///
 /// Validates the full manifest schema (including tensor-to-stage binding and path safety for
 /// all entries) before opening any shard files, checks that `LayerRange` shards align cleanly
-/// with `[range.start, range.end)`, and verifies EVERY `LayerRange` and supplemental shard
-/// (`Attn`, `DenseMlp`, `RoutedExpert`, `SharedExpert`) overlapping `range` — asserting exact
-/// per-layer byte completeness for every layer in `range`.
+/// with `[range.start, range.end)` (accepting any contiguous union of published `LayerRange`
+/// shards rather than arbitrary internal architectural cuts in `legal_cut_indices`), and
+/// verifies EVERY `LayerRange` and supplemental shard (`Attn`, `DenseMlp`, `RoutedExpert`,
+/// `SharedExpert`) overlapping `range` — asserting exact per-layer byte completeness for
+/// every layer in `range`.
 pub fn verify_stage_range(manifest_path: &Path, range: LayerRange) -> Result<VerificationReport> {
     let (store_dir, manifest) = load_manifest_anchored(manifest_path)?;
 
@@ -259,7 +276,9 @@ pub fn verify_shard_entry(
 
     let store_dir = CheckedDir::open_existing(store_root)?;
     let verified = verify_shard_anchored(&store_dir, manifest, pinned_entry, false, true)?;
-    Ok(verified.header)
+    verified
+        .header
+        .into_safetensors_header(&pinned_entry.expected_tensors)
 }
 
 /// Streaming chunk verifier comparing each chunk incrementally against `chunks.idx`
@@ -474,13 +493,43 @@ pub(crate) fn verify_shard_anchored(
     })
 }
 
+/// Streaming reader that BLAKE3-hashes every header byte read while counting exact byte length.
+struct HeaderRecheckReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    bytes_read: u64,
+}
+
+impl<R> HeaderRecheckReader<R> {
+    fn new(inner: R, len_prefix: &[u8; 8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(len_prefix);
+        Self {
+            inner,
+            hasher,
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for HeaderRecheckReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
 /// Fail-closed bounded-memory verification directly on already-open `(shard_file, idx_file)` descriptors.
 ///
 /// Streams `chunks.idx` in 8 KiB blocks and `shard_file` in 64 KiB blocks using O(log N) Merkle
-/// stack memory (~1 KiB), captures the bounded header bytes directly from the root-verified stream
-/// (so header parsing is cryptographically authenticated against `expected_root` without rereading
-/// unauthenticated bytes), and when `collect_tensor_digests` is true authenticates every tensor's
-/// BLAKE3 digest against `expected_root` in Pass B (`INV-2`, `INV-7`, `S2`, `R07`).
+/// stack memory (~1 KiB), stream-parses and authenticates the safetensors header directly against
+/// `shard.expected_tensors` and `pass_a_header_digest` without buffering raw header bytes (rejecting
+/// on the first unknown/excess tensor before reading the remainder), and when `collect_tensor_digests`
+/// is true authenticates every tensor's BLAKE3 digest against `expected_root` in Pass B (`INV-2`, `INV-7`, `S2`, `R07`).
 pub(crate) fn verify_open_shard_files(
     shard_file: &mut File,
     shard_path: &Path,
@@ -489,7 +538,7 @@ pub(crate) fn verify_open_shard_files(
     shard: &ShardEntry,
     chunk_size: u32,
     collect_tensor_digests: bool,
-) -> Result<(SafetensorsHeader, BTreeMap<String, [u8; 32]>)> {
+) -> Result<(VerifiedExpectedHeader, Vec<[u8; 32]>)> {
     verify_open_shard_files_with_hooks(
         shard_file,
         shard_path,
@@ -516,7 +565,7 @@ pub(crate) fn verify_open_shard_files_with_hooks<F1, F2>(
     retain_metadata: bool,
     after_idx_pass_hook: F1,
     after_pass_a_hook: F2,
-) -> Result<(SafetensorsHeader, BTreeMap<String, [u8; 32]>)>
+) -> Result<(VerifiedExpectedHeader, Vec<[u8; 32]>)>
 where
     F1: FnOnce() -> Result<()>,
     F2: FnOnce() -> Result<()>,
@@ -723,20 +772,11 @@ where
 
     let pass_a_header_digest = *header_section_hasher.finalize().as_bytes();
 
-    // Fallibly allocate and read the authenticated header bytes from the same open descriptor,
-    // verifying their exact BLAKE3 digest against `pass_a_header_digest` so concurrent in-place
-    // mutations cannot substitute unauthenticated header bytes (`INV-2`, `INV-7`, `S2`).
-    let header_len_usize = usize::try_from(captured_header_len)
-        .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
-    let mut header_bytes = Vec::new();
-    header_bytes
-        .try_reserve_exact(header_len_usize)
-        .map_err(|_| ShardError::MemoryLimitExceeded {
-            requested_bytes: captured_header_len,
-            context: format!("verified safetensors header {}", shard_path.display()),
-        })?;
-    header_bytes.resize(header_len_usize, 0);
-
+    // Stream-parse the authenticated header directly from the same open descriptor against
+    // `shard.expected_tensors` with ZERO raw header buffer allocation, rejecting on the first
+    // unknown/excess tensor before scanning the rest, and binding every byte read against
+    // `pass_a_header_digest` so concurrent in-place mutations cannot substitute unauthenticated
+    // header bytes (`INV-2`, `INV-7`, `S2`).
     shard_file
         .seek(SeekFrom::Start(0))
         .map_err(|e| ShardError::io(shard_path, e))?;
@@ -749,19 +789,36 @@ where
             actual: len_read as u64,
         });
     }
-    let hdr_read = read_up_to(shard_file, &mut header_bytes, shard_path)?;
-    if hdr_read < header_len_usize {
+    if recheck_len_buf != len_buf {
+        return Err(ShardError::PayloadIntegrityMismatch {
+            shard_id: shard.shard_id.clone(),
+            tensor: "<header>".to_string(),
+            expected: hex::encode(len_buf),
+            actual: hex::encode(recheck_len_buf),
+        });
+    }
+
+    let (header, recheck_reader) = parse_safetensors_header_for_expected(
+        HeaderRecheckReader::new(
+            (&mut *shard_file).take(captured_header_len),
+            &recheck_len_buf,
+        ),
+        captured_header_len,
+        shard.total_bytes,
+        shard_path,
+        &shard.shard_id,
+        &shard.expected_tensors,
+        retain_metadata,
+    )?;
+    if recheck_reader.bytes_read != captured_header_len {
         return Err(ShardError::FileSizeMismatch {
             path: shard_path.to_path_buf(),
             expected: shard.total_bytes,
-            actual: 8u64.saturating_add(hdr_read as u64),
+            actual: 8u64.saturating_add(recheck_reader.bytes_read),
         });
     }
-    let mut recheck_hasher = blake3::Hasher::new();
-    recheck_hasher.update(&recheck_len_buf);
-    recheck_hasher.update(&header_bytes);
-    let recheck_digest = *recheck_hasher.finalize().as_bytes();
-    if recheck_len_buf != len_buf || recheck_digest != pass_a_header_digest {
+    let recheck_digest = *recheck_reader.hasher.finalize().as_bytes();
+    if recheck_digest != pass_a_header_digest {
         return Err(ShardError::PayloadIntegrityMismatch {
             shard_id: shard.shard_id.clone(),
             tensor: "<header>".to_string(),
@@ -772,26 +829,18 @@ where
 
     after_pass_a_hook()?;
 
-    let header_section_digest = if collect_tensor_digests {
-        Some(pass_a_header_digest)
-    } else {
-        None
-    };
-
-    let header = parse_safetensors_header_bytes_opts(
-        &header_bytes,
-        shard.total_bytes,
-        shard_path,
-        retain_metadata,
-    )?;
-    // Drop raw header bytes immediately after parsing to minimize peak memory (`INV-7`).
-    drop(header_bytes);
-    verify_expected_tensors_against_header(shard, &header)?;
-
-    let mut tensor_digests = BTreeMap::new();
+    let mut tensor_digests: Vec<[u8; 32]> = Vec::new();
     if collect_tensor_digests {
+        tensor_digests
+            .try_reserve_exact(shard.expected_tensors.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (shard.expected_tensors.len() as u64).saturating_mul(32),
+                context: "verified tensor digests".to_string(),
+            })?;
+        tensor_digests.resize(shard.expected_tensors.len(), [0u8; 32]);
+
         // 3. Pass B (reassembly only): Stream the entire file from offset 0 through EOF on the
-        //    same open descriptors, authenticating the header section against `header_section_digest`,
+        //    same open descriptors, authenticating the header section against `pass_a_header_digest`,
         //    computing every tensor's BLAKE3 digest in file order, and finalizing the full stream
         //    against the manifest-pinned `expected_root` (`INV-2`, `S2`).
         shard_file
@@ -827,24 +876,17 @@ where
             header_rem -= n as u64;
         }
         let actual_hdr_digest = *header_recheck.finalize().as_bytes();
-        let expected_hdr_digest = header_section_digest.unwrap();
-        if actual_hdr_digest != expected_hdr_digest {
+        if actual_hdr_digest != pass_a_header_digest {
             return Err(ShardError::PayloadIntegrityMismatch {
                 shard_id: shard.shard_id.clone(),
                 tensor: "<header>".to_string(),
-                expected: hex::encode(expected_hdr_digest),
+                expected: hex::encode(pass_a_header_digest),
                 actual: hex::encode(actual_hdr_digest),
             });
         }
 
-        let mut ordered: Vec<(&str, u64)> = header
-            .tensors
-            .values()
-            .map(|t| (t.name.as_str(), t.byte_len()))
-            .collect();
-        ordered.sort_by_key(|&(name, _)| header.tensors[name].data_offsets.0);
-
-        for (name, mut tensor_rem) in ordered {
+        for &(start, end, exp_idx) in &header.ordered_offsets {
+            let mut tensor_rem = end - start;
             let mut tensor_hasher = blake3::Hasher::new();
             while tensor_rem > 0 {
                 let want = (read_buf.len() as u64).min(tensor_rem) as usize;
@@ -860,7 +902,7 @@ where
                 tensor_hasher.update(&read_buf[..n]);
                 tensor_rem -= n as u64;
             }
-            tensor_digests.insert(name.to_string(), *tensor_hasher.finalize().as_bytes());
+            tensor_digests[exp_idx] = *tensor_hasher.finalize().as_bytes();
         }
 
         // Confirm EOF (no concurrent growth) and finalize Pass B against `expected_root`.
@@ -878,6 +920,7 @@ where
     Ok((header, tensor_digests))
 }
 
+#[allow(dead_code)]
 pub(crate) fn verify_expected_tensors_against_header(
     shard: &ShardEntry,
     header: &SafetensorsHeader,
@@ -921,22 +964,31 @@ pub(crate) fn verify_expected_tensors_against_header(
         }
     }
 
-    // Check for unexpected extra tensors.
+    // Check for unexpected extra tensors with bounded diagnostic formatting (`INV-7`).
     if header.tensors.len() != shard.expected_tensors.len() {
         let expected_names: std::collections::HashSet<&str> = shard
             .expected_tensors
             .iter()
             .map(|t| t.name.as_str())
             .collect();
-        let extras: Vec<&str> = header
-            .tensors
-            .keys()
-            .filter(|name| !expected_names.contains(name.as_str()))
-            .map(String::as_str)
-            .collect();
+        let mut extras: Vec<&str> = Vec::with_capacity(MAX_DIAGNOSTIC_EXTRA_TENSORS);
+        let mut total_extras: usize = 0;
+        for name in header.tensors.keys() {
+            if !expected_names.contains(name.as_str()) {
+                total_extras += 1;
+                if extras.len() < MAX_DIAGNOSTIC_EXTRA_TENSORS {
+                    extras.push(name.as_str());
+                }
+            }
+        }
+        let suffix = if total_extras > extras.len() {
+            format!(" (... and {} more)", total_extras - extras.len())
+        } else {
+            String::new()
+        };
         return Err(ShardError::TensorListMismatch {
             shard_id: shard.shard_id.clone(),
-            details: format!("unexpected extra tensor(s): {}", extras.join(", ")),
+            details: format!("unexpected extra tensor(s): {}{suffix}", extras.join(", ")),
         });
     }
 
@@ -945,6 +997,7 @@ pub(crate) fn verify_expected_tensors_against_header(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
     use std::io::{Seek, SeekFrom, Write};
 
@@ -1084,8 +1137,11 @@ mod tests {
                 },
             )
             .unwrap();
+            let materialized = hdr
+                .into_safetensors_header(&shard.expected_tensors)
+                .unwrap();
             assert_eq!(
-                hdr.tensors["model.layers.0.self_attn.q_proj.weight"].shape,
+                materialized.tensors["model.layers.0.self_attn.q_proj.weight"].shape,
                 vec![16, 16]
             );
         }

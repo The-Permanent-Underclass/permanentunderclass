@@ -289,6 +289,46 @@ fn model_manifest_v1_exact_176_byte_roundtrip_and_negative_checks() {
         ModelManifestV1::unpack(&zero_head_dim),
         Err(ShardError::BinaryCodec(_))
     ));
+
+    // F3 (MoE binary consistency):
+    // 1. num_experts_per_tok > num_routed_experts rejected.
+    let mut bad_top_k = packed;
+    bad_top_k[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&bad_top_k),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    // 2. num_experts_per_tok > 0 without MODEL_FLAG_IS_MOE rejected.
+    let mut top_k_non_moe = non_mla_packed;
+    top_k_non_moe[36..40].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&top_k_non_moe),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    // 3. first_k_dense_replace == num_layers with MODEL_FLAG_IS_MOE rejected.
+    let mut all_dense_moe = packed;
+    all_dense_moe[40..44].copy_from_slice(&m.num_layers.to_le_bytes());
+    assert!(matches!(
+        ModelManifestV1::unpack(&all_dense_moe),
+        Err(ShardError::BinaryCodec(_))
+    ));
+
+    // 4. Optional num_experts_per_tok == 0 with MODEL_FLAG_IS_MOE accepted, and frontier top_k=32/512 accepted.
+    let mut opt_moe = m.clone();
+    opt_moe.num_experts_per_tok = 0;
+    let opt_packed = opt_moe.pack().unwrap();
+    assert_eq!(ModelManifestV1::unpack(&opt_packed).unwrap(), opt_moe);
+
+    let mut frontier_moe = m;
+    frontier_moe.num_routed_experts = 512;
+    frontier_moe.num_experts_per_tok = 32;
+    let frontier_packed = frontier_moe.pack().unwrap();
+    assert_eq!(
+        ModelManifestV1::unpack(&frontier_packed).unwrap(),
+        frontier_moe
+    );
 }
 
 #[test]

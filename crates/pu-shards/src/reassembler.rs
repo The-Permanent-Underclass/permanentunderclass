@@ -1,15 +1,15 @@
-use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, ShardError};
+use crate::manifest::ExpectedTensor;
 use crate::path_safety::{
     atomic_write_staged_noclobber, extract_normal_file_name, normalized_parent_dir, CheckedDir,
 };
 use crate::safetensors_io::{
-    build_canonical_safetensors_header_refs, copy_exact_range_hashed, parse_safetensors_header,
-    TensorDescriptor, WriteTensorSpecRef, MAX_SAFETENSORS_HEADER_BYTES,
+    build_canonical_safetensors_header_refs, copy_exact_range_hashed,
+    parse_safetensors_header_for_expected, WriteTensorSpecRef, MAX_SAFETENSORS_HEADER_BYTES,
 };
 use crate::splitter::read_up_to;
 use crate::verifier::{load_manifest_anchored, verify_shard_anchored, VerifiedShardHandle};
@@ -24,6 +24,13 @@ struct PinnedShardSource {
     path: PathBuf,
     file: File,
     data_start: u64,
+}
+
+struct ReassembleTensorPlan {
+    src_idx: usize,
+    data_start_offset: u64,
+    digest: [u8; 32],
+    expected: ExpectedTensor,
 }
 
 /// Summary returned after verifying and reassembling all shards into one `safetensors` file.
@@ -77,38 +84,77 @@ where
     let (store_dir, mut manifest) = load_manifest_anchored(manifest_path)?;
 
     // 3. Verify every shard ONCE anchored to `store_dir`, retaining ONLY the pinned File handles,
-    //    `data_start` offsets, and Merkle-bound per-tensor descriptors/digests. Drop unused shard
-    //    `__metadata__` maps every iteration so aggregate shard metadata cannot accumulate (`INV-7`, `S2`).
-    let mut sources: Vec<PinnedShardSource> = Vec::with_capacity(manifest.shards.len());
-    let mut tensor_index: BTreeMap<String, (usize, TensorDescriptor, [u8; 32])> = BTreeMap::new();
+    //    `data_start` offsets, and Merkle-bound per-tensor descriptors/digests in a fallible Vec
+    //    (zero duplicate strings or `BTreeMap` node overhead; `INV-7`, `S2`).
+    let total_expected_tensors: usize = manifest
+        .shards
+        .iter()
+        .map(|s| s.expected_tensors.len())
+        .sum();
+    let mut sources: Vec<PinnedShardSource> = Vec::new();
+    sources
+        .try_reserve_exact(manifest.shards.len())
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: (manifest.shards.len() as u64)
+                .saturating_mul(std::mem::size_of::<PinnedShardSource>() as u64),
+            context: "reassemble shard sources".to_string(),
+        })?;
+    let mut tensor_plan: Vec<ReassembleTensorPlan> = Vec::new();
+    tensor_plan
+        .try_reserve_exact(total_expected_tensors)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: (total_expected_tensors as u64)
+                .saturating_mul(std::mem::size_of::<ReassembleTensorPlan>() as u64),
+            context: "reassemble tensor plan".to_string(),
+        })?;
 
-    for shard in &manifest.shards {
+    let mut shards = std::mem::take(&mut manifest.shards);
+    for shard in &mut shards {
         let VerifiedShardHandle {
             shard_id,
             path,
             file,
             header,
-            mut tensor_digests,
+            tensor_digests,
         } = verify_shard_anchored(&store_dir, &manifest, shard, true, false)?;
         let data_start = header.data_start;
         // Explicitly drop any shard-local metadata before moving on to the next shard.
         drop(header.metadata);
 
         let src_idx = sources.len();
-        for (name, desc) in header.tensors {
-            let expected_digest =
-                tensor_digests
-                    .remove(&name)
+        let mut expected_slots: Vec<Option<ExpectedTensor>> = Vec::new();
+        expected_slots
+            .try_reserve_exact(shard.expected_tensors.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (shard.expected_tensors.len() as u64)
+                    .saturating_mul(std::mem::size_of::<Option<ExpectedTensor>>() as u64),
+                context: "reassemble shard expected slots".to_string(),
+            })?;
+        for exp in std::mem::take(&mut shard.expected_tensors) {
+            expected_slots.push(Some(exp));
+        }
+
+        for (start, _end, exp_idx) in header.ordered_offsets {
+            let exp =
+                expected_slots[exp_idx]
+                    .take()
                     .ok_or_else(|| ShardError::TensorListMismatch {
                         shard_id: shard_id.clone(),
-                        details: format!("missing verified digest for tensor '{name}'"),
+                        details: format!("duplicate offset entry for tensor index {exp_idx}"),
                     })?;
-            if tensor_index
-                .insert(name.clone(), (src_idx, desc, expected_digest))
-                .is_some()
-            {
-                return Err(ShardError::DuplicateTensor(name));
-            }
+            let digest =
+                *tensor_digests
+                    .get(exp_idx)
+                    .ok_or_else(|| ShardError::TensorListMismatch {
+                        shard_id: shard_id.clone(),
+                        details: format!("missing verified digest for tensor '{}'", exp.name),
+                    })?;
+            tensor_plan.push(ReassembleTensorPlan {
+                src_idx,
+                data_start_offset: start,
+                digest,
+                expected: exp,
+            });
         }
         sources.push(PinnedShardSource {
             shard_id,
@@ -117,21 +163,63 @@ where
             data_start,
         });
     }
+    drop(shards);
+
+    tensor_plan.sort_unstable_by(|a, b| a.expected.name.cmp(&b.expected.name));
+    for win in tensor_plan.windows(2) {
+        if win[0].expected.name == win[1].expected.name {
+            return Err(ShardError::DuplicateTensor(win[0].expected.name.clone()));
+        }
+    }
 
     // Hook used by regression tests to inject a deterministic same-size in-place mutation
     // between verification and copying.
     after_verify_hook()?;
 
+    // Split `tensor_plan` into parallel arrays (`expected_all` + `copy_meta`) so staged output
+    // verification reuses `expected_all` directly with ZERO descriptor cloning (`INV-7`, `S2`).
+    let tensor_count = tensor_plan.len();
+    let mut expected_all: Vec<ExpectedTensor> = Vec::new();
+    expected_all
+        .try_reserve_exact(tensor_count)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: (tensor_count as u64)
+                .saturating_mul(std::mem::size_of::<ExpectedTensor>() as u64),
+            context: "reassemble expected tensor list".to_string(),
+        })?;
+    let mut copy_meta: Vec<(usize, u64, [u8; 32])> = Vec::new();
+    copy_meta
+        .try_reserve_exact(tensor_count)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: (tensor_count as u64).saturating_mul(std::mem::size_of::<(
+                usize,
+                u64,
+                [u8; 32],
+            )>() as u64),
+            context: "reassemble copy metadata".to_string(),
+        })?;
+    for entry in tensor_plan {
+        copy_meta.push((entry.src_idx, entry.data_start_offset, entry.digest));
+        expected_all.push(entry.expected);
+    }
+
     let (header_bytes, _) = {
-        let spec_refs: Vec<WriteTensorSpecRef<'_>> = tensor_index
-            .values()
-            .map(|(_, desc, _)| WriteTensorSpecRef {
-                name: desc.name.as_str(),
-                dtype: desc.dtype,
-                shape: desc.shape.as_slice(),
-                byte_len: desc.byte_len(),
-            })
-            .collect();
+        let mut spec_refs: Vec<WriteTensorSpecRef<'_>> = Vec::new();
+        spec_refs
+            .try_reserve_exact(expected_all.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (expected_all.len() as u64)
+                    .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
+                context: "reassemble header spec refs".to_string(),
+            })?;
+        for exp in &expected_all {
+            spec_refs.push(WriteTensorSpecRef {
+                name: exp.name.as_str(),
+                dtype: exp.dtype,
+                shape: exp.shape.as_slice(),
+                byte_len: exp.byte_len,
+            });
+        }
         build_canonical_safetensors_header_refs(
             &spec_refs,
             &manifest.source_metadata,
@@ -165,24 +253,26 @@ where
                 .write_all(&header_bytes)
                 .map_err(|e| ShardError::io(part_path, e))?;
 
-            for (name, (src_idx, desc, expected_digest)) in &tensor_index {
-                let src = &mut sources[*src_idx];
+            for (exp, &(src_idx, data_start_offset, expected_digest)) in
+                expected_all.iter().zip(copy_meta.iter())
+            {
+                let src = &mut sources[src_idx];
                 let abs_offset = src
                     .data_start
-                    .checked_add(desc.data_offsets.0)
+                    .checked_add(data_start_offset)
                     .ok_or(ShardError::ArithmeticOverflow("reassemble source offset"))?;
                 let copied_digest = copy_exact_range_hashed(
                     &mut src.file,
                     &src.path,
                     abs_offset,
-                    desc.byte_len(),
+                    exp.byte_len,
                     &mut writer,
                     part_path,
                 )?;
-                if copied_digest != *expected_digest {
+                if copied_digest != expected_digest {
                     return Err(ShardError::PayloadIntegrityMismatch {
                         shard_id: src.shard_id.clone(),
-                        tensor: name.clone(),
+                        tensor: exp.name.clone(),
                         expected: hex::encode(expected_digest),
                         actual: hex::encode(copied_digest),
                     });
@@ -245,36 +335,21 @@ where
                 });
             }
 
-            let hdr = parse_safetensors_header(f, part_path)?;
-            if hdr.tensors.len() != tensor_index.len() {
-                return Err(ShardError::TensorListMismatch {
-                    shard_id: "reassembled".to_string(),
-                    details: format!(
-                        "expected {} tensors, staged file has {}",
-                        tensor_index.len(),
-                        hdr.tensors.len()
-                    ),
-                });
-            }
-            for (name, (_, exp_desc, _)) in &tensor_index {
-                let Some(actual) = hdr.tensors.get(name) else {
-                    return Err(ShardError::TensorListMismatch {
-                        shard_id: "reassembled".to_string(),
-                        details: format!("missing tensor '{name}' in staged output"),
-                    });
-                };
-                if actual.dtype != exp_desc.dtype
-                    || actual.shape != exp_desc.shape
-                    || actual.byte_len() != exp_desc.byte_len()
-                {
-                    return Err(ShardError::TensorListMismatch {
-                        shard_id: "reassembled".to_string(),
-                        details: format!(
-                            "descriptor mismatch for tensor '{name}' in staged output"
-                        ),
-                    });
-                }
-            }
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| ShardError::io(part_path, e))?;
+            let mut len_buf = [0u8; 8];
+            f.read_exact(&mut len_buf)
+                .map_err(|e| ShardError::io(part_path, e))?;
+            let staged_hdr_len = u64::from_le_bytes(len_buf);
+            let _ = parse_safetensors_header_for_expected(
+                f.take(staged_hdr_len),
+                staged_hdr_len,
+                *expected_bytes,
+                part_path,
+                "reassembled",
+                &expected_all,
+                false,
+            )?;
             Ok(())
         },
         before_publish_hook,
@@ -283,7 +358,7 @@ where
     Ok(ReassembleReport {
         model_id,
         output_path: output_path.to_path_buf(),
-        tensor_count: tensor_index.len(),
+        tensor_count,
         total_bytes,
         blake3_hex: hex::encode(digest),
     })
@@ -313,6 +388,7 @@ impl<W: Write> Write for HashingWriter<'_, W> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
 

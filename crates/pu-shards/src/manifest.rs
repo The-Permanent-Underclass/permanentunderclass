@@ -1442,6 +1442,10 @@ pub struct ModelManifest {
     pub config_digest: String,
     pub per_layer_bytes: Vec<u64>,
     pub per_layer_stats: Vec<LayerByteBreakdown>,
+    /// All architectural layer boundaries (`0..=num_layers`) at which the model may legally be
+    /// partitioned. Note: `verify_stage_range` verifies any contiguous union of published
+    /// `LayerRange` shards present in this store (plus overlapping supplemental shards), which is
+    /// a subset of architectural boundaries when a store merges multiple layers per shard.
     pub legal_cut_indices: Vec<u32>,
     pub kv_bytes_per_token_per_layer: u64,
     pub shared_tensors: SharedTensorsSummary,
@@ -1741,6 +1745,23 @@ impl ModelManifest {
                 "manifest declares num_routed_experts > 0 with is_moe=false".to_string(),
             ));
         }
+        if self.num_experts_per_tok > 0 && !self.is_moe {
+            return Err(ShardError::ManifestValidation(
+                "manifest declares num_experts_per_tok > 0 with is_moe=false".to_string(),
+            ));
+        }
+        if self.num_routed_experts > 0 && self.num_experts_per_tok > self.num_routed_experts {
+            return Err(ShardError::ManifestValidation(format!(
+                "num_experts_per_tok ({}) exceeds declared num_routed_experts ({})",
+                self.num_experts_per_tok, self.num_routed_experts
+            )));
+        }
+        if self.is_moe && self.first_k_dense_replace == self.num_layers {
+            return Err(ShardError::ManifestValidation(format!(
+                "first_k_dense_replace ({}) marks all {} layers dense despite is_moe=true",
+                self.first_k_dense_replace, self.num_layers
+            )));
+        }
         validate_chunk_size(self.chunk_size)?;
         decode_hex_32(&self.config_digest, "config_digest")?;
 
@@ -1902,8 +1923,9 @@ impl ModelManifest {
         layer_ranges.sort();
         validate_layer_ranges(&layer_ranges, self.num_layers)?;
 
-        // Reconcile per-layer byte totals and detailed per-layer stats.
+        // Reconcile per-layer byte totals, detailed per-layer stats, and MoE routing invariants.
         let mut observed_moe = false;
+        let mut max_observed_routed_experts: u32 = 0;
         for idx in 0..n_layers {
             if computed_layer_tensor_counts[idx] == 0 {
                 return Err(ShardError::ManifestValidation(format!(
@@ -1917,13 +1939,33 @@ impl ModelManifest {
                 )));
             }
 
+            if self.num_routed_experts > 0 {
+                if let Some(&max_eid) = computed_expert_ids[idx].iter().next_back() {
+                    if max_eid >= self.num_routed_experts {
+                        return Err(ShardError::ManifestValidation(format!(
+                            "layer {idx} contains routed expert id {max_eid}, which is out of range for num_routed_experts ({})",
+                            self.num_routed_experts
+                        )));
+                    }
+                }
+            }
+
             let num_experts = u32::try_from(computed_expert_ids[idx].len())
                 .map_err(|_| ShardError::ArithmeticOverflow("num_routed_experts_present"))?;
+            if num_experts > max_observed_routed_experts {
+                max_observed_routed_experts = num_experts;
+            }
             let layer_is_moe = num_experts > 0
                 || computed_moe_routed_bytes[idx] > 0
                 || computed_moe_router_bytes[idx] > 0;
             if layer_is_moe {
                 observed_moe = true;
+                if (idx as u32) < self.first_k_dense_replace {
+                    return Err(ShardError::ManifestValidation(format!(
+                        "layer {idx} lies within first_k_dense_replace ({}) dense prefix but contains MoE routed/router tensors",
+                        self.first_k_dense_replace
+                    )));
+                }
             }
             let expected_stat = LayerByteBreakdown {
                 layer_index: idx as u32,
@@ -1947,6 +1989,22 @@ impl ModelManifest {
             return Err(ShardError::ManifestValidation(
                 "manifest declares is_moe=false despite MoE layer tensors".to_string(),
             ));
+        }
+        if self.num_routed_experts == 0 && self.num_experts_per_tok > 0 {
+            if !observed_moe {
+                return Err(ShardError::ManifestValidation(format!(
+                    "num_experts_per_tok ({}) declared without any routed experts or MoE layers",
+                    self.num_experts_per_tok
+                )));
+            }
+            if max_observed_routed_experts > 0
+                && self.num_experts_per_tok > max_observed_routed_experts
+            {
+                return Err(ShardError::ManifestValidation(format!(
+                    "num_experts_per_tok ({}) exceeds observed routed expert count ({max_observed_routed_experts})",
+                    self.num_experts_per_tok
+                )));
+            }
         }
 
         // Reconcile shared boundary tensor summaries.

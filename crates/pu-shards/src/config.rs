@@ -1,10 +1,12 @@
 use std::fmt;
+use std::io::Cursor;
 
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::binary_manifest::MAX_MODEL_LAYERS;
 use crate::error::{Result, ShardError};
+use crate::json_bounds::{BoundedJsonReader, JsonPolicy};
 use crate::safetensors_io::{deserialize_bounded_string, TensorDtype};
 
 /// Maximum permitted entries in `config.json` `architectures` array (`INV-7`, `S2`).
@@ -160,8 +162,12 @@ pub struct HfModelConfig {
 impl HfModelConfig {
     /// Parse `config.json` raw bytes and validate required structural fields.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
-        let cfg: Self =
-            serde_json::from_slice(bytes).map_err(|e| ShardError::json("config.json", e))?;
+        let mut guard = BoundedJsonReader::new(Cursor::new(bytes), JsonPolicy::HfConfig);
+        let parsed = serde_json::from_reader::<_, Self>(&mut guard);
+        if let Some(err) = guard.take_error() {
+            return Err(err);
+        }
+        let cfg = parsed.map_err(|e| ShardError::json("config.json", e))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -229,6 +235,23 @@ impl HfModelConfig {
                     "first_k_dense_replace ({k}) exceeds num_hidden_layers ({})",
                     self.num_hidden_layers
                 )));
+            }
+        }
+        if let Some(pool) = self.routed_experts() {
+            if let Some(top_k) = self.num_experts_per_tok {
+                if top_k == 0 || top_k > pool {
+                    return Err(ShardError::InvalidConfig(format!(
+                        "num_experts_per_tok ({top_k}) must be in 1..={pool} when routed experts ({pool}) are declared"
+                    )));
+                }
+            }
+            if let Some(k) = self.first_k_dense_replace {
+                if k == self.num_hidden_layers {
+                    return Err(ShardError::InvalidConfig(format!(
+                        "first_k_dense_replace ({k}) equals num_hidden_layers ({}) for an MoE model with {pool} routed experts",
+                        self.num_hidden_layers
+                    )));
+                }
             }
         }
         if !self.has_mla() {

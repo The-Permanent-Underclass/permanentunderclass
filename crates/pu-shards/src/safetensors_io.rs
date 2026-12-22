@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
 
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Result, ShardError};
+use crate::json_bounds::{MAX_METADATA_KEY_BYTES, MAX_METADATA_VALUE_BYTES};
+use crate::manifest::{ExpectedTensor, MAX_MANIFEST_EXPANDED_BYTES};
 use crate::path_safety::{
     atomic_write_staged_noclobber, extract_normal_file_name, normalized_parent_dir, CheckedDir,
 };
@@ -41,6 +43,12 @@ pub const MAX_WEIGHT_MAP_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Conservative per-entry in-memory overhead estimate for `BTreeMap`/`HashSet` entries (`INV-7`, `S2`).
 pub(crate) const MAP_ENTRY_OVERHEAD_BYTES: usize = 128;
+
+/// Conservative per-heap-allocation allocator overhead for owned `String` / `Vec` buffers.
+const HEAP_ALLOC_OVERHEAD_BYTES: usize = 32;
+
+/// Fixed streaming read buffer for header JSON parsing (`64 KiB`).
+const HEADER_STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// Copy buffer size for streaming tensor payloads (`256 KiB`).
 const STREAM_COPY_BUF_BYTES: usize = 256 * 1024;
@@ -239,6 +247,176 @@ pub struct SafetensorsHeader {
     pub tensors: BTreeMap<String, TensorDescriptor>,
 }
 
+/// Streaming source-mode header result using a single sorted fallible `Vec<TensorDescriptor>`
+/// instead of an infallible `BTreeMap` (`INV-7`, `S2`).
+#[derive(Debug)]
+pub(crate) struct ParsedSourceHeader {
+    pub(crate) header_len: u64,
+    pub(crate) data_start: u64,
+    pub(crate) file_len: u64,
+    pub(crate) metadata: BTreeMap<String, String>,
+    pub(crate) tensors: Vec<TensorDescriptor>,
+}
+
+/// Streaming verification-mode header result matched 1-to-1 against `expected: &[ExpectedTensor]`
+/// without retaining duplicate strings or building a `BTreeMap` (`INV-7`, `S2`).
+#[derive(Debug)]
+pub(crate) struct VerifiedExpectedHeader {
+    pub(crate) header_len: u64,
+    pub(crate) data_start: u64,
+    pub(crate) file_len: u64,
+    pub(crate) metadata: BTreeMap<String, String>,
+    /// File-order `(start, end, expected_index)` spans covering `[0, data_len)` tightly.
+    pub(crate) ordered_offsets: Vec<(u64, u64, usize)>,
+}
+
+impl VerifiedExpectedHeader {
+    /// Materialize a `SafetensorsHeader` only when a caller explicitly needs the full map
+    /// (e.g., `verify_shard_entry`).
+    pub(crate) fn into_safetensors_header(
+        self,
+        expected: &[ExpectedTensor],
+    ) -> Result<SafetensorsHeader> {
+        let mut tensors = BTreeMap::new();
+        for &(start, end, idx) in &self.ordered_offsets {
+            let exp = &expected[idx];
+            let mut key = String::new();
+            key.try_reserve_exact(exp.name.len())
+                .map_err(|_| ShardError::MemoryLimitExceeded {
+                    requested_bytes: exp.name.len() as u64,
+                    context: "SafetensorsHeader tensor key".to_string(),
+                })?;
+            key.push_str(&exp.name);
+
+            let mut name = String::new();
+            name.try_reserve_exact(exp.name.len()).map_err(|_| {
+                ShardError::MemoryLimitExceeded {
+                    requested_bytes: exp.name.len() as u64,
+                    context: "SafetensorsHeader tensor name".to_string(),
+                }
+            })?;
+            name.push_str(&exp.name);
+
+            let mut shape = Vec::new();
+            if !exp.shape.is_empty() {
+                shape.try_reserve_exact(exp.shape.len()).map_err(|_| {
+                    ShardError::MemoryLimitExceeded {
+                        requested_bytes: (exp.shape.len() as u64) * 8,
+                        context: "SafetensorsHeader tensor shape".to_string(),
+                    }
+                })?;
+                shape.extend_from_slice(&exp.shape);
+            }
+
+            tensors.insert(
+                key,
+                TensorDescriptor {
+                    name,
+                    dtype: exp.dtype,
+                    shape,
+                    data_offsets: (start, end),
+                },
+            );
+        }
+        Ok(SafetensorsHeader {
+            header_len: self.header_len,
+            data_start: self.data_start,
+            file_len: self.file_len,
+            metadata: self.metadata,
+            tensors,
+        })
+    }
+}
+
+/// Cumulative descriptor count and peak-memory budget enforced live during streaming
+/// `safetensors` header parsing across one or more source files (`INV-7`, `S2`).
+#[derive(Debug)]
+pub(crate) struct SourceDescriptorBudget {
+    pub(crate) total_tensors: usize,
+    pub(crate) descriptor_bytes: u64,
+    pub(crate) max_descriptor_bytes: u64,
+    pub(crate) expanded_bytes: usize,
+    pub(crate) max_expanded_bytes: usize,
+}
+
+impl SourceDescriptorBudget {
+    pub(crate) const fn new(max_descriptor_bytes: u64, max_expanded_bytes: usize) -> Self {
+        Self {
+            total_tensors: 0,
+            descriptor_bytes: 0,
+            max_descriptor_bytes,
+            expanded_bytes: 0,
+            max_expanded_bytes,
+        }
+    }
+
+    pub(crate) fn charge_tensor(
+        &mut self,
+        name_len: usize,
+        shape_len: usize,
+        context_path: &Path,
+    ) -> Result<()> {
+        let next_count = self
+            .total_tensors
+            .checked_add(1)
+            .ok_or(ShardError::ArithmeticOverflow("total tensor count"))?;
+        if next_count > MAX_TOTAL_TENSORS {
+            return Err(ShardError::InvalidSafetensorsHeader(format!(
+                "cumulative tensor count {next_count} exceeds maximum allowed {MAX_TOTAL_TENSORS}"
+            )));
+        }
+
+        let shape_bytes = (shape_len as u64)
+            .checked_mul(8)
+            .ok_or(ShardError::ArithmeticOverflow("descriptor shape bytes"))?;
+        let desc_cost = (name_len as u64)
+            .checked_add(shape_bytes)
+            .and_then(|n| n.checked_add(64))
+            .ok_or(ShardError::ArithmeticOverflow(
+                "cumulative descriptor bytes",
+            ))?;
+        let next_desc =
+            self.descriptor_bytes
+                .checked_add(desc_cost)
+                .ok_or(ShardError::ArithmeticOverflow(
+                    "cumulative descriptor bytes",
+                ))?;
+        if next_desc > self.max_descriptor_bytes {
+            return Err(ShardError::FileTooLarge {
+                path: context_path.to_path_buf(),
+                size: next_desc,
+                max: self.max_descriptor_bytes,
+            });
+        }
+
+        // Charge realistic retained memory for descriptor storage (ExpectedTensor slot +
+        // owned name String + owned shape Vec + allocator overhead) BEFORE allocating.
+        let name_mem = HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(name_len);
+        let shape_mem = if shape_len == 0 {
+            0
+        } else {
+            HEAP_ALLOC_OVERHEAD_BYTES.saturating_add(shape_len.saturating_mul(8))
+        };
+        let slot_mem = std::mem::size_of::<ExpectedTensor>();
+        let next_expanded = self
+            .expanded_bytes
+            .saturating_add(slot_mem)
+            .saturating_add(name_mem)
+            .saturating_add(shape_mem);
+        if next_expanded > self.max_expanded_bytes {
+            return Err(ShardError::InvalidSafetensorsHeader(format!(
+                "tensor descriptor memory budget ({next_expanded} bytes) exceeds maximum allowed {} bytes",
+                self.max_expanded_bytes
+            )));
+        }
+
+        self.total_tensors = next_count;
+        self.descriptor_bytes = next_desc;
+        self.expanded_bytes = next_expanded;
+        Ok(())
+    }
+}
+
 /// Exact per-entry expanded memory charge shared by deserialization, source merging,
 /// and `ModelManifest::validate` (`INV-2`, `INV-7`, `S2`).
 pub(crate) fn metadata_entry_expanded_bytes(key: &str, value: &str) -> Result<u64> {
@@ -248,9 +426,9 @@ pub(crate) fn metadata_entry_expanded_bytes(key: &str, value: &str) -> Result<u6
         .ok_or(ShardError::ArithmeticOverflow("metadata expanded bytes"))
 }
 
-/// Validate that a metadata map satisfies BOTH `MAX_METADATA_ENTRIES` and `max_expanded_bytes`
-/// under the exact same expanded-memory accounting rule used during deserialization and merging
-/// (`INV-2`, `INV-7`, `S2`).
+/// Validate that a metadata map satisfies `MAX_METADATA_ENTRIES`, per-entry key/value string
+/// bounds, and `max_expanded_bytes` under the exact same expanded-memory accounting rule used
+/// during deserialization and merging (`INV-2`, `INV-7`, `S2`).
 pub(crate) fn validate_metadata_map_budget(
     metadata: &BTreeMap<String, String>,
     max_expanded_bytes: u64,
@@ -263,6 +441,18 @@ pub(crate) fn validate_metadata_map_budget(
     }
     let mut expanded: u64 = 0;
     for (k, v) in metadata {
+        if k.len() > MAX_METADATA_KEY_BYTES {
+            return Err(ShardError::ManifestValidation(format!(
+                "source_metadata key length ({} bytes) exceeds maximum allowed {MAX_METADATA_KEY_BYTES} bytes",
+                k.len()
+            )));
+        }
+        if v.len() > MAX_METADATA_VALUE_BYTES {
+            return Err(ShardError::ManifestValidation(format!(
+                "source_metadata value length ({} bytes) exceeds maximum allowed {MAX_METADATA_VALUE_BYTES} bytes",
+                v.len()
+            )));
+        }
         let entry_cost = metadata_entry_expanded_bytes(k, v)?;
         expanded = expanded
             .checked_add(entry_cost)
@@ -331,9 +521,44 @@ where
     deserializer.deserialize_str(BoundedStringVisitor::<MAX_BYTES>)
 }
 
+struct BoundedMetadataKey(String);
+
+impl<'de> Deserialize<'de> for BoundedMetadataKey {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_bounded_string::<D, MAX_METADATA_KEY_BYTES>(deserializer).map(Self)
+    }
+}
+
+struct BoundedMetadataValue(String);
+
+impl<'de> Deserialize<'de> for BoundedMetadataValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_bounded_string::<D, MAX_METADATA_VALUE_BYTES>(deserializer).map(Self)
+    }
+}
+
+fn ensure_btree_headroom(entries: usize, context: &str) -> Result<()> {
+    if entries.is_multiple_of(8) {
+        let mut probe = Vec::<u8>::new();
+        probe
+            .try_reserve_exact(512 * 1024)
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: 512 * 1024,
+                context: context.to_string(),
+            })?;
+    }
+    Ok(())
+}
+
 /// Deserialize a metadata JSON object of `String -> String` while strictly rejecting duplicate
-/// keys and enforcing BOTH `MAX_METADATA_ENTRIES` and `MAX_METADATA_EXPANDED_BYTES` BEFORE
-/// growing the map using the shared accounting rule (`INV-2`, `INV-7`, `S2`).
+/// keys and enforcing `MAX_METADATA_ENTRIES`, per-entry string limits, fallible `try_reserve_exact`,
+/// and `MAX_METADATA_EXPANDED_BYTES` BEFORE growing the map (`INV-2`, `INV-7`, `S2`).
 pub(crate) fn deserialize_bounded_metadata_map<'de, D>(
     deserializer: D,
 ) -> std::result::Result<BTreeMap<String, String>, D::Error>
@@ -359,7 +584,9 @@ where
             let mut out = BTreeMap::new();
             let mut expanded_bytes: u64 = 0;
             let max_expanded = MAX_METADATA_EXPANDED_BYTES as u64;
-            while let Some((k, v)) = map.next_entry::<String, String>()? {
+            while let Some((k, v)) = map.next_entry::<BoundedMetadataKey, BoundedMetadataValue>()? {
+                let k = k.0;
+                let v = v.0;
                 if out.len() >= MAX_METADATA_ENTRIES {
                     return Err(de::Error::custom(format!(
                         "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
@@ -376,6 +603,8 @@ where
                 if out.contains_key(&k) {
                     return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
                 }
+                ensure_btree_headroom(out.len(), "source_metadata map")
+                    .map_err(de::Error::custom)?;
                 out.insert(k, v);
             }
             Ok(out)
@@ -438,233 +667,609 @@ where
     deserializer.deserialize_seq(BoundedShapeVisitor)
 }
 
-/// Zero-retention string validator for `__metadata__` values when metadata is not retained:
-/// validates that the value is a JSON string without copying borrowed strings onto the heap.
-struct ValidatedStringDiscard;
-
-impl<'de> Deserialize<'de> for ValidatedStringDiscard {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct DiscardStrVisitor;
-
-        impl Visitor<'_> for DiscardStrVisitor {
-            type Value = ValidatedStringDiscard;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON string")
-            }
-
-            fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(ValidatedStringDiscard)
-            }
-
-            fn visit_string<E>(self, _v: String) -> std::result::Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(ValidatedStringDiscard)
-            }
-        }
-
-        deserializer.deserialize_str(DiscardStrVisitor)
-    }
+fn json_custom_err(context: impl Into<String>, msg: impl fmt::Display) -> ShardError {
+    ShardError::json(
+        context,
+        <serde_json::Error as serde::de::Error>::custom(msg),
+    )
 }
 
-/// Validates a `__metadata__` JSON object (unique string keys, string values) without retaining
-/// arbitrarily large metadata value strings in memory, while strictly bounding key count and
-/// expanded key-set memory BEFORE inserting each key (`INV-7`, `S2`).
-struct ValidatedUniqueStringMapDiscard;
+fn fallible_push<T>(vec: &mut Vec<T>, item: T, max_len: usize, context: &str) -> Result<()> {
+    if vec.len() >= max_len {
+        return Err(ShardError::InvalidSafetensorsHeader(format!(
+            "{context} exceeds maximum allowed {max_len} entries"
+        )));
+    }
+    if vec.len() == vec.capacity() {
+        let old_cap = vec.capacity();
+        let grow_by = if old_cap == 0 {
+            16
+        } else {
+            (old_cap / 2).max(16)
+        };
+        let new_cap = old_cap.saturating_add(grow_by).min(max_len);
+        let add_elems = new_cap - old_cap;
+        vec.try_reserve_exact(add_elems)
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (new_cap as u64).saturating_mul(std::mem::size_of::<T>() as u64),
+                context: context.to_string(),
+            })?;
+    }
+    vec.push(item);
+    Ok(())
+}
 
-impl<'de> Deserialize<'de> for ValidatedUniqueStringMapDiscard {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct DiscardMapVisitor;
+/// Sink receiving decoded UTF-8 bytes from `SafetensorsJsonParser::read_string`.
+enum StringSink<'a> {
+    /// Validate UTF-8 and JSON escapes in O(1) stack memory without allocating or retaining bytes.
+    Discard,
+    /// Write into a fixed stack buffer (e.g. dtype or tensor object field name).
+    Fixed {
+        buf: &'a mut [u8],
+        len: &'a mut usize,
+        too_long_err: fn(usize, usize) -> ShardError,
+    },
+    /// Write into a fallible heap `String` capped at `max_bytes`.
+    FallibleString {
+        out: String,
+        max_bytes: usize,
+        context: &'a str,
+    },
+}
 
-        impl<'de> Visitor<'de> for DiscardMapVisitor {
-            type Value = ValidatedUniqueStringMapDiscard;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(
-                    f,
-                    "a JSON object with at most {MAX_METADATA_ENTRIES} unique string keys and string values"
-                )
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut seen_keys = std::collections::HashSet::new();
-                let mut key_budget_bytes: usize = 0;
-                while let Some((k, _)) = map.next_entry::<String, ValidatedStringDiscard>()? {
-                    if seen_keys.len() >= MAX_METADATA_ENTRIES {
-                        return Err(de::Error::custom(format!(
-                            "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
-                        )));
-                    }
-                    let key_cost = MAP_ENTRY_OVERHEAD_BYTES.saturating_add(k.len());
-                    key_budget_bytes = key_budget_bytes.saturating_add(key_cost);
-                    if key_budget_bytes > MAX_DISCARDED_METADATA_KEY_BYTES {
-                        return Err(de::Error::custom(format!(
-                            "metadata key memory budget ({key_budget_bytes} bytes) exceeds maximum allowed {MAX_DISCARDED_METADATA_KEY_BYTES} bytes"
-                        )));
-                    }
-                    if seen_keys.contains(&k) {
-                        return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
-                    }
-                    seen_keys.insert(k);
+impl StringSink<'_> {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::Discard => Ok(()),
+            Self::Fixed {
+                buf,
+                len,
+                too_long_err,
+            } => {
+                let cur = **len;
+                let next = cur.saturating_add(bytes.len());
+                if next > buf.len() {
+                    return Err(too_long_err(next, buf.len()));
                 }
-                Ok(ValidatedUniqueStringMapDiscard)
+                buf[cur..next].copy_from_slice(bytes);
+                **len = next;
+                Ok(())
+            }
+            Self::FallibleString {
+                out,
+                max_bytes,
+                context,
+            } => {
+                let next = out.len().saturating_add(bytes.len());
+                if next > *max_bytes {
+                    return Err(json_custom_err(
+                        *context,
+                        format!(
+                            "string length ({next} bytes) exceeds maximum allowed {} bytes",
+                            *max_bytes
+                        ),
+                    ));
+                }
+                if out.capacity() < next {
+                    let old_cap = out.capacity();
+                    let target = old_cap
+                        .saturating_add((old_cap / 2).max(64))
+                        .max(next)
+                        .min(*max_bytes);
+                    out.try_reserve_exact(target - out.len()).map_err(|_| {
+                        ShardError::MemoryLimitExceeded {
+                            requested_bytes: target as u64,
+                            context: (*context).to_string(),
+                        }
+                    })?;
+                }
+                // SAFETY: `SafetensorsJsonParser` only emits validated UTF-8 slices.
+                let s = std::str::from_utf8(bytes).map_err(|e| {
+                    ShardError::InvalidSafetensorsHeader(format!("header is not valid UTF-8: {e}"))
+                })?;
+                out.push_str(s);
+                Ok(())
             }
         }
-
-        deserializer.deserialize_map(DiscardMapVisitor)
     }
 }
 
-#[derive(Deserialize)]
-struct UniqueStringMap(
-    #[serde(deserialize_with = "deserialize_bounded_metadata_map")] BTreeMap<String, String>,
-);
+fn tensor_name_too_long(actual: usize, max: usize) -> ShardError {
+    ShardError::InvalidSafetensorsHeader(format!(
+        "tensor name length ({actual} bytes) exceeds maximum allowed {max} bytes"
+    ))
+}
 
-#[derive(Deserialize)]
-struct RawTensorInfo {
-    dtype: String,
-    #[serde(deserialize_with = "deserialize_bounded_shape")]
-    shape: Vec<u64>,
+fn dtype_too_long(_actual: usize, _max: usize) -> ShardError {
+    ShardError::UnknownDtype("<oversized dtype>".to_string())
+}
+
+fn tensor_field_too_long(_actual: usize, _max: usize) -> ShardError {
+    ShardError::InvalidSafetensorsHeader("unknown oversized field in tensor descriptor".to_string())
+}
+
+struct ParsedTensorFields {
+    dtype: TensorDtype,
+    shape: [u64; MAX_TENSOR_RANK],
+    shape_len: usize,
     data_offsets: [u64; 2],
 }
 
-struct ParsedRawHeader {
-    metadata: BTreeMap<String, String>,
-    tensors: BTreeMap<String, RawTensorInfo>,
+/// Zero-copy, streaming RFC-8259 JSON parser dedicated to `safetensors` binary headers (`INV-7`, `S2`).
+///
+/// Uses a single fixed 64 KiB `BufReader` without buffering raw header bytes, validates strict
+/// UTF-8 and JSON syntax, parses `dtype` and `shape` directly into stack buffers, discards
+/// unretained `__metadata__` value strings in O(1) memory, and supports both verification-guided
+/// early rejection and fallible source-mode parsing.
+struct SafetensorsJsonParser<R: Read> {
+    reader: BufReader<R>,
+    peeked: Option<u8>,
+    context: String,
+    path: std::path::PathBuf,
 }
 
-struct SafetensorsHeaderSeed<'a> {
-    retain_metadata: bool,
-    duplicate_tensor: &'a mut Option<String>,
-    header_error: &'a mut Option<String>,
-}
-
-impl<'de> DeserializeSeed<'de> for SafetensorsHeaderSeed<'_> {
-    type Value = ParsedRawHeader;
-
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for SafetensorsHeaderSeed<'_> {
-    type Value = ParsedRawHeader;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a safetensors JSON header object")
+impl<R: Read> SafetensorsJsonParser<R> {
+    fn new(reader: R, path: &Path) -> Self {
+        Self {
+            reader: BufReader::with_capacity(HEADER_STREAM_BUF_BYTES, reader),
+            peeked: None,
+            context: format!("safetensors header {}", path.display()),
+            path: path.to_path_buf(),
+        }
     }
 
-    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut saw_metadata = false;
-        let mut metadata: BTreeMap<String, String> = BTreeMap::new();
-        let mut tensors: BTreeMap<String, RawTensorInfo> = BTreeMap::new();
-        let mut expanded_tensor_bytes: usize = 0;
-        let max_expanded_tensors = MAX_SAFETENSORS_HEADER_BYTES as usize;
+    fn into_inner(self) -> R {
+        self.reader.into_inner()
+    }
 
-        while let Some(key) = map.next_key::<String>()? {
-            if key == "__metadata__" {
-                if saw_metadata {
-                    *self.header_error =
-                        Some("duplicate '__metadata__' key in safetensors header".to_string());
-                    return Err(de::Error::custom("duplicate '__metadata__' key"));
+    fn syntax_err(&self, msg: impl fmt::Display) -> ShardError {
+        json_custom_err(&self.context, msg)
+    }
+
+    fn next_byte(&mut self) -> Result<Option<u8>> {
+        if let Some(b) = self.peeked.take() {
+            return Ok(Some(b));
+        }
+        loop {
+            match self.reader.fill_buf() {
+                Ok([]) => return Ok(None),
+                Ok(buf) => {
+                    let b = buf[0];
+                    self.reader.consume(1);
+                    return Ok(Some(b));
                 }
-                saw_metadata = true;
-                if self.retain_metadata {
-                    let parsed = map.next_value::<UniqueStringMap>()?;
-                    metadata = parsed.0;
-                } else {
-                    let _ = map.next_value::<ValidatedUniqueStringMapDiscard>()?;
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ShardError::io(&self.path, e)),
+            }
+        }
+    }
+
+    fn peek_byte(&mut self) -> Result<Option<u8>> {
+        if self.peeked.is_none() {
+            self.peeked = self.next_byte()?;
+        }
+        Ok(self.peeked)
+    }
+
+    fn skip_ws(&mut self) -> Result<()> {
+        while let Some(b) = self.peek_byte()? {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                let _ = self.next_byte()?;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<()> {
+        self.skip_ws()?;
+        match self.next_byte()? {
+            Some(b) if b == expected => Ok(()),
+            Some(other) => Err(self.syntax_err(format!(
+                "expected '{}', found byte 0x{other:02x}",
+                expected as char
+            ))),
+            None => Err(self.syntax_err(format!(
+                "unexpected EOF while expecting '{}'",
+                expected as char
+            ))),
+        }
+    }
+
+    fn read_hex4(&mut self) -> Result<u16> {
+        let mut val: u16 = 0;
+        for _ in 0..4 {
+            let b = self
+                .next_byte()?
+                .ok_or_else(|| self.syntax_err("unexpected EOF in \\uXXXX escape"))?;
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => {
+                    return Err(self.syntax_err("invalid hex digit in \\uXXXX escape"));
                 }
-                continue;
-            }
+            };
+            val = (val << 4) | u16::from(digit);
+        }
+        Ok(val)
+    }
 
-            if key.is_empty() {
-                *self.header_error = Some("tensor name must not be empty".to_string());
-                return Err(de::Error::custom("empty tensor name"));
+    fn read_string(&mut self, sink: &mut StringSink<'_>) -> Result<()> {
+        self.expect_byte(b'"')?;
+        loop {
+            let b = self
+                .next_byte()?
+                .ok_or_else(|| self.syntax_err("EOF while parsing a string"))?;
+            match b {
+                b'"' => return Ok(()),
+                b'\\' => {
+                    let esc = self
+                        .next_byte()?
+                        .ok_or_else(|| self.syntax_err("EOF while parsing escape sequence"))?;
+                    match esc {
+                        b'"' => sink.push_bytes(b"\"")?,
+                        b'\\' => sink.push_bytes(b"\\")?,
+                        b'/' => sink.push_bytes(b"/")?,
+                        b'b' => sink.push_bytes(&[0x08])?,
+                        b'f' => sink.push_bytes(&[0x0C])?,
+                        b'n' => sink.push_bytes(b"\n")?,
+                        b'r' => sink.push_bytes(b"\r")?,
+                        b't' => sink.push_bytes(b"\t")?,
+                        b'u' => {
+                            let code = self.read_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate MUST be followed by `\u` + low surrogate.
+                                match (self.next_byte()?, self.next_byte()?) {
+                                    (Some(b'\\'), Some(b'u')) => {}
+                                    _ => {
+                                        return Err(self
+                                            .syntax_err("lone leading surrogate in JSON string"));
+                                    }
+                                }
+                                let low = self.read_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(self
+                                        .syntax_err("invalid trailing surrogate in JSON string"));
+                                }
+                                let combined = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                char::from_u32(combined).ok_or_else(|| {
+                                    self.syntax_err("invalid Unicode scalar from surrogate pair")
+                                })?
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(
+                                    self.syntax_err("lone trailing surrogate in JSON string")
+                                );
+                            } else {
+                                char::from_u32(u32::from(code)).ok_or_else(|| {
+                                    self.syntax_err("invalid Unicode scalar in \\uXXXX escape")
+                                })?
+                            };
+                            let mut utf8 = [0u8; 4];
+                            let s = ch.encode_utf8(&mut utf8);
+                            sink.push_bytes(s.as_bytes())?;
+                        }
+                        _ => {
+                            return Err(self.syntax_err("invalid JSON string escape sequence"));
+                        }
+                    }
+                }
+                0x00..=0x1F => {
+                    return Err(self.syntax_err("unescaped control character in JSON string"));
+                }
+                0x20..=0x7F => {
+                    sink.push_bytes(&[b])?;
+                }
+                _ => {
+                    // Multi-byte UTF-8 sequence validated directly on stack.
+                    let seq_len = match b {
+                        0xC2..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF4 => 4,
+                        _ => {
+                            return Err(ShardError::InvalidSafetensorsHeader(
+                                "header is not valid UTF-8: invalid leading UTF-8 byte".to_string(),
+                            ));
+                        }
+                    };
+                    let mut utf8_buf = [0u8; 4];
+                    utf8_buf[0] = b;
+                    for slot in &mut utf8_buf[1..seq_len] {
+                        *slot = self.next_byte()?.ok_or_else(|| {
+                            ShardError::InvalidSafetensorsHeader(
+                                "header is not valid UTF-8: truncated multi-byte sequence"
+                                    .to_string(),
+                            )
+                        })?;
+                    }
+                    if std::str::from_utf8(&utf8_buf[..seq_len]).is_err() {
+                        return Err(ShardError::InvalidSafetensorsHeader(
+                            "header is not valid UTF-8".to_string(),
+                        ));
+                    }
+                    sink.push_bytes(&utf8_buf[..seq_len])?;
+                }
             }
-            if key.len() > MAX_TENSOR_NAME_BYTES {
-                *self.header_error = Some(format!(
-                    "tensor name length ({} bytes) exceeds maximum allowed {MAX_TENSOR_NAME_BYTES} bytes",
-                    key.len()
-                ));
-                return Err(de::Error::custom("tensor name exceeds maximum length"));
-            }
+        }
+    }
 
-            if tensors.len() >= MAX_TOTAL_TENSORS {
-                *self.header_error = Some(format!(
-                    "tensor count exceeds maximum allowed {MAX_TOTAL_TENSORS}"
-                ));
-                return Err(de::Error::custom("tensor count exceeds limit"));
+    fn read_u64(&mut self) -> Result<u64> {
+        self.skip_ws()?;
+        let first = self
+            .next_byte()?
+            .ok_or_else(|| self.syntax_err("EOF while parsing unsigned integer"))?;
+        if !first.is_ascii_digit() {
+            return Err(self.syntax_err(format!(
+                "expected unsigned integer digit, found byte 0x{first:02x}"
+            )));
+        }
+        let mut val = u64::from(first - b'0');
+        if first == b'0' {
+            if let Some(next) = self.peek_byte()? {
+                if next.is_ascii_digit() {
+                    return Err(self.syntax_err("leading zeros are not permitted in JSON numbers"));
+                }
             }
+            return Ok(0);
+        }
+        while let Some(b) = self.peek_byte()? {
+            if b.is_ascii_digit() {
+                let _ = self.next_byte()?;
+                val = val
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(u64::from(b - b'0')))
+                    .ok_or_else(|| self.syntax_err("u64 overflow in JSON number"))?;
+            } else {
+                break;
+            }
+        }
+        Ok(val)
+    }
 
-            if tensors.contains_key(&key) {
-                *self.duplicate_tensor = Some(key.clone());
-                return Err(de::Error::custom(format!("duplicate tensor key '{key}'")));
-            }
-
-            let info = map.next_value::<RawTensorInfo>()?;
-            let entry_cost = MAP_ENTRY_OVERHEAD_BYTES
-                .saturating_add(key.len())
-                .saturating_add(info.dtype.len())
-                .saturating_add(info.shape.len().saturating_mul(8));
-            expanded_tensor_bytes = expanded_tensor_bytes.saturating_add(entry_cost);
-            if expanded_tensor_bytes > max_expanded_tensors {
-                *self.header_error = Some(format!(
-                    "tensor descriptor memory budget ({expanded_tensor_bytes} bytes) exceeds maximum allowed {max_expanded_tensors} bytes"
-                ));
-                return Err(de::Error::custom(
-                    "tensor descriptor memory budget exceeded",
-                ));
-            }
-            tensors.insert(key, info);
+    fn parse_metadata_object(
+        &mut self,
+        retain: bool,
+        metadata_out: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.expect_byte(b'{')?;
+        self.skip_ws()?;
+        if self.peek_byte()? == Some(b'}') {
+            let _ = self.next_byte()?;
+            return Ok(());
         }
 
-        Ok(ParsedRawHeader { metadata, tensors })
+        let mut discarded_keys: HashSet<String> = HashSet::new();
+        let mut expanded_bytes: u64 = 0;
+        let max_expanded = MAX_METADATA_EXPANDED_BYTES as u64;
+        let mut discarded_key_budget: usize = 0;
+
+        loop {
+            let key_limit = if retain {
+                MAX_METADATA_EXPANDED_BYTES
+            } else {
+                MAX_DISCARDED_METADATA_KEY_BYTES
+            };
+            let mut key_sink = StringSink::FallibleString {
+                out: String::new(),
+                max_bytes: key_limit,
+                context: "safetensors __metadata__ key",
+            };
+            self.read_string(&mut key_sink)?;
+            let key = match key_sink {
+                StringSink::FallibleString { out, .. } => out,
+                _ => unreachable!(),
+            };
+            self.expect_byte(b':')?;
+
+            if retain {
+                if metadata_out.len() >= MAX_METADATA_ENTRIES {
+                    return Err(self.syntax_err(format!(
+                        "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
+                    )));
+                }
+                let remaining_val_budget = max_expanded
+                    .saturating_sub(expanded_bytes)
+                    .saturating_sub(MAP_ENTRY_OVERHEAD_BYTES as u64)
+                    .saturating_sub(key.len() as u64);
+                let val_limit =
+                    usize::try_from(remaining_val_budget).unwrap_or(MAX_METADATA_EXPANDED_BYTES);
+                let mut val_sink = StringSink::FallibleString {
+                    out: String::new(),
+                    max_bytes: val_limit,
+                    context: "safetensors __metadata__ value",
+                };
+                self.read_string(&mut val_sink)?;
+                let val = match val_sink {
+                    StringSink::FallibleString { out, .. } => out,
+                    _ => unreachable!(),
+                };
+                let entry_cost = metadata_entry_expanded_bytes(&key, &val)?;
+                expanded_bytes = expanded_bytes.saturating_add(entry_cost);
+                if expanded_bytes > max_expanded {
+                    return Err(self.syntax_err(format!(
+                        "metadata expanded memory budget ({expanded_bytes} bytes) exceeds maximum allowed {max_expanded} bytes"
+                    )));
+                }
+                if metadata_out.contains_key(&key) {
+                    return Err(self.syntax_err(format!("duplicate JSON key '{key}'")));
+                }
+                ensure_btree_headroom(metadata_out.len(), "safetensors __metadata__ map")?;
+                metadata_out.insert(key, val);
+            } else {
+                // Validate value string in O(1) stack memory with ZERO heap allocation.
+                self.read_string(&mut StringSink::Discard)?;
+                if discarded_keys.len() >= MAX_METADATA_ENTRIES {
+                    return Err(self.syntax_err(format!(
+                        "metadata entry count exceeds maximum allowed {MAX_METADATA_ENTRIES}"
+                    )));
+                }
+                let key_cost = MAP_ENTRY_OVERHEAD_BYTES.saturating_add(key.len());
+                discarded_key_budget = discarded_key_budget.saturating_add(key_cost);
+                if discarded_key_budget > MAX_DISCARDED_METADATA_KEY_BYTES {
+                    return Err(self.syntax_err(format!(
+                        "metadata key memory budget ({discarded_key_budget} bytes) exceeds maximum allowed {MAX_DISCARDED_METADATA_KEY_BYTES} bytes"
+                    )));
+                }
+                if !discarded_keys.insert(key.clone()) {
+                    return Err(self.syntax_err(format!("duplicate JSON key '{key}'")));
+                }
+            }
+
+            self.skip_ws()?;
+            match self.next_byte()? {
+                Some(b',') => continue,
+                Some(b'}') => return Ok(()),
+                Some(other) => {
+                    return Err(self.syntax_err(format!(
+                        "expected ',' or '}}' in __metadata__, found byte 0x{other:02x}"
+                    )));
+                }
+                None => {
+                    return Err(self.syntax_err("unexpected EOF inside __metadata__"));
+                }
+            }
+        }
+    }
+
+    fn parse_tensor_fields(&mut self) -> Result<ParsedTensorFields> {
+        self.expect_byte(b'{')?;
+        self.skip_ws()?;
+        if self.peek_byte()? == Some(b'}') {
+            return Err(self.syntax_err("missing required field 'dtype' in tensor descriptor"));
+        }
+
+        let mut dtype: Option<TensorDtype> = None;
+        let mut shape: Option<([u64; MAX_TENSOR_RANK], usize)> = None;
+        let mut data_offsets: Option<[u64; 2]> = None;
+
+        let mut field_buf = [0u8; 32];
+        let mut dtype_buf = [0u8; 16];
+
+        loop {
+            let mut field_len = 0usize;
+            {
+                let mut sink = StringSink::Fixed {
+                    buf: &mut field_buf,
+                    len: &mut field_len,
+                    too_long_err: tensor_field_too_long,
+                };
+                self.read_string(&mut sink)?;
+            }
+            self.expect_byte(b':')?;
+
+            match &field_buf[..field_len] {
+                b"dtype" => {
+                    if dtype.is_some() {
+                        return Err(self.syntax_err("duplicate field 'dtype'"));
+                    }
+                    let mut dlen = 0usize;
+                    {
+                        let mut sink = StringSink::Fixed {
+                            buf: &mut dtype_buf,
+                            len: &mut dlen,
+                            too_long_err: dtype_too_long,
+                        };
+                        self.read_string(&mut sink)?;
+                    }
+                    let dstr = std::str::from_utf8(&dtype_buf[..dlen])
+                        .map_err(|_| ShardError::UnknownDtype("<non-utf8>".to_string()))?;
+                    dtype = Some(TensorDtype::from_str(dstr)?);
+                }
+                b"shape" => {
+                    if shape.is_some() {
+                        return Err(self.syntax_err("duplicate field 'shape'"));
+                    }
+                    self.expect_byte(b'[')?;
+                    self.skip_ws()?;
+                    let mut dims = [0u64; MAX_TENSOR_RANK];
+                    let mut n_dims = 0usize;
+                    if self.peek_byte()? == Some(b']') {
+                        let _ = self.next_byte()?;
+                    } else {
+                        loop {
+                            let dim = self.read_u64()?;
+                            if n_dims >= MAX_TENSOR_RANK {
+                                return Err(self.syntax_err(format!(
+                                    "tensor rank exceeds maximum allowed {MAX_TENSOR_RANK}"
+                                )));
+                            }
+                            dims[n_dims] = dim;
+                            n_dims += 1;
+                            self.skip_ws()?;
+                            match self.next_byte()? {
+                                Some(b',') => continue,
+                                Some(b']') => break,
+                                Some(other) => {
+                                    return Err(self.syntax_err(format!(
+                                        "expected ',' or ']' in shape, found byte 0x{other:02x}"
+                                    )));
+                                }
+                                None => return Err(self.syntax_err("unexpected EOF inside shape")),
+                            }
+                        }
+                    }
+                    shape = Some((dims, n_dims));
+                }
+                b"data_offsets" => {
+                    if data_offsets.is_some() {
+                        return Err(self.syntax_err("duplicate field 'data_offsets'"));
+                    }
+                    self.expect_byte(b'[')?;
+                    let start = self.read_u64()?;
+                    self.expect_byte(b',')?;
+                    let end = self.read_u64()?;
+                    self.expect_byte(b']')?;
+                    data_offsets = Some([start, end]);
+                }
+                other => {
+                    let unknown = String::from_utf8_lossy(other);
+                    return Err(self.syntax_err(format!(
+                        "unexpected field '{unknown}' in safetensors tensor descriptor"
+                    )));
+                }
+            }
+
+            self.skip_ws()?;
+            match self.next_byte()? {
+                Some(b',') => continue,
+                Some(b'}') => break,
+                Some(other) => {
+                    return Err(self.syntax_err(format!(
+                        "expected ',' or '}}' in tensor descriptor, found byte 0x{other:02x}"
+                    )));
+                }
+                None => return Err(self.syntax_err("unexpected EOF inside tensor descriptor")),
+            }
+        }
+
+        let dtype = dtype.ok_or_else(|| self.syntax_err("missing field 'dtype'"))?;
+        let (shape, shape_len) = shape.ok_or_else(|| self.syntax_err("missing field 'shape'"))?;
+        let data_offsets =
+            data_offsets.ok_or_else(|| self.syntax_err("missing field 'data_offsets'"))?;
+
+        Ok(ParsedTensorFields {
+            dtype,
+            shape,
+            shape_len,
+            data_offsets,
+        })
+    }
+
+    fn finish_trailing_ws(&mut self) -> Result<()> {
+        self.skip_ws()?;
+        if let Some(extra) = self.next_byte()? {
+            return Err(self.syntax_err(format!(
+                "trailing byte 0x{extra:02x} after safetensors header JSON object"
+            )));
+        }
+        Ok(())
     }
 }
 
-/// Parse and strictly validate a `safetensors` binary header from already-read header bytes (`S2`).
-///
-/// Rejects duplicate JSON keys and excessive tensor ranks during streaming deserialization
-/// before allocating unbounded vectors, validates all tensor `dtype`, `shape`, overflow-safe
-/// byte sizes, in-bounds `data_offsets`, and exact non-overlapping tight coverage of `[0, data_len)`.
-pub fn parse_safetensors_header_bytes(
-    header_bytes: &[u8],
-    file_len: u64,
-    path: &Path,
-) -> Result<SafetensorsHeader> {
-    parse_safetensors_header_bytes_opts(header_bytes, file_len, path, true)
-}
-
-/// Internal variant allowing callers that do not use per-shard `__metadata__` (verification and
-/// reassembly) to strictly validate `__metadata__` without retaining large value strings in RAM.
-pub(crate) fn parse_safetensors_header_bytes_opts(
-    header_bytes: &[u8],
-    file_len: u64,
-    path: &Path,
-    retain_metadata: bool,
-) -> Result<SafetensorsHeader> {
-    let header_len = header_bytes.len() as u64;
+fn validate_header_framing(header_len: u64, file_len: u64) -> Result<(u64, u64)> {
     if header_len == 0 {
         return Err(ShardError::InvalidSafetensorsHeader(
             "header length must be > 0".to_string(),
@@ -676,7 +1281,6 @@ pub(crate) fn parse_safetensors_header_bytes_opts(
             max: MAX_SAFETENSORS_HEADER_BYTES,
         });
     }
-
     let data_start = 8u64
         .checked_add(header_len)
         .ok_or(ShardError::ArithmeticOverflow("safetensors data_start"))?;
@@ -685,120 +1289,433 @@ pub(crate) fn parse_safetensors_header_bytes_opts(
             "header extends past EOF: 8 + {header_len} > {file_len}"
         )));
     }
-    let data_len = file_len - data_start;
+    Ok((data_start, file_len - data_start))
+}
 
-    let header_str = std::str::from_utf8(header_bytes).map_err(|e| {
-        ShardError::InvalidSafetensorsHeader(format!("header is not valid UTF-8: {e}"))
-    })?;
-
-    let mut duplicate_tensor: Option<String> = None;
-    let mut header_error: Option<String> = None;
-    let mut de = serde_json::Deserializer::from_str(header_str);
-    let parsed = match (SafetensorsHeaderSeed {
-        retain_metadata,
-        duplicate_tensor: &mut duplicate_tensor,
-        header_error: &mut header_error,
-    })
-    .deserialize(&mut de)
-    {
-        Ok(p) => p,
-        Err(e) => {
-            if let Some(dup) = duplicate_tensor {
-                return Err(ShardError::DuplicateTensor(dup));
-            }
-            if let Some(msg) = header_error {
-                return Err(ShardError::InvalidSafetensorsHeader(msg));
-            }
-            return Err(ShardError::json(
-                format!("safetensors header {}", path.display()),
-                e,
-            ));
-        }
-    };
-    de.end()
-        .map_err(|e| ShardError::json(format!("safetensors header {}", path.display()), e))?;
-
-    let mut tensors = BTreeMap::new();
-    for (key, info) in parsed.tensors {
-        let dtype = TensorDtype::from_str(&info.dtype)?;
-        let [start, end] = info.data_offsets;
-
-        if start > end || end > data_len {
-            return Err(ShardError::InvalidTensorBounds {
-                tensor: key,
-                start,
-                end,
-                data_len,
-            });
-        }
-
-        let expected_bytes = dtype.checked_byte_len(&info.shape)?;
-        let actual_bytes = end - start;
-        if actual_bytes != expected_bytes {
-            return Err(ShardError::TensorByteLengthMismatch {
-                tensor: key,
-                expected: expected_bytes,
-                actual: actual_bytes,
-            });
-        }
-
-        tensors.insert(
-            key.clone(),
-            TensorDescriptor {
-                name: key,
-                dtype,
-                shape: info.shape,
-                data_offsets: (start, end),
-            },
-        );
-    }
-
-    // Validate tight, non-overlapping coverage of [0, data_len).
-    let mut intervals: Vec<(&str, u64, u64)> = tensors
-        .values()
-        .map(|t| (t.name.as_str(), t.data_offsets.0, t.data_offsets.1))
-        .collect();
-    intervals.sort_by_key(|&(_, start, end)| (start, end));
-
+fn validate_tight_intervals<'a, F>(
+    intervals: &mut [(u64, u64, usize)],
+    data_len: u64,
+    name_for: F,
+) -> Result<()>
+where
+    F: Fn(usize) -> &'a str,
+{
+    intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
     let mut cursor: u64 = 0;
-    let mut prev_name: Option<&str> = None;
-    for (name, start, end) in intervals {
+    let mut prev_idx: Option<usize> = None;
+    for &(start, end, idx) in intervals.iter() {
         if start < cursor {
             return Err(ShardError::OverlappingTensorData {
-                tensor_a: prev_name.unwrap_or("<start>").to_string(),
-                tensor_b: name.to_string(),
+                tensor_a: prev_idx.map_or("<start>", &name_for).to_string(),
+                tensor_b: name_for(idx).to_string(),
             });
         }
         if start > cursor {
             return Err(ShardError::InvalidSafetensorsHeader(format!(
-                "unreferenced gap [{cursor}, {start}) before tensor '{name}'"
+                "unreferenced gap [{cursor}, {start}) before tensor '{}'",
+                name_for(idx)
             )));
         }
         cursor = end;
-        prev_name = Some(name);
+        prev_idx = Some(idx);
     }
-
     if cursor != data_len {
         return Err(ShardError::InvalidSafetensorsHeader(format!(
             "trailing unreferenced bytes in data section: tensors cover {cursor} bytes, file has {data_len}"
         )));
     }
+    Ok(())
+}
 
-    Ok(SafetensorsHeader {
+/// Stream-parse and verify a `safetensors` header directly against a pinned, strictly sorted
+/// `expected` tensor list (`INV-2`, `INV-7`, `S2`).
+///
+/// Rejects on the **very first** unknown, excess, duplicate, or mismatched tensor BEFORE
+/// scanning or allocating the remainder of the header, and validates unretained `__metadata__`
+/// values in O(1) memory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_safetensors_header_for_expected<R: Read>(
+    reader: R,
+    header_len: u64,
+    file_len: u64,
+    path: &Path,
+    shard_id: &str,
+    expected: &[ExpectedTensor],
+    retain_metadata: bool,
+) -> Result<(VerifiedExpectedHeader, R)> {
+    let (data_start, data_len) = validate_header_framing(header_len, file_len)?;
+
+    let mut seen: Vec<bool> = Vec::new();
+    seen.try_reserve_exact(expected.len())
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: expected.len() as u64,
+            context: "verification expected tensor bitset".to_string(),
+        })?;
+    seen.resize(expected.len(), false);
+
+    let mut ordered_offsets: Vec<(u64, u64, usize)> = Vec::new();
+    ordered_offsets
+        .try_reserve_exact(expected.len())
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: (expected.len() as u64).saturating_mul(std::mem::size_of::<(
+                u64,
+                u64,
+                usize,
+            )>() as u64),
+            context: "verification tensor interval table".to_string(),
+        })?;
+
+    let mut key_buf = Vec::new();
+    key_buf
+        .try_reserve_exact(MAX_TENSOR_NAME_BYTES)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: MAX_TENSOR_NAME_BYTES as u64,
+            context: "safetensors key scratch buffer".to_string(),
+        })?;
+    key_buf.resize(MAX_TENSOR_NAME_BYTES, 0);
+
+    let mut parser = SafetensorsJsonParser::new(reader, path);
+    parser.expect_byte(b'{')?;
+    parser.skip_ws()?;
+
+    let mut saw_metadata = false;
+    let mut metadata = BTreeMap::new();
+    let mut seen_count: usize = 0;
+
+    if parser.peek_byte()? == Some(b'}') {
+        let _ = parser.next_byte()?;
+    } else {
+        loop {
+            let mut key_len = 0usize;
+            {
+                let mut sink = StringSink::Fixed {
+                    buf: &mut key_buf,
+                    len: &mut key_len,
+                    too_long_err: tensor_name_too_long,
+                };
+                parser.read_string(&mut sink)?;
+            }
+            let key = std::str::from_utf8(&key_buf[..key_len]).map_err(|e| {
+                ShardError::InvalidSafetensorsHeader(format!("header is not valid UTF-8: {e}"))
+            })?;
+            parser.expect_byte(b':')?;
+
+            if key == "__metadata__" {
+                if saw_metadata {
+                    return Err(ShardError::InvalidSafetensorsHeader(
+                        "duplicate '__metadata__' key in safetensors header".to_string(),
+                    ));
+                }
+                saw_metadata = true;
+                parser.parse_metadata_object(retain_metadata, &mut metadata)?;
+            } else {
+                if key.is_empty() {
+                    return Err(ShardError::InvalidSafetensorsHeader(
+                        "tensor name must not be empty".to_string(),
+                    ));
+                }
+
+                // Early rejection on first unknown or excess tensor BEFORE reading value or rest of header.
+                let Ok(exp_idx) = expected.binary_search_by(|t| t.name.as_str().cmp(key)) else {
+                    return Err(ShardError::TensorListMismatch {
+                        shard_id: shard_id.to_string(),
+                        details: format!("unexpected extra tensor '{key}'"),
+                    });
+                };
+                if seen[exp_idx] {
+                    return Err(ShardError::DuplicateTensor(key.to_string()));
+                }
+                if seen_count >= expected.len() {
+                    return Err(ShardError::TensorListMismatch {
+                        shard_id: shard_id.to_string(),
+                        details: format!(
+                            "unexpected extra tensor '{key}' (header exceeds expected {} tensor(s))",
+                            expected.len()
+                        ),
+                    });
+                }
+
+                let fields = parser.parse_tensor_fields()?;
+                let shape_slice = &fields.shape[..fields.shape_len];
+                let [start, end] = fields.data_offsets;
+
+                if start > end || end > data_len {
+                    return Err(ShardError::InvalidTensorBounds {
+                        tensor: key.to_string(),
+                        start,
+                        end,
+                        data_len,
+                    });
+                }
+                let expected_bytes = fields.dtype.checked_byte_len(shape_slice)?;
+                let actual_bytes = end - start;
+                if actual_bytes != expected_bytes {
+                    return Err(ShardError::TensorByteLengthMismatch {
+                        tensor: key.to_string(),
+                        expected: expected_bytes,
+                        actual: actual_bytes,
+                    });
+                }
+
+                let exp = &expected[exp_idx];
+                if fields.dtype != exp.dtype {
+                    return Err(ShardError::TensorListMismatch {
+                        shard_id: shard_id.to_string(),
+                        details: format!(
+                            "tensor '{}' dtype mismatch: expected {}, found {}",
+                            exp.name, exp.dtype, fields.dtype
+                        ),
+                    });
+                }
+                if shape_slice != exp.shape.as_slice() {
+                    return Err(ShardError::TensorListMismatch {
+                        shard_id: shard_id.to_string(),
+                        details: format!(
+                            "tensor '{}' shape mismatch: expected {:?}, found {:?}",
+                            exp.name, exp.shape, shape_slice
+                        ),
+                    });
+                }
+                if actual_bytes != exp.byte_len {
+                    return Err(ShardError::TensorListMismatch {
+                        shard_id: shard_id.to_string(),
+                        details: format!(
+                            "tensor '{}' byte_len mismatch: expected {}, found {}",
+                            exp.name, exp.byte_len, actual_bytes
+                        ),
+                    });
+                }
+
+                seen[exp_idx] = true;
+                seen_count += 1;
+                ordered_offsets.push((start, end, exp_idx));
+            }
+
+            parser.skip_ws()?;
+            match parser.next_byte()? {
+                Some(b',') => continue,
+                Some(b'}') => break,
+                Some(other) => {
+                    return Err(parser.syntax_err(format!(
+                        "expected ',' or '}}' in safetensors header, found byte 0x{other:02x}"
+                    )));
+                }
+                None => {
+                    return Err(parser.syntax_err("unexpected EOF inside safetensors header"));
+                }
+            }
+        }
+    }
+
+    parser.finish_trailing_ws()?;
+
+    if seen_count != expected.len() {
+        for (idx, &was_seen) in seen.iter().enumerate() {
+            if !was_seen {
+                return Err(ShardError::TensorListMismatch {
+                    shard_id: shard_id.to_string(),
+                    details: format!("missing required tensor '{}'", expected[idx].name),
+                });
+            }
+        }
+    }
+
+    validate_tight_intervals(&mut ordered_offsets, data_len, |idx| {
+        expected[idx].name.as_str()
+    })?;
+
+    let inner = parser.into_inner();
+    Ok((
+        VerifiedExpectedHeader {
+            header_len,
+            data_start,
+            file_len,
+            metadata,
+            ordered_offsets,
+        },
+        inner,
+    ))
+}
+
+/// Stream-parse a `safetensors` header in source mode into a single sorted, deduplicated,
+/// interval-verified fallible `Vec<TensorDescriptor>` under a live `SourceDescriptorBudget` (`INV-7`, `S2`).
+fn parse_safetensors_header_reader_source<R: Read>(
+    reader: R,
+    header_len: u64,
+    file_len: u64,
+    path: &Path,
+    retain_metadata: bool,
+    budget: &mut SourceDescriptorBudget,
+) -> Result<ParsedSourceHeader> {
+    let (data_start, data_len) = validate_header_framing(header_len, file_len)?;
+
+    let mut key_buf = Vec::new();
+    key_buf
+        .try_reserve_exact(MAX_TENSOR_NAME_BYTES)
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: MAX_TENSOR_NAME_BYTES as u64,
+            context: "safetensors key scratch buffer".to_string(),
+        })?;
+    key_buf.resize(MAX_TENSOR_NAME_BYTES, 0);
+
+    let mut parser = SafetensorsJsonParser::new(reader, path);
+    parser.expect_byte(b'{')?;
+    parser.skip_ws()?;
+
+    let mut saw_metadata = false;
+    let mut metadata = BTreeMap::new();
+    let mut tensors: Vec<TensorDescriptor> = Vec::new();
+
+    if parser.peek_byte()? == Some(b'}') {
+        let _ = parser.next_byte()?;
+    } else {
+        loop {
+            let mut key_len = 0usize;
+            {
+                let mut sink = StringSink::Fixed {
+                    buf: &mut key_buf,
+                    len: &mut key_len,
+                    too_long_err: tensor_name_too_long,
+                };
+                parser.read_string(&mut sink)?;
+            }
+            let key = std::str::from_utf8(&key_buf[..key_len]).map_err(|e| {
+                ShardError::InvalidSafetensorsHeader(format!("header is not valid UTF-8: {e}"))
+            })?;
+            parser.expect_byte(b':')?;
+
+            if key == "__metadata__" {
+                if saw_metadata {
+                    return Err(ShardError::InvalidSafetensorsHeader(
+                        "duplicate '__metadata__' key in safetensors header".to_string(),
+                    ));
+                }
+                saw_metadata = true;
+                parser.parse_metadata_object(retain_metadata, &mut metadata)?;
+            } else {
+                if key.is_empty() {
+                    return Err(ShardError::InvalidSafetensorsHeader(
+                        "tensor name must not be empty".to_string(),
+                    ));
+                }
+
+                let fields = parser.parse_tensor_fields()?;
+                let shape_slice = &fields.shape[..fields.shape_len];
+                let [start, end] = fields.data_offsets;
+
+                if start > end || end > data_len {
+                    return Err(ShardError::InvalidTensorBounds {
+                        tensor: key.to_string(),
+                        start,
+                        end,
+                        data_len,
+                    });
+                }
+                let expected_bytes = fields.dtype.checked_byte_len(shape_slice)?;
+                let actual_bytes = end - start;
+                if actual_bytes != expected_bytes {
+                    return Err(ShardError::TensorByteLengthMismatch {
+                        tensor: key.to_string(),
+                        expected: expected_bytes,
+                        actual: actual_bytes,
+                    });
+                }
+
+                // Charge cumulative budget BEFORE allocating owned name/shape or growing `tensors`.
+                budget.charge_tensor(key.len(), fields.shape_len, path)?;
+
+                let mut owned_name = String::new();
+                owned_name.try_reserve_exact(key.len()).map_err(|_| {
+                    ShardError::MemoryLimitExceeded {
+                        requested_bytes: key.len() as u64,
+                        context: "safetensors tensor name".to_string(),
+                    }
+                })?;
+                owned_name.push_str(key);
+
+                let mut owned_shape = Vec::new();
+                if fields.shape_len > 0 {
+                    owned_shape
+                        .try_reserve_exact(fields.shape_len)
+                        .map_err(|_| ShardError::MemoryLimitExceeded {
+                            requested_bytes: (fields.shape_len as u64) * 8,
+                            context: "safetensors tensor shape".to_string(),
+                        })?;
+                    owned_shape.extend_from_slice(shape_slice);
+                }
+
+                fallible_push(
+                    &mut tensors,
+                    TensorDescriptor {
+                        name: owned_name,
+                        dtype: fields.dtype,
+                        shape: owned_shape,
+                        data_offsets: (start, end),
+                    },
+                    MAX_TOTAL_TENSORS,
+                    "safetensors tensor descriptors",
+                )?;
+            }
+
+            parser.skip_ws()?;
+            match parser.next_byte()? {
+                Some(b',') => continue,
+                Some(b'}') => break,
+                Some(other) => {
+                    return Err(parser.syntax_err(format!(
+                        "expected ',' or '}}' in safetensors header, found byte 0x{other:02x}"
+                    )));
+                }
+                None => {
+                    return Err(parser.syntax_err("unexpected EOF inside safetensors header"));
+                }
+            }
+        }
+    }
+
+    parser.finish_trailing_ws()?;
+
+    // Sort in-place by tensor name and reject any duplicate keys (zero extra allocation).
+    tensors.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    for win in tensors.windows(2) {
+        if win[0].name == win[1].name {
+            return Err(ShardError::DuplicateTensor(win[0].name.clone()));
+        }
+    }
+
+    // Validate tight, non-overlapping coverage of [0, data_len) with fallible allocation.
+    let mut intervals: Vec<(u64, u64, usize)> = Vec::new();
+    intervals
+        .try_reserve_exact(tensors.len())
+        .map_err(|_| ShardError::MemoryLimitExceeded {
+            requested_bytes: (tensors.len() as u64).saturating_mul(std::mem::size_of::<(
+                u64,
+                u64,
+                usize,
+            )>() as u64),
+            context: "safetensors interval check".to_string(),
+        })?;
+    for (idx, t) in tensors.iter().enumerate() {
+        intervals.push((t.data_offsets.0, t.data_offsets.1, idx));
+    }
+    validate_tight_intervals(&mut intervals, data_len, |idx| tensors[idx].name.as_str())?;
+
+    Ok(ParsedSourceHeader {
         header_len,
         data_start,
         file_len,
-        metadata: parsed.metadata,
+        metadata,
         tensors,
     })
 }
 
-/// Parse and strictly validate a `safetensors` binary header from an opened file (`S2`).
-///
-/// Validates header size BEFORE allocating the JSON buffer, rejects duplicate JSON keys,
-/// validates all tensor `dtype`, `shape`, overflow-safe byte sizes, in-bounds `data_offsets`,
-/// and exact non-overlapping tight coverage of `[0, data_len)`.
-pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<SafetensorsHeader> {
+/// Stream-parse a source `safetensors` file header directly from `file` without buffering the
+/// full raw header JSON in RAM, charging `budget` live across files (`INV-7`, `S2`).
+pub(crate) fn parse_safetensors_header_for_source(
+    file: &mut File,
+    path: &Path,
+    budget: &mut SourceDescriptorBudget,
+) -> Result<ParsedSourceHeader> {
     let file_len = file.metadata().map_err(|e| ShardError::io(path, e))?.len();
     if file_len < 8 {
         return Err(ShardError::InvalidSafetensorsHeader(format!(
@@ -814,42 +1731,64 @@ pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<Safetens
     file.read_exact(&mut len_buf)
         .map_err(|e| ShardError::io(path, e))?;
     let header_len = u64::from_le_bytes(len_buf);
+    let _ = validate_header_framing(header_len, file_len)?;
 
-    if header_len == 0 {
-        return Err(ShardError::InvalidSafetensorsHeader(
-            "header length must be > 0".to_string(),
-        ));
+    let limited = file.take(header_len);
+    parse_safetensors_header_reader_source(limited, header_len, file_len, path, true, budget)
+}
+
+/// Parse and strictly validate a `safetensors` binary header from already-read header bytes (`S2`).
+pub fn parse_safetensors_header_bytes(
+    header_bytes: &[u8],
+    file_len: u64,
+    path: &Path,
+) -> Result<SafetensorsHeader> {
+    let header_len = header_bytes.len() as u64;
+    let mut budget =
+        SourceDescriptorBudget::new(MAX_SAFETENSORS_HEADER_BYTES, MAX_MANIFEST_EXPANDED_BYTES);
+    let parsed = parse_safetensors_header_reader_source(
+        Cursor::new(header_bytes),
+        header_len,
+        file_len,
+        path,
+        true,
+        &mut budget,
+    )?;
+    parsed_source_to_header(parsed)
+}
+
+/// Parse and strictly validate a `safetensors` binary header directly from an opened file (`S2`).
+///
+/// Streams the JSON header directly from `file` in fixed 64 KiB reads without buffering the
+/// full raw header in memory, rejects duplicate JSON keys and excessive tensor ranks, validates
+/// all tensor `dtype`, `shape`, overflow-safe byte sizes, in-bounds `data_offsets`, and exact
+/// non-overlapping tight coverage of `[0, data_len)`.
+pub fn parse_safetensors_header(file: &mut File, path: &Path) -> Result<SafetensorsHeader> {
+    let mut budget =
+        SourceDescriptorBudget::new(MAX_SAFETENSORS_HEADER_BYTES, MAX_MANIFEST_EXPANDED_BYTES);
+    let parsed = parse_safetensors_header_for_source(file, path, &mut budget)?;
+    parsed_source_to_header(parsed)
+}
+
+fn parsed_source_to_header(parsed: ParsedSourceHeader) -> Result<SafetensorsHeader> {
+    let mut tensors = BTreeMap::new();
+    for desc in parsed.tensors {
+        let mut key = String::new();
+        key.try_reserve_exact(desc.name.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: desc.name.len() as u64,
+                context: "SafetensorsHeader map key".to_string(),
+            })?;
+        key.push_str(&desc.name);
+        tensors.insert(key, desc);
     }
-    if header_len > MAX_SAFETENSORS_HEADER_BYTES {
-        return Err(ShardError::HeaderTooLarge {
-            size: header_len,
-            max: MAX_SAFETENSORS_HEADER_BYTES,
-        });
-    }
-
-    let data_start = 8u64
-        .checked_add(header_len)
-        .ok_or(ShardError::ArithmeticOverflow("safetensors data_start"))?;
-    if data_start > file_len {
-        return Err(ShardError::InvalidSafetensorsHeader(format!(
-            "header extends past EOF: 8 + {header_len} > {file_len}"
-        )));
-    }
-
-    let header_len_usize = usize::try_from(header_len)
-        .map_err(|_| ShardError::ArithmeticOverflow("header_len usize"))?;
-    let mut header_bytes = Vec::new();
-    header_bytes
-        .try_reserve_exact(header_len_usize)
-        .map_err(|_| ShardError::MemoryLimitExceeded {
-            requested_bytes: header_len,
-            context: format!("safetensors header {}", path.display()),
-        })?;
-    header_bytes.resize(header_len_usize, 0);
-    file.read_exact(&mut header_bytes)
-        .map_err(|e| ShardError::io(path, e))?;
-
-    parse_safetensors_header_bytes(&header_bytes, file_len, path)
+    Ok(SafetensorsHeader {
+        header_len: parsed.header_len,
+        data_start: parsed.data_start,
+        file_len: parsed.file_len,
+        metadata: parsed.metadata,
+        tensors,
+    })
 }
 
 /// Spec for a tensor to be written into a deterministic `safetensors` file.

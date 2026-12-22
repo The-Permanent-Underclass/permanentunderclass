@@ -14,20 +14,23 @@ use crate::classify::{
 };
 use crate::config::HfModelConfig;
 use crate::error::{Result, ShardError};
+use crate::json_bounds::{BoundedJsonReader, JsonPolicy};
 use crate::manifest::{
     ExpectedTensor, LayerByteBreakdown, ModelManifest, ShardEntry, SharedTensorsSummary,
-    MANIFEST_JSON_VERSION, MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
+    MANIFEST_JSON_VERSION, MAX_MANIFEST_EXPANDED_BYTES, MAX_MANIFEST_JSON_BYTES, MAX_SHARDS,
 };
 use crate::merkle::{validate_chunk_size, StreamingShardWriter, DEFAULT_CHUNK_SIZE};
 use crate::path_safety::{
     validate_safe_rel_path, BoundedReader, CheckedDir, EntryKind, PrivateStagingDir, StagedFile,
+    MAX_REL_PATH_BYTES,
 };
 use crate::safetensors_io::{
     build_canonical_safetensors_header_refs, check_canonical_safetensors_header_size_refs,
-    copy_exact_range, metadata_entry_expanded_bytes, parse_safetensors_header, TensorDescriptor,
-    TensorDtype, WriteTensorSpecRef, MAP_ENTRY_OVERHEAD_BYTES, MAX_METADATA_ENTRIES,
-    MAX_METADATA_EXPANDED_BYTES, MAX_SAFETENSORS_HEADER_BYTES, MAX_TENSOR_NAME_BYTES,
-    MAX_TENSOR_RANK, MAX_TOTAL_TENSORS, MAX_WEIGHT_MAP_EXPANDED_BYTES,
+    copy_exact_range, deserialize_bounded_string, metadata_entry_expanded_bytes,
+    parse_safetensors_header_for_source, validate_metadata_map_budget, SourceDescriptorBudget,
+    TensorDescriptor, TensorDtype, WriteTensorSpecRef, MAP_ENTRY_OVERHEAD_BYTES,
+    MAX_METADATA_ENTRIES, MAX_METADATA_EXPANDED_BYTES, MAX_SAFETENSORS_HEADER_BYTES,
+    MAX_TENSOR_NAME_BYTES, MAX_TOTAL_TENSORS, MAX_WEIGHT_MAP_EXPANDED_BYTES,
 };
 use crate::verifier::verify_open_shard_files;
 
@@ -38,7 +41,7 @@ pub const MAX_CONFIG_JSON_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_INDEX_JSON_BYTES: u64 = 100_000_000;
 
 /// Maximum cumulative tensor descriptor memory budget across all input `safetensors` files (`INV-7`, `S2`).
-pub const MAX_CUMULATIVE_DESCRIPTOR_BYTES: u64 = MAX_SAFETENSORS_HEADER_BYTES;
+pub const MAX_CUMULATIVE_DESCRIPTOR_BYTES: u64 = MAX_MANIFEST_EXPANDED_BYTES as u64;
 
 /// Fixed streaming buffer for staged shard and index writes (`64 KiB`).
 const STAGE_IO_BUF_BYTES: usize = 64 * 1024;
@@ -70,21 +73,44 @@ impl SplitOptions {
 }
 
 /// Bounded, filename-interned `weight_map` parsed directly from `model.safetensors.index.json`
-/// while enforcing BOTH `MAX_TOTAL_TENSORS` and `MAX_WEIGHT_MAP_EXPANDED_BYTES` BEFORE growing
-/// any map (`INV-7`, `S2`).
+/// while enforcing `MAX_TOTAL_TENSORS`, per-string bounds, and `MAX_WEIGHT_MAP_EXPANDED_BYTES`
+/// using fallible vector growth BEFORE allocating (`INV-7`, `S2`).
 #[derive(Debug)]
 struct InternedWeightMap {
     /// Distinct shard filenames in deterministic first-seen order.
     files: Vec<String>,
-    /// Mapping from tensor name to index in `files`.
-    tensor_to_file: BTreeMap<String, usize>,
+    /// Sorted mapping `(tensor_name, file_idx)` for O(log N) lookup with zero `BTreeMap` overhead.
+    tensor_to_file: Vec<(String, usize)>,
 }
 
 impl InternedWeightMap {
     fn file_for(&self, tensor_name: &str) -> Option<&str> {
         self.tensor_to_file
-            .get(tensor_name)
-            .map(|&idx| self.files[idx].as_str())
+            .binary_search_by(|(name, _)| name.as_str().cmp(tensor_name))
+            .ok()
+            .map(|pos| self.files[self.tensor_to_file[pos].1].as_str())
+    }
+}
+
+struct BoundedWeightMapKey(String);
+
+impl<'de> Deserialize<'de> for BoundedWeightMapKey {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_bounded_string::<D, MAX_TENSOR_NAME_BYTES>(deserializer).map(Self)
+    }
+}
+
+struct BoundedWeightMapVal(String);
+
+impl<'de> Deserialize<'de> for BoundedWeightMapVal {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_bounded_string::<D, MAX_REL_PATH_BYTES>(deserializer).map(Self)
     }
 }
 
@@ -112,23 +138,26 @@ where
         {
             let mut files: Vec<String> = Vec::new();
             let mut file_ids: HashMap<String, usize> = HashMap::new();
-            let mut tensor_to_file: BTreeMap<String, usize> = BTreeMap::new();
+            let mut tensor_to_file: Vec<(String, usize)> = Vec::new();
             let mut expanded_bytes: usize = 0;
 
-            while let Some((k, v)) = map.next_entry::<String, String>()? {
+            while let Some((k_wrap, v_wrap)) =
+                map.next_entry::<BoundedWeightMapKey, BoundedWeightMapVal>()?
+            {
+                let k = k_wrap.0;
+                let v = v_wrap.0;
+
                 if tensor_to_file.len() >= MAX_TOTAL_TENSORS {
                     return Err(de::Error::custom(format!(
                         "weight_map tensor count exceeds maximum allowed {MAX_TOTAL_TENSORS}"
                     )));
                 }
-                if tensor_to_file.contains_key(&k) {
-                    return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
-                }
 
                 let file_idx = if let Some(&idx) = file_ids.get(&v) {
                     idx
                 } else {
-                    let file_cost = MAP_ENTRY_OVERHEAD_BYTES.saturating_add(v.len());
+                    let file_cost =
+                        MAP_ENTRY_OVERHEAD_BYTES.saturating_add(v.len().saturating_mul(2));
                     expanded_bytes = expanded_bytes.saturating_add(file_cost);
                     if expanded_bytes > MAX_WEIGHT_MAP_EXPANDED_BYTES {
                         return Err(de::Error::custom(format!(
@@ -136,7 +165,18 @@ where
                         )));
                     }
                     let idx = files.len();
-                    files.push(v.clone());
+                    if files.len() == files.capacity() {
+                        let add = (files.capacity() / 2).max(8);
+                        files.try_reserve_exact(add).map_err(|_| {
+                            de::Error::custom("memory allocation failed for weight_map files")
+                        })?;
+                    }
+                    let mut v_copy = String::new();
+                    v_copy.try_reserve_exact(v.len()).map_err(|_| {
+                        de::Error::custom("memory allocation failed for weight_map filename")
+                    })?;
+                    v_copy.push_str(&v);
+                    files.push(v_copy);
                     file_ids.insert(v, idx);
                     idx
                 };
@@ -149,7 +189,31 @@ where
                     )));
                 }
 
-                tensor_to_file.insert(k, file_idx);
+                if tensor_to_file.len() == tensor_to_file.capacity() {
+                    let old_cap = tensor_to_file.capacity();
+                    let grow_by = if old_cap == 0 {
+                        16
+                    } else {
+                        (old_cap / 2).max(16)
+                    };
+                    let new_cap = old_cap.saturating_add(grow_by).min(MAX_TOTAL_TENSORS);
+                    tensor_to_file
+                        .try_reserve_exact(new_cap - old_cap)
+                        .map_err(|_| {
+                            de::Error::custom("memory allocation failed for weight_map entries")
+                        })?;
+                }
+                tensor_to_file.push((k, file_idx));
+            }
+
+            tensor_to_file.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for win in tensor_to_file.windows(2) {
+                if win[0].0 == win[1].0 {
+                    return Err(de::Error::custom(format!(
+                        "duplicate JSON key '{}'",
+                        win[0].0
+                    )));
+                }
             }
 
             Ok(InternedWeightMap {
@@ -184,7 +248,8 @@ struct LoadedHfModel {
     config: HfModelConfig,
     config_digest: [u8; 32],
     files: Vec<SourceFileEntry>,
-    tensors: BTreeMap<String, SourceTensorRef>,
+    /// Sorted by `descriptor.name`, deduplicated, stored in a fallible Vec (zero `BTreeMap`).
+    tensors: Vec<SourceTensorRef>,
     metadata: BTreeMap<String, String>,
 }
 
@@ -201,61 +266,6 @@ impl<R: Read> Read for HashingReader<R> {
         }
         Ok(n)
     }
-}
-
-fn account_descriptor_budget(
-    name: &str,
-    desc: &TensorDescriptor,
-    total_tensors: &mut usize,
-    descriptor_budget_bytes: &mut u64,
-    max_descriptor_bytes: u64,
-    context_path: &Path,
-) -> Result<()> {
-    if name.len() > MAX_TENSOR_NAME_BYTES {
-        return Err(ShardError::InvalidSafetensorsHeader(format!(
-            "tensor name length ({} bytes) exceeds maximum allowed {MAX_TENSOR_NAME_BYTES} bytes",
-            name.len()
-        )));
-    }
-    if desc.shape.len() > MAX_TENSOR_RANK {
-        return Err(ShardError::TensorRankTooLarge {
-            tensor: name.to_string(),
-            rank: desc.shape.len(),
-            max: MAX_TENSOR_RANK,
-        });
-    }
-    *total_tensors = total_tensors
-        .checked_add(1)
-        .ok_or(ShardError::ArithmeticOverflow("total tensor count"))?;
-    if *total_tensors > MAX_TOTAL_TENSORS {
-        return Err(ShardError::InvalidSafetensorsHeader(format!(
-            "cumulative tensor count {} exceeds maximum allowed {MAX_TOTAL_TENSORS}",
-            *total_tensors
-        )));
-    }
-    let shape_bytes = (desc.shape.len() as u64)
-        .checked_mul(8)
-        .ok_or(ShardError::ArithmeticOverflow("descriptor shape bytes"))?;
-    let entry_cost = (name.len() as u64)
-        .checked_add(shape_bytes)
-        .and_then(|n| n.checked_add(64))
-        .ok_or(ShardError::ArithmeticOverflow(
-            "cumulative descriptor bytes",
-        ))?;
-    *descriptor_budget_bytes =
-        descriptor_budget_bytes
-            .checked_add(entry_cost)
-            .ok_or(ShardError::ArithmeticOverflow(
-                "cumulative descriptor bytes",
-            ))?;
-    if *descriptor_budget_bytes > max_descriptor_bytes {
-        return Err(ShardError::FileTooLarge {
-            path: context_path.to_path_buf(),
-            size: *descriptor_budget_bytes,
-            max: max_descriptor_bytes,
-        });
-    }
-    Ok(())
 }
 
 fn merge_metadata_budgeted(
@@ -302,7 +312,7 @@ fn load_hf_model_sources(
     // Walk ALL ancestors of input_dir without following any symlink (`INV-7`, `S2`).
     let input_dir = CheckedDir::open_existing(input_dir_path)?;
 
-    // 1. Stream-read, bound, and BLAKE3-hash config.json with fixed 64 KiB buffering (no symlinks).
+    // 1. Stream-read, bound tokens BEFORE serde allocation, and BLAKE3-hash config.json.
     let (config_path, config_file, config_len) = input_dir.open_regular_name("config.json")?;
     if config_len > MAX_CONFIG_JSON_BYTES {
         return Err(ShardError::FileTooLarge {
@@ -313,20 +323,28 @@ fn load_hf_model_sources(
     }
     let mut config_reader = BufReader::with_capacity(
         STAGE_IO_BUF_BYTES,
-        HashingReader {
-            inner: BoundedReader::new(config_file, MAX_CONFIG_JSON_BYTES),
-            hasher: blake3::Hasher::new(),
-        },
+        BoundedJsonReader::new(
+            HashingReader {
+                inner: BoundedReader::new(config_file, MAX_CONFIG_JSON_BYTES),
+                hasher: blake3::Hasher::new(),
+            },
+            JsonPolicy::HfConfig,
+        ),
     );
     let parsed_cfg: std::result::Result<HfModelConfig, serde_json::Error> =
         serde_json::from_reader(&mut config_reader);
-    let mut hashing_cfg = config_reader.into_inner();
+    let mut cfg_json_guard = config_reader.into_inner();
+    let cfg_json_err = cfg_json_guard.take_error();
+    let mut hashing_cfg = cfg_json_guard.into_inner();
     if hashing_cfg.inner.exceeded() {
         return Err(ShardError::FileTooLarge {
             path: config_path,
             size: hashing_cfg.inner.read_bytes(),
             max: MAX_CONFIG_JSON_BYTES,
         });
+    }
+    if let Some(err) = cfg_json_err {
+        return Err(err);
     }
     let config = parsed_cfg.map_err(|e| ShardError::json("config.json", e))?;
     // Drain any trailing bytes (if present) so `config_digest` always covers the full file and
@@ -349,11 +367,11 @@ fn load_hf_model_sources(
 
     // 2. Detect sharded index vs single model.safetensors without following symlinks.
     let mut files: Vec<SourceFileEntry> = Vec::new();
-    let mut tensors: BTreeMap<String, SourceTensorRef> = BTreeMap::new();
+    let mut tensors: Vec<SourceTensorRef> = Vec::new();
     let mut metadata = BTreeMap::new();
     let mut metadata_budget_bytes: u64 = 0;
-    let mut total_tensors: usize = 0;
-    let mut descriptor_budget_bytes: u64 = 0;
+    let mut desc_budget =
+        SourceDescriptorBudget::new(max_descriptor_bytes, MAX_MANIFEST_EXPANDED_BYTES);
 
     match input_dir.exists_no_follow("model.safetensors.index.json")? {
         Some(EntryKind::File) => {
@@ -368,17 +386,25 @@ fn load_hf_model_sources(
             }
             let mut reader = BufReader::with_capacity(
                 STAGE_IO_BUF_BYTES,
-                BoundedReader::new(index_file, MAX_INDEX_JSON_BYTES),
+                BoundedJsonReader::new(
+                    BoundedReader::new(index_file, MAX_INDEX_JSON_BYTES),
+                    JsonPolicy::HfIndex,
+                ),
             );
             let parsed_res: std::result::Result<HfSafetensorsIndex, serde_json::Error> =
                 serde_json::from_reader(&mut reader);
-            let bounded = reader.into_inner();
+            let mut idx_json_guard = reader.into_inner();
+            let idx_json_err = idx_json_guard.take_error();
+            let bounded = idx_json_guard.into_inner();
             if bounded.exceeded() {
                 return Err(ShardError::FileTooLarge {
                     path: index_path,
                     size: bounded.read_bytes(),
                     max: MAX_INDEX_JSON_BYTES,
                 });
+            }
+            if let Some(err) = idx_json_err {
+                return Err(err);
             }
             let index =
                 parsed_res.map_err(|e| ShardError::json("model.safetensors.index.json", e))?;
@@ -388,13 +414,21 @@ fn load_hf_model_sources(
                 ));
             }
 
-            // Validate and open each unique shard file deterministically, enforce cumulative
-            // descriptor budgets across all files, and move parsed descriptors directly into
-            // `tensors` without retaining duplicate header maps or cloning shape vectors (`INV-7`, `S2`).
+            tensors
+                .try_reserve_exact(index.weight_map.tensor_to_file.len())
+                .map_err(|_| ShardError::MemoryLimitExceeded {
+                    requested_bytes: (index.weight_map.tensor_to_file.len() as u64)
+                        .saturating_mul(std::mem::size_of::<SourceTensorRef>() as u64),
+                    context: "sharded source tensor descriptors".to_string(),
+                })?;
+
+            // Validate and open each unique shard file deterministically, stream-parsing headers
+            // under a single cumulative `SourceDescriptorBudget` without buffering raw headers (`INV-7`, `S2`).
             for rel_file in &index.weight_map.files {
                 validate_safe_rel_path(rel_file)?;
                 let (full_path, mut file, _) = input_dir.open_regular_rel(rel_file)?;
-                let header = parse_safetensors_header(&mut file, &full_path)?;
+                let header =
+                    parse_safetensors_header_for_source(&mut file, &full_path, &mut desc_budget)?;
                 merge_metadata_budgeted(
                     &mut metadata,
                     header.metadata,
@@ -405,41 +439,26 @@ fn load_hf_model_sources(
                 let data_start = header.data_start;
                 let idx = files.len();
 
-                for (tensor_name, descriptor) in header.tensors {
-                    if let Some(prev) = tensors.get(&tensor_name) {
-                        return Err(ShardError::DuplicateTensor(format!(
-                            "{tensor_name} (present in both '{}' and '{rel_file}')",
-                            files[prev.file_idx].rel_name
-                        )));
-                    }
-                    account_descriptor_budget(
-                        &tensor_name,
-                        &descriptor,
-                        &mut total_tensors,
-                        &mut descriptor_budget_bytes,
-                        max_descriptor_bytes,
-                        &full_path,
-                    )?;
-                    match index.weight_map.file_for(&tensor_name) {
+                for descriptor in header.tensors {
+                    match index.weight_map.file_for(&descriptor.name) {
                         None => {
                             return Err(ShardError::InvalidSafetensorsHeader(format!(
-                                "tensor '{tensor_name}' in '{rel_file}' is missing from model.safetensors.index.json weight_map"
+                                "tensor '{}' in '{rel_file}' is missing from model.safetensors.index.json weight_map",
+                                descriptor.name
                             )));
                         }
                         Some(mapped_file) if mapped_file != rel_file => {
                             return Err(ShardError::DuplicateTensor(format!(
-                                "{tensor_name} (in '{rel_file}' but weight_map points to '{mapped_file}')"
+                                "{} (in '{rel_file}' but weight_map points to '{mapped_file}')",
+                                descriptor.name
                             )));
                         }
                         Some(_) => {}
                     }
-                    tensors.insert(
-                        tensor_name,
-                        SourceTensorRef {
-                            file_idx: idx,
-                            descriptor,
-                        },
-                    );
+                    tensors.push(SourceTensorRef {
+                        file_idx: idx,
+                        descriptor,
+                    });
                 }
 
                 files.push(SourceFileEntry {
@@ -450,11 +469,26 @@ fn load_hf_model_sources(
                 });
             }
 
+            tensors.sort_unstable_by(|a, b| a.descriptor.name.cmp(&b.descriptor.name));
+            for win in tensors.windows(2) {
+                if win[0].descriptor.name == win[1].descriptor.name {
+                    return Err(ShardError::DuplicateTensor(format!(
+                        "{} (present in both '{}' and '{}')",
+                        win[0].descriptor.name,
+                        files[win[0].file_idx].rel_name,
+                        files[win[1].file_idx].rel_name
+                    )));
+                }
+            }
+
             // Enforce exact 1-to-1 match: every entry in weight_map must exist in its mapped file.
             if tensors.len() != index.weight_map.tensor_to_file.len() {
-                for (tensor_name, &file_idx) in &index.weight_map.tensor_to_file {
-                    if !tensors.contains_key(tensor_name) {
-                        let rel_file = &index.weight_map.files[file_idx];
+                for (tensor_name, file_idx) in &index.weight_map.tensor_to_file {
+                    if tensors
+                        .binary_search_by(|t| t.descriptor.name.as_str().cmp(tensor_name.as_str()))
+                        .is_err()
+                    {
+                        let rel_file = &index.weight_map.files[*file_idx];
                         return Err(ShardError::InvalidSafetensorsHeader(format!(
                             "weight_map tensor '{tensor_name}' not found in '{rel_file}'"
                         )));
@@ -469,7 +503,8 @@ fn load_hf_model_sources(
         }
         None => {
             let (full_path, mut file, _) = input_dir.open_regular_name("model.safetensors")?;
-            let header = parse_safetensors_header(&mut file, &full_path)?;
+            let header =
+                parse_safetensors_header_for_source(&mut file, &full_path, &mut desc_budget)?;
             merge_metadata_budgeted(
                 &mut metadata,
                 header.metadata,
@@ -478,22 +513,18 @@ fn load_hf_model_sources(
                 manifest_path,
             )?;
             let data_start = header.data_start;
-            for (name, descriptor) in header.tensors {
-                account_descriptor_budget(
-                    &name,
-                    &descriptor,
-                    &mut total_tensors,
-                    &mut descriptor_budget_bytes,
-                    max_descriptor_bytes,
-                    &full_path,
-                )?;
-                tensors.insert(
-                    name,
-                    SourceTensorRef {
-                        file_idx: 0,
-                        descriptor,
-                    },
-                );
+            tensors
+                .try_reserve_exact(header.tensors.len())
+                .map_err(|_| ShardError::MemoryLimitExceeded {
+                    requested_bytes: (header.tensors.len() as u64)
+                        .saturating_mul(std::mem::size_of::<SourceTensorRef>() as u64),
+                    context: "single-file source tensor descriptors".to_string(),
+                })?;
+            for descriptor in header.tensors {
+                tensors.push(SourceTensorRef {
+                    file_idx: 0,
+                    descriptor,
+                });
             }
             files.push(SourceFileEntry {
                 rel_name: "model.safetensors".to_string(),
@@ -523,7 +554,8 @@ struct PlannedShard {
     shard_id: String,
     kind: ShardKind,
     layer_range: Option<LayerRange>,
-    tensor_names: Vec<String>,
+    /// Sorted indices into `loaded.tensors` (zero tensor-name cloning during planning).
+    tensor_indices: Vec<usize>,
     expected_total_bytes: u64,
     expected_n_chunks: u32,
 }
@@ -705,10 +737,10 @@ where
 
     // Classify every source tensor and accumulate exact per-layer byte accounting.
     let n_layers = num_layers as usize;
-    let mut embed_tensors = Vec::new();
-    let mut norm_tensors = Vec::new();
-    let mut lm_head_tensors = Vec::new();
-    let mut range_buckets: Vec<Vec<String>> = vec![Vec::new(); options.ranges.len()];
+    let mut embed_tensors: Vec<usize> = Vec::new();
+    let mut norm_tensors: Vec<usize> = Vec::new();
+    let mut lm_head_tensors: Vec<usize> = Vec::new();
+    let mut range_buckets: Vec<Vec<usize>> = vec![Vec::new(); options.ranges.len()];
 
     let mut per_layer_bytes = vec![0u64; n_layers];
     let mut layer_attn_bytes = vec![0u64; n_layers];
@@ -721,20 +753,21 @@ where
 
     let mut first_dtype: Option<TensorDtype> = None;
 
-    for (name, tref) in &loaded.tensors {
+    for (tidx, tref) in loaded.tensors.iter().enumerate() {
+        let name = tref.descriptor.name.as_str();
         if first_dtype.is_none() {
             first_dtype = Some(tref.descriptor.dtype);
         }
         let byte_len = tref.descriptor.byte_len();
         match classify_tensor(name, num_layers)? {
             TensorPlacement::Shared(SharedBoundaryKind::Embed) => {
-                embed_tensors.push(name.clone());
+                embed_tensors.push(tidx);
             }
             TensorPlacement::Shared(SharedBoundaryKind::Norm) => {
-                norm_tensors.push(name.clone());
+                norm_tensors.push(tidx);
             }
             TensorPlacement::Shared(SharedBoundaryKind::LmHead) => {
-                lm_head_tensors.push(name.clone());
+                lm_head_tensors.push(tidx);
             }
             TensorPlacement::Layer { layer_idx, role } => {
                 let idx = layer_idx as usize;
@@ -781,69 +814,128 @@ where
                             "layer {layer_idx} not covered by target ranges"
                         ))
                     })?;
-                range_buckets[range_pos].push(name.clone());
+                range_buckets[range_pos].push(tidx);
             }
         }
     }
 
-    // Reject incomplete models where any declared layer has zero tensors (`INV-2`, `S2`).
-    for (idx, &count) in layer_tensor_counts.iter().enumerate() {
-        if count == 0 {
+    // Reject incomplete models and MoE routing contradictions BEFORE creating `output_dir` (`INV-2`, `S2`).
+    let declared_routed_experts = loaded.config.routed_experts().unwrap_or(0);
+    let declared_top_k = loaded.config.num_experts_per_tok.unwrap_or(0);
+    let declared_first_k_dense = loaded.config.first_k_dense_replace.unwrap_or(0);
+    let mut preflight_observed_moe = false;
+    let mut preflight_max_experts: u32 = 0;
+
+    for idx in 0..n_layers {
+        if layer_tensor_counts[idx] == 0 {
             return Err(ShardError::InvalidConfig(format!(
                 "incomplete source model: layer {idx} contains zero tensors"
             )));
         }
+        if declared_routed_experts > 0 {
+            if let Some(&max_eid) = layer_expert_ids[idx].iter().next_back() {
+                if max_eid >= declared_routed_experts {
+                    return Err(ShardError::InvalidConfig(format!(
+                        "layer {idx} contains routed expert id {max_eid}, which is out of range for num_routed_experts ({declared_routed_experts})"
+                    )));
+                }
+            }
+        }
+        let present = u32::try_from(layer_expert_ids[idx].len())
+            .map_err(|_| ShardError::ArithmeticOverflow("num_routed_experts_present"))?;
+        if present > preflight_max_experts {
+            preflight_max_experts = present;
+        }
+        let layer_is_moe =
+            present > 0 || layer_moe_routed_bytes[idx] > 0 || layer_moe_router_bytes[idx] > 0;
+        if layer_is_moe {
+            preflight_observed_moe = true;
+            if (idx as u32) < declared_first_k_dense {
+                return Err(ShardError::InvalidConfig(format!(
+                    "layer {idx} lies within first_k_dense_replace ({declared_first_k_dense}) dense prefix but contains MoE routed/router tensors"
+                )));
+            }
+        }
+    }
+    let preflight_is_moe = loaded.config.is_moe() || preflight_observed_moe;
+    if declared_top_k > 0 && !preflight_is_moe {
+        return Err(ShardError::InvalidConfig(format!(
+            "num_experts_per_tok ({declared_top_k}) declared on a non-MoE model"
+        )));
+    }
+    if declared_routed_experts > 0 && declared_top_k > declared_routed_experts {
+        return Err(ShardError::InvalidConfig(format!(
+            "num_experts_per_tok ({declared_top_k}) exceeds declared num_routed_experts ({declared_routed_experts})"
+        )));
+    }
+    if declared_routed_experts == 0
+        && declared_top_k > 0
+        && preflight_max_experts > 0
+        && declared_top_k > preflight_max_experts
+    {
+        return Err(ShardError::InvalidConfig(format!(
+            "num_experts_per_tok ({declared_top_k}) exceeds observed routed expert count ({preflight_max_experts})"
+        )));
+    }
+    if preflight_is_moe && declared_first_k_dense == num_layers {
+        return Err(ShardError::InvalidConfig(format!(
+            "first_k_dense_replace ({declared_first_k_dense}) marks all {num_layers} layers dense on an MoE model"
+        )));
     }
 
+    // Preflight per-entry metadata key/value limits matching `ModelManifest::validate` BEFORE
+    // creating `output_dir` so `split` can never publish a manifest rejected on load.
+    validate_metadata_map_budget(
+        &loaded.metadata,
+        max_manifest_bytes.min(MAX_METADATA_EXPANDED_BYTES as u64),
+    )?;
+
     // Build deterministic shard plan (shared boundaries + layer ranges).
+    // Indices are already strictly ascending (since `loaded.tensors` is sorted by name).
     let mut planned = Vec::new();
     if !embed_tensors.is_empty() {
-        embed_tensors.sort();
         planned.push(PlannedShard {
             shard_id: "embed".to_string(),
             kind: ShardKind::Embed,
             layer_range: None,
-            tensor_names: embed_tensors,
+            tensor_indices: embed_tensors,
             expected_total_bytes: 0,
             expected_n_chunks: 0,
         });
     }
     if !norm_tensors.is_empty() {
-        norm_tensors.sort();
         planned.push(PlannedShard {
             shard_id: "norm".to_string(),
             kind: ShardKind::Norm,
             layer_range: None,
-            tensor_names: norm_tensors,
+            tensor_indices: norm_tensors,
             expected_total_bytes: 0,
             expected_n_chunks: 0,
         });
     }
     if !lm_head_tensors.is_empty() {
-        lm_head_tensors.sort();
         planned.push(PlannedShard {
             shard_id: "lm_head".to_string(),
             kind: ShardKind::LmHead,
             layer_range: None,
-            tensor_names: lm_head_tensors,
+            tensor_indices: lm_head_tensors,
             expected_total_bytes: 0,
             expected_n_chunks: 0,
         });
     }
 
-    for (range, mut names) in options.ranges.iter().copied().zip(range_buckets) {
-        if names.is_empty() {
+    for (range, indices) in options.ranges.iter().copied().zip(range_buckets) {
+        if indices.is_empty() {
             return Err(ShardError::InvalidLayerRanges(format!(
                 "layer range [{}, {}) contains zero source tensors",
                 range.start, range.end
             )));
         }
-        names.sort();
         planned.push(PlannedShard {
             shard_id: format!("layers_{:04}_{:04}", range.start, range.end),
             kind: ShardKind::LayerRange,
             layer_range: Some(range),
-            tensor_names: names,
+            tensor_indices: indices,
             expected_total_bytes: 0,
             expected_n_chunks: 0,
         });
@@ -857,18 +949,22 @@ where
     }
 
     // Guarantee exact 1-to-1 assignment of every source tensor (no drops, no duplicates).
-    let mut assigned = BTreeSet::new();
+    let mut assigned = vec![false; loaded.tensors.len()];
+    let mut assigned_count: usize = 0;
     for p in &planned {
-        for name in &p.tensor_names {
-            if !assigned.insert(name.clone()) {
-                return Err(ShardError::DuplicateTensor(name.clone()));
+        for &tidx in &p.tensor_indices {
+            if assigned[tidx] {
+                return Err(ShardError::DuplicateTensor(
+                    loaded.tensors[tidx].descriptor.name.clone(),
+                ));
             }
+            assigned[tidx] = true;
+            assigned_count += 1;
         }
     }
-    if assigned.len() != loaded.tensors.len() {
+    if assigned_count != loaded.tensors.len() {
         return Err(ShardError::ManifestValidation(format!(
-            "internal assignment mismatch: assigned {} tensors vs {} source tensors",
-            assigned.len(),
+            "internal assignment mismatch: assigned {assigned_count} tensors vs {} source tensors",
             loaded.tensors.len()
         )));
     }
@@ -877,26 +973,36 @@ where
     // lengths, total model bytes, and binary V1 representability BEFORE touching output_dir (`INV-2`, `INV-7`).
     let mut planned_total_model_bytes: u64 = 0;
     for plan in &mut planned {
-        let write_refs: Vec<WriteTensorSpecRef<'_>> = plan
-            .tensor_names
-            .iter()
-            .map(|name| {
-                let desc = &loaded.tensors[name].descriptor;
-                WriteTensorSpecRef {
-                    name: desc.name.as_str(),
-                    dtype: desc.dtype,
-                    shape: desc.shape.as_slice(),
-                    byte_len: desc.byte_len(),
-                }
-            })
-            .collect();
-        let (header_bytes, data_bytes) = build_canonical_safetensors_header_refs(
+        let mut write_refs: Vec<WriteTensorSpecRef<'_>> = Vec::new();
+        write_refs
+            .try_reserve_exact(plan.tensor_indices.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (plan.tensor_indices.len() as u64)
+                    .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
+                context: "planned shard header spec refs".to_string(),
+            })?;
+        for &tidx in &plan.tensor_indices {
+            let desc = &loaded.tensors[tidx].descriptor;
+            write_refs.push(WriteTensorSpecRef {
+                name: desc.name.as_str(),
+                dtype: desc.dtype,
+                shape: desc.shape.as_slice(),
+                byte_len: desc.byte_len(),
+            });
+        }
+        let header_len = check_canonical_safetensors_header_size_refs(
             &write_refs,
             &BTreeMap::new(),
             MAX_SAFETENSORS_HEADER_BYTES,
         )?;
+        let mut data_bytes: u64 = 0;
+        for r in &write_refs {
+            data_bytes = data_bytes
+                .checked_add(r.byte_len)
+                .ok_or(ShardError::ArithmeticOverflow("planned shard data_bytes"))?;
+        }
         let total_bytes = 8u64
-            .checked_add(header_bytes.len() as u64)
+            .checked_add(header_len)
             .and_then(|v| v.checked_add(data_bytes))
             .ok_or(ShardError::ArithmeticOverflow("planned shard total_bytes"))?;
         let n_chunks_u64 = total_bytes.div_ceil(u64::from(options.chunk_size));
@@ -943,16 +1049,22 @@ where
     // `source_metadata`) fits within `MAX_SAFETENSORS_HEADER_BYTES` using zero-allocation
     // counting BEFORE creating `output_dir` or staging any files (`INV-2`, `INV-7`).
     {
-        let all_refs: Vec<WriteTensorSpecRef<'_>> = loaded
-            .tensors
-            .values()
-            .map(|tref| WriteTensorSpecRef {
+        let mut all_refs: Vec<WriteTensorSpecRef<'_>> = Vec::new();
+        all_refs
+            .try_reserve_exact(loaded.tensors.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (loaded.tensors.len() as u64)
+                    .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
+                context: "merged reassembled header preflight refs".to_string(),
+            })?;
+        for tref in &loaded.tensors {
+            all_refs.push(WriteTensorSpecRef {
                 name: tref.descriptor.name.as_str(),
                 dtype: tref.descriptor.dtype,
                 shape: tref.descriptor.shape.as_slice(),
                 byte_len: tref.descriptor.byte_len(),
-            })
-            .collect();
+            });
+        }
         check_canonical_safetensors_header_size_refs(
             &all_refs,
             &loaded.metadata,
@@ -1003,9 +1115,16 @@ where
         validate_safe_rel_path(&rel_path)?;
         validate_safe_rel_path(&chunks_idx_rel)?;
 
-        let mut expected_tensors = Vec::with_capacity(plan.tensor_names.len());
-        for name in &plan.tensor_names {
-            let desc = &loaded.tensors[name].descriptor;
+        let mut expected_tensors: Vec<ExpectedTensor> = Vec::new();
+        expected_tensors
+            .try_reserve_exact(plan.tensor_indices.len())
+            .map_err(|_| ShardError::MemoryLimitExceeded {
+                requested_bytes: (plan.tensor_indices.len() as u64)
+                    .saturating_mul(std::mem::size_of::<ExpectedTensor>() as u64),
+                context: "shard expected_tensors".to_string(),
+            })?;
+        for &tidx in &plan.tensor_indices {
+            let desc = &loaded.tensors[tidx].descriptor;
             let byte_len = desc.byte_len();
             expected_tensors.push(ExpectedTensor {
                 name: desc.name.clone(),
@@ -1023,15 +1142,22 @@ where
         }
 
         let (header_bytes, _) = {
-            let write_refs: Vec<WriteTensorSpecRef<'_>> = expected_tensors
-                .iter()
-                .map(|t| WriteTensorSpecRef {
+            let mut write_refs: Vec<WriteTensorSpecRef<'_>> = Vec::new();
+            write_refs
+                .try_reserve_exact(expected_tensors.len())
+                .map_err(|_| ShardError::MemoryLimitExceeded {
+                    requested_bytes: (expected_tensors.len() as u64)
+                        .saturating_mul(std::mem::size_of::<WriteTensorSpecRef<'_>>() as u64),
+                    context: "shard write spec refs".to_string(),
+                })?;
+            for t in &expected_tensors {
+                write_refs.push(WriteTensorSpecRef {
                     name: t.name.as_str(),
                     dtype: t.dtype,
                     shape: t.shape.as_slice(),
                     byte_len: t.byte_len,
-                })
-                .collect();
+                });
+            }
             build_canonical_safetensors_header_refs(
                 &write_refs,
                 &BTreeMap::new(),
@@ -1062,8 +1188,8 @@ where
                     .unwrap_or_else(|| ShardError::io(&shard_staged.path, e)));
             }
 
-            for name in &plan.tensor_names {
-                let tref = &loaded.tensors[name];
+            for &tidx in &plan.tensor_indices {
+                let tref = &loaded.tensors[tidx];
                 let src_entry = &mut loaded.files[tref.file_idx];
                 let abs_offset = src_entry
                     .data_start
