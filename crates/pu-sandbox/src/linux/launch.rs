@@ -3,7 +3,7 @@ use super::{
     filesystem::{pin, Landlock, Scratch, ShardMount},
     filter, sys,
 };
-use crate::{GpuPolicy, IsolationStatus, SandboxConfig};
+use crate::{GpuPolicy, IsolationStatus, SandboxConfig, SandboxError};
 use std::{
     ffi::{CStr, CString},
     fs::File,
@@ -46,6 +46,32 @@ impl Launch {
 pub(super) enum Program {
     Worker,
     CudaProbe,
+}
+
+impl Program {
+    fn script(self) -> &'static str {
+        match self {
+            Self::Worker => "worker.py",
+            Self::CudaProbe => "probe.py",
+        }
+    }
+
+    // A visible GPU alone is not a usable runtime. Reject incomplete local
+    // packages before creating a scratch directory, cgroup or child process.
+    pub(super) fn check_cuda_runtime(self, cfg: &SandboxConfig) -> Result<(), SandboxError> {
+        if cfg.gpu_policy == GpuPolicy::Disabled {
+            return Ok(());
+        }
+        let runtime = cfg.python.as_ref().ok_or(SandboxError::InvalidPolicy)?;
+        let entry = runtime.worker_package.join(self.script());
+        if !pin(&entry)
+            .and_then(|file| file.metadata())
+            .is_ok_and(|m| m.is_file())
+        {
+            return Err(SandboxError::GpuUnavailable);
+        }
+        Ok(())
+    }
 }
 
 fn address_space(cfg: &SandboxConfig, memory_max: Option<u64>) -> io::Result<u64> {
@@ -116,12 +142,11 @@ fn spawn_with_rules(
     if let Some(rt) = &cfg.python {
         // Ignore environment, user site, .pth hooks and cwd; never write pyc.
         args.push(c"-IBS".to_owned());
-        let script = match program {
-            Program::Worker => "worker.py",
-            Program::CudaProbe => "probe.py",
-        };
         args.push(CString::new(
-            rt.worker_package.join(script).as_os_str().as_bytes(),
+            rt.worker_package
+                .join(program.script())
+                .as_os_str()
+                .as_bytes(),
         )?);
         args.push(CString::new(rt.site_packages.as_os_str().as_bytes())?);
     }

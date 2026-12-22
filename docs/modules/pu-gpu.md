@@ -74,12 +74,18 @@ CPU runs steps 1 and 6 only. CUDA must pass all six.
 2. **Pin the card.** `cuda:7` means `/dev/nvidia7`, not the eighth device returned by CUDA. `gpu_uuid` matches `Device Minor` to `GPU UUID` in `/proc/driver/nvidia/gpus/*/information`. Rust requires an unambiguous full UUID, normalizes its hex digits to lowercase and rechecks `expected_gpu_uuid` at each launch. The inventory and UUID are not readiness fields.
 3. **Restrict visibility.** The launcher sets `CUDA_VISIBLE_DEVICES` to that single `GPU-…` UUID. The selected card is now logical **`cuda:0`** inside each sandbox. `Execution.initialize()` requires CUDA availability, a valid ordinal, exactly one visible device and the matching UUID. An empty mask, ordinal list or shortened UUID is not enough.
 4. **Set limits before loading weights.** `vram_fraction(limit, total)` requires integer `64 MiB <= limit <= total < 2⁶⁴`. PyTorch receives `set_per_process_memory_fraction(limit / total, device=idx)`. For 2 GiB on an 8 GiB card, each worker gets `0.25`. Two workers can therefore charge up to 4 GiB together. Leave headroom for other users, driver contexts and libraries. This is an allocator limit, not a reservation of free VRAM or a hardware partition.
-5. **Run a real kernel first.** CUDA only: `Supervisor::spawn_cuda_probe` starts `probe.py` with the same interpreter, sandbox, mask, dtype and cap, no stage paths and only opcode `1` (`Hello`). It multiplies two 16 × 16 matrices of ones, requires a CUDA result with every element equal to `16`, then synchronizes device 0. Rust requires the correct reply **and** successful exit within the probe limits. It reaps the probe before starting A or B. Even exit `0` without a valid reply fails.
+5. **Run a real kernel first.** Each CUDA launch checks that its entry point (`probe.py` or `worker.py`) is a regular file reached without symlinks. Missing or invalid entry points return `GpuUnavailable` before scratch creation. `Supervisor::spawn_cuda_probe` starts `probe.py` with the same interpreter, sandbox, mask, dtype and cap, no stage paths and only opcode `1` (`Hello`). It multiplies two 16 × 16 matrices of ones, requires a CUDA result with every element equal to `16`, then synchronizes device 0. Rust requires the correct reply **and** successful exit within the probe limits. It reaps the probe before starting A or B. Even exit `0` without a valid reply fails.
 6. **Load and compare.** Both workers repeat runtime initialization. `LoadStage` checks the first 16 bytes of BLAKE3 over the exact `stage.json` before building `DecoderStage`. Rust requires both workers to agree with the plan, each other and, on CUDA, the probe. Only then does it print one JSON readiness line. `SplitModel` checks the reported class before loading client weights.
 
 `arith_class_id` describes the arithmetic, not the physical card. CPU uses `cpu-<dtype>`. CUDA concatenates compute capability major and minor: 8.9 with BF16 gives `cuda-sm89-bf16`; 10.0 gives `cuda-sm100-bf16`. Rust checks canonical codes `10`–`999`. The readiness line also contains `pids`, `shared`, `width`, `layers`, `heads`, `hidden_size`, `vocab`, `tied` and `eps`.
 
 **The `Hello` body stays 16 bytes.** For the probe let `C` be the literal bytes `pu-cuda-probe-v1`; for a stage let `C` be its 16-byte commitment. The legacy `cpu-fp32` stage echoes `C`. Every other acknowledgement is `BLAKE3(C || ASCII(arith_class_id))[0:16]`, with no separator. A CPU echo cannot satisfy a CUDA request. This is a local consistency check, not proof of honest computation.
+
+### Packaging a CPU span
+
+An adapter that stages the supervisor launcher must include `execution.rs` alongside `mod.rs`, `plan.rs` and `session.rs`. Both the client boundary and the donor import `model.py`, so both private Python packages need `execution.py`. Pass the validated policy to `worker.serve(root, execution)` explicitly. A CPU-only adapter must reject unsupported policies rather than retry with defaults.
+
+If a span reserves a separate `Worker` per layer, use `meta.stage_id` to select the same layer for `admit_cut` and `dispatch`. Check its session, generation, anchor and budget **before** reading tensor bytes. The outer span does not own those cursors. A local readiness string does not replace a donor's pinned verifier class.
 
 ### What changes precision and what does not
 
@@ -307,6 +313,8 @@ Paths are relative to the repository root. **New** marks files added by Issue #2
 | [python/pu_worker/tests/precision.py](../../python/pu_worker/tests/precision.py) **New** | `MeasuredSplit`, HF reference, paired evidence and calibration corpus. |
 | [python/pu_worker/tests/precision_pins.json](../../python/pu_worker/tests/precision_pins.json) **New** | Three frozen CPU class-pair limits and entry hashes. |
 | [python/pu_worker/tests/test_gpu_and_dtype.py](../../python/pu_worker/tests/test_gpu_and_dtype.py) **New** | Split parity, exact replay, probe, routing, memory and hardware-gated CUDA tests. |
+| [python/pu_worker/tests/test_gpu_evidence.py](../../python/pu_worker/tests/test_gpu_evidence.py) **New** | Trace staged FP32 picks against independent scores. Require `ExpertRoutingMismatch` for one wrong ID and `NonFinite` for NaN/Inf in real hidden or logit data. Check the direct worker's duplex fd 0 for zero reply bytes on invalid headers. |
+| [python/pu_worker/tests/test_gpu_lifecycle.py](../../python/pu_worker/tests/test_gpu_lifecycle.py) **New** | Check both sandboxed workers on Free and the survivor on abort using a [test-only entry point](../../python/pu_worker/tests/allocator_worker.py). |
 | [python/pu_worker/tests/test_redteam_issue_26.py](../../python/pu_worker/tests/test_redteam_issue_26.py) **New** | Permanent parser, environment, wire, poison, cleanup and evidence regressions. |
 
 ### Run the tests
@@ -321,17 +329,18 @@ python3 check.py
 git diff --check
 ```
 
-To run the GitHub Issue #27 tests after building the binaries, use the original `issue_26` regression filenames:
+To run the GitHub Issue #27 tests in isolation, include the original `issue_26` regression filenames. The [session fixture](../../python/pu_worker/tests/conftest.py) builds both CLIs in the selected Cargo target directory. Building `--example precision` alone does not produce either CLI.
 
 ```sh
 cargo test -p pu-sandbox --test gpu_portability --test redteam_issue_26
 pytest -q -rs python/pu_worker/tests/test_redteam_issue_26.py
 pytest -q -rs python/pu_worker/tests/test_gpu_and_dtype.py
+pytest -q -rs python/pu_worker/tests/test_gpu_evidence.py python/pu_worker/tests/test_gpu_lifecycle.py
 ```
 
 The Rust emulator selects the Linux audit ID for the compilation target (`x86_64`, `aarch64` or `riscv64`). The device-spoof matrix supplies synthetic NVIDIA metadata, so it needs no changes to host devices. Only `NotFound` permits an optional node to be omitted. A regular file or a permission error fails admission. The live syscall test installs the native filter in a child; it does not run CUDA. Use the [delegated shell](#delegate-the-memory-controller) for the separate ignored cgroup test and real GPU runs.
 
-When `torch.cuda.is_available()` is false, four Python cases skip with `requires an NVIDIA CUDA device`. On a configured host they run BF16 and FP16 two-process splits against a CUDA FP32 reference, check both masks and cgroup cleanup, measure a 12,288-position decode peak against preflight, and check allocator recovery after warm-up, free and cancellation. A 257 MiB allocation must fail under the 256 MiB allocator cap.
+When `torch.cuda.is_available()` is false, six Python cases skip with `requires an NVIDIA CUDA device`. The BF16 and FP16 split tests compare against a CUDA FP32 reference and check both masks and cgroup cleanup. Two direct FP16 worker tests measure a 12,288-position decode peak and allocator recovery under a 256 MiB cap. The two additional sandboxed BF16 and FP16 tests check a 512 MiB cap in each worker. After warm-up, each worker must return to its own `memory_allocated()` baseline before acknowledging Free. Killing A then requires B to pass the same checks on the supervisor's abort path. A CPU case exercises the same receipts and teardown without measuring CUDA.
 
 ### Reproduce the precision pins
 
@@ -342,7 +351,7 @@ precision fit    PRIMARY REFERENCE COUNT
 precision verify PRIMARY REFERENCE COUNT PIN_JSON
 ```
 
-The bridge reads `1`–`128` pairs of PU01 `ForwardResp` frames from stdin, split first then reference, under a shared 4 MiB quota. Only this offline fixture adds dense FP32 logits to the FP32 pre-normalization boundary. `fit` emits a JSON pin. `verify` reconstructs it, checks its hash against the class pair and fails on mismatch. Trailing or truncated evidence is invalid.
+The bridge reads `1`–`128` pairs of PU01 `ForwardResp` frames from stdin, split first then reference, under a shared 4 MiB quota. Only this offline fixture adds dense FP32 logits and, for routing checks, `int32` expert IDs to the FP32 pre-normalization boundary. `fit` emits a JSON pin. `verify` reconstructs it, checks its hash against the class pair and fails on mismatch. Trailing or truncated evidence is invalid.
 
 1. Build the local Llama with seed `1729`, cut `2`. CPU `torch.randint` with seed `2601` draws four 14-token sequences. Each provides a six-token prefill and eight steps feeding known tokens: **36 pairs** against HF recomputing each full prefix.
 2. Fit `CalibEntryV1` with margin `1.5`. Split and HF use kernel ABI IDs `1` and `2` respectively. CUDA uses `Custom(0x8000 | sm)` and deterministic flag `1` for the split kernel. The entry hash binds both classes and five limits: absolute error, relative L2, cosine loss, minimum same-rank top-32 overlap and relative error of the projected hidden-state sketch.

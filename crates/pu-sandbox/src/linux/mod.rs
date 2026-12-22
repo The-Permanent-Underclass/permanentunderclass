@@ -84,6 +84,7 @@ impl Supervisor {
         check_devices: impl FnOnce(GpuPolicy) -> Result<()>,
     ) -> Result<SandboxedWorker> {
         config.validate_with_devices(check_devices)?;
+        program.check_cuda_runtime(&config)?;
         let identity = gpu_uuid(config.gpu_policy)?;
         if config.expected_gpu_uuid.is_some() && config.expected_gpu_uuid != identity {
             return Err(SandboxError::GpuUnavailable);

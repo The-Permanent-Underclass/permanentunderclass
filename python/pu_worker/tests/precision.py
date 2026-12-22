@@ -18,16 +18,23 @@ class MeasuredSplit(SplitModel):
         return reply
 
 
-def evidence(position, hidden, logits):
-    # Add dense local logits to a ForwardResp for offline verification only.
+def evidence(position, hidden, logits, *, expert_ids=None):
+    # Add local logits and optional discrete picks for offline verification only.
     # The stage IPC itself still rejects all optional tensors.
     assert hidden.shape[:2] == logits.shape[:2] and hidden.size(0) == 1
     assert hidden.dtype == logits.dtype == torch.float32
     assert torch.isfinite(hidden).all() and torch.isfinite(logits).all()
     meta = w.Meta(b'pu-precision-v01', 1, 0, 1, position, 2**64 - 1)
     positions = torch.arange(position, position + hidden.size(1), dtype=torch.int32)[None]
-    tensors = [(2, hidden), (3, positions), (2, logits)]
-    body = (meta.encode() + b'\x08' + bytes(32)
+    tensors = [(2, hidden), (3, positions)]
+    flags = 0x08  # dense logits
+    if expert_ids is not None:
+        assert expert_ids.dtype == torch.int32 and expert_ids.ndim == 3
+        assert expert_ids.shape[:2] == hidden.shape[:2] and 1 <= expert_ids.size(2) <= 32
+        flags |= 0x01
+        tensors.append((3, expert_ids))
+    tensors.append((2, logits))
+    body = (meta.encode() + bytes([flags]) + bytes(32)
             + b''.join(w.descriptor(tag, t.shape) for tag, t in tensors)
             + b''.join(t.numpy().tobytes() for _, t in tensors))
     return w.HEADER.pack(b'PU01', 1, w.RESPONSE, len(body)) + body

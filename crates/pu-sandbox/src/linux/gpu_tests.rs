@@ -126,6 +126,50 @@ fn native_gpu_worker_rejected_before_launch_even_with_valid_devices() {
 }
 
 #[test]
+fn cuda_entrypoints_require_regular_files_even_with_a_present_card() {
+    use super::launch::Program;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = SandboxConfig::new(
+        std::env::current_exe().unwrap(),
+        root.path().join("scratch"),
+    );
+    cfg.gpu_policy = GPU;
+    cfg.python = Some(PythonRuntime {
+        worker_package: tempfile::tempdir_in(root.path()).unwrap().keep(),
+        site_packages: tempfile::tempdir_in(root.path()).unwrap().keep(),
+    });
+    let package = &cfg.python.as_ref().unwrap().worker_package;
+    for (program, name) in [
+        (Program::CudaProbe, "probe.py"),
+        (Program::Worker, "worker.py"),
+    ] {
+        let entry = package.join(name);
+        let supervisor = Supervisor::default();
+        let reject = || {
+            assert_eq!(
+                program.check_cuda_runtime(&cfg),
+                Err(SandboxError::GpuUnavailable)
+            );
+            let result = supervisor.start(cfg.clone(), program, |_| Ok(()));
+            assert!(matches!(result, Err(SandboxError::GpuUnavailable)));
+            assert!(!cfg.scratch_dir.exists());
+            assert_eq!(supervisor.active_reservations(), 0);
+            assert!(supervisor.logger.events().is_empty());
+        };
+        reject();
+        symlink(&cfg.worker_bin, &entry).unwrap();
+        reject();
+        fs::remove_file(&entry).unwrap();
+        fs::create_dir(&entry).unwrap();
+        reject();
+        fs::remove_dir(&entry).unwrap();
+        fs::write(&entry, []).unwrap();
+        program.check_cuda_runtime(&cfg).unwrap();
+    }
+}
+
+#[test]
 fn pre_ioctl_landlock_abis_never_enable_gpu_syscalls() {
     let instructions = |abi, policy| {
         build_seccomp_policy(100, 101, abi, true, policy)
