@@ -4,7 +4,7 @@ use super::{assignment, bounded, copy_boundary, now_ms, Dispute, Expected, Fault
 use crate::{
     client::Local,
     pilot::{Measurement, Trial},
-    verify::{self, Policy},
+    verify::{self, CheckError, Policy},
     worker, ClientError, Snapshot, StagePool,
 };
 use pu_net::{FrameLimits, StreamRole, TorDialer};
@@ -17,6 +17,15 @@ fn perturbed(input: &Cut) -> Cut {
     let mut cut = copy_boundary(input);
     cut.hidden_states.data[3] ^= 0x80;
     cut
+}
+
+impl From<CheckError> for Fault {
+    fn from(error: CheckError) -> Self {
+        match error {
+            CheckError::InvalidEvidence(peer) => Self::Peer(peer),
+            CheckError::Local => Self::Local(ClientError::Runtime),
+        }
+    }
 }
 
 pub(crate) struct Audit {
@@ -160,8 +169,7 @@ impl Audit {
                                     // before the production gate can abort this row.
                                     if let Some(probe) = self
                                         .policy
-                                        .probe(stage, &left, &right, fault.as_ref())
-                                        .map_err(|_| ClientError::Runtime)?
+                                        .probe(stage, &left, &right, fault.as_ref())?
                                     {
                                         self.measurement
                                             .observe(probe)
@@ -173,11 +181,7 @@ impl Audit {
                                     left.cut = &modified;
                                 }
                             }
-                            if !self
-                                .policy
-                                .accepts(stage, &left, &right)
-                                .map_err(|_| ClientError::Runtime)?
-                            {
+                            if !self.policy.accepts(stage, &left, &right)? {
                                 return Err(Fault::Dispute(Box::new(Dispute {
                                     layer: id,
                                     position: pos,

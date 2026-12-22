@@ -32,17 +32,18 @@ struct RoutePlan {
 #[serde(deny_unknown_fields)]
 struct Stage {
     primary: PeerDescriptor,
-    #[serde(default)]
+    // Never infer a live verification assignment from the replacement list.
+    #[serde(alias = "verifier")]
+    checker: PeerDescriptor,
     standbys: Vec<PeerDescriptor>,
-    checker: Option<PeerDescriptor>,
 }
 
 impl RoutePlan {
     // Reject non-onion input before starting even the local interpreter.
     fn check_addresses(&self) -> Fallible<()> {
         for stage in &self.stages {
-            for peer in std::iter::once(&stage.primary)
-                .chain(&stage.checker)
+            for peer in [&stage.primary, &stage.checker]
+                .into_iter()
                 .chain(&stage.standbys)
             {
                 peer.onion.parse::<OnionV3Addr>()?;
@@ -91,21 +92,14 @@ impl RoutePlan {
                 }
                 Ok(donor)
             };
-            let primary = pin(s.primary)?;
-            let mut standbys = s
-                .standbys
-                .into_iter()
-                .map(pin)
-                .collect::<Fallible<Vec<_>>>()?;
-            let verifier = match s.checker {
-                Some(c) => pin(c)?,
-                None => standbys.pop().ok_or("checker")?,
-            };
+            if s.standbys.is_empty() {
+                return Err(ClientError::StandbysExhausted.into());
+            }
             pools.push(StagePool {
                 layers: r.start.try_into()?..r.end.try_into()?,
-                primary,
-                verifier,
-                standbys,
+                primary: pin(s.primary)?,
+                verifier: pin(s.checker)?,
+                standbys: s.standbys.into_iter().map(pin).collect::<Fallible<_>>()?,
             });
             start = r.end;
         }

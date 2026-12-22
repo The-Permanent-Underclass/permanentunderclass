@@ -250,7 +250,8 @@ pub(super) fn write(
         "requested_trials":args.trials,"control_aborts":aborted,"complete":aborted == 0,
         "roles":{
             "active":["primary-0","primary-1","primary-2"], "stage_ranges":STAGES,
-            "standby":"backup-1", "checkers":["shadow-0","shadow-1","shadow-2"]
+            "standby":"backup-1", "standbys":["backup-0","backup-1","backup-2"],
+            "checkers":["shadow-0","shadow-1","shadow-2"]
         },
         "manifest_blake3":digest(&manifest)?,"model_seed":1729,"tokens_per_trial":TOKENS,
         "greedy_match_rate":rate(matches as u64, samples.iter().map(|s| s.tokens.len() as u64).sum()),

@@ -1,19 +1,34 @@
 use crate::{model::Model, random, Fallible, Mode};
-#[cfg(test)]
 use pu_net::PeerId;
 use pu_proto::{Cut, DType, SessionMeta};
 #[cfg(test)]
 use pu_verify::ArithmeticClass;
 use pu_verify::{
     CalibEntryV1, CalibTableV1, ExactVerifier, JlSketch, SpotCheckPolicy, StepEvidence,
-    ToleranceVerifier, VerifyVerdict,
+    ToleranceVerifier, VerifyError, VerifyVerdict,
 };
 use serde::Serialize;
 
+// Only a calculation on one authenticated response can identify a bad peer.
+// Pairwise disagreement still needs adjudication; policy errors stay local.
+#[cfg_attr(test, derive(Debug))]
+pub enum CheckError {
+    InvalidEvidence(PeerId),
+    Local,
+}
+type Check<T> = Result<T, CheckError>;
+
+impl From<VerifyError> for CheckError {
+    fn from(_: VerifyError) -> Self {
+        Self::Local
+    }
+}
+
 // The network boundary is already FP32. JL input is the actual unquantized
 // tensor, never a reconstruction from a block codec.
-fn sketch(meta: SessionMeta, cut: &Cut) -> Fallible<JlSketch> {
-    let values: Vec<_> = cut
+fn sketch(evidence: &StepEvidence) -> Check<JlSketch> {
+    let meta = evidence.meta;
+    let values: Vec<_> = evidence.cut
         .hidden_states
         .data
         .as_chunks::<4>()
@@ -22,12 +37,19 @@ fn sketch(meta: SessionMeta, cut: &Cut) -> Fallible<JlSketch> {
         .copied()
         .map(f32::from_le_bytes)
         .collect();
-    Ok(JlSketch::project(
+    JlSketch::project(
         &meta.session_nonce,
         meta.seq_pos.into(),
         meta.stage_id,
         &values,
-    )?)
+    )
+    .map_err(|err| match err {
+        // Even finite FP32 inputs can overflow a projected coordinate.
+        VerifyError::NonFinite | VerifyError::InvalidTensor => {
+            CheckError::InvalidEvidence(evidence.peer)
+        }
+        _ => CheckError::Local,
+    })
 }
 
 pub fn valid(model: &Model, cut: &Cut, meta: SessionMeta) -> bool {
@@ -102,11 +124,11 @@ impl Policy {
     }
     // Every checker maintains its own cache, even on unselected positions.
     // The selection secret never leaves this client.
-    pub fn accepts(&self, stage: u16, a: &StepEvidence, b: &StepEvidence) -> Fallible<bool> {
+    pub fn accepts(&self, stage: u16, a: &StepEvidence, b: &StepEvidence) -> Check<bool> {
         // Sampling controls only the floating-point comparison. Both peers
         // already sent discrete routing evidence; never ignore a disagreement.
         if a.peer == b.peer || a.meta != b.meta || a.arith_class != b.arith_class {
-            return Err("assignment".into());
+            return Err(CheckError::Local);
         }
         if a.cut.moe_expert_ids != b.cut.moe_expert_ids
             || a.cut.kv_anchor != b.cut.kv_anchor
@@ -122,9 +144,9 @@ impl Policy {
         }
         self.compare(a, b)
     }
-    pub fn compare(&self, a: &StepEvidence, b: &StepEvidence) -> Fallible<bool> {
+    pub fn compare(&self, a: &StepEvidence, b: &StepEvidence) -> Check<bool> {
         if a.peer == b.peer {
-            return Err("independence".into());
+            return Err(CheckError::Local);
         }
         if self.spot.is_none() {
             return Ok(ExactVerifier::verify(a, b)? == VerifyVerdict::Match);
@@ -132,8 +154,8 @@ impl Policy {
         let entry = CalibEntryV1::conservative(a.arith_class, b.arith_class)?;
         let mut table = CalibTableV1::default();
         table.insert(entry)?;
-        let left = sketch(a.meta, a.cut)?;
-        let right = sketch(b.meta, b.cut)?;
+        let left = sketch(a)?;
+        let right = sketch(b)?;
         let a = StepEvidence {
             sketch: Some(&left),
             eps_tol_id: entry.eps_tol_id,
@@ -154,7 +176,7 @@ impl Policy {
         a: &StepEvidence,
         b: &StepEvidence,
         fault: Option<&Cut>,
-    ) -> Fallible<Option<Probe>> {
+    ) -> Check<Option<Probe>> {
         if !self
             .experiment
             .select_step(&self.secret, a.meta.seq_pos.into(), stage)
@@ -170,10 +192,11 @@ impl Policy {
         a: &StepEvidence,
         b: &StepEvidence,
         fault: Option<&Cut>,
-    ) -> Fallible<Probe> {
+    ) -> Check<Probe> {
         let clean_alarm = !self.compare(a, b)?;
         let detection = match fault {
-            Some(cut) => Some(!self.compare(&StepEvidence { cut, ..*a }, b)?),
+            // A synthetic probe must never be evidence against a real peer.
+            Some(cut) => Some(!self.compare(&StepEvidence { cut, ..*a }, b).map_err(|_| CheckError::Local)?),
             None => None,
         };
         Ok(Probe {

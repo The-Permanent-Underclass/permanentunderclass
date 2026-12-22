@@ -44,6 +44,28 @@ fn exact_and_calibrated_checks_reject_finite_mutation_and_shared_identity() {
     }
 }
 #[test]
+fn selected_projection_failure_identifies_only_the_sender() {
+    use route::Fault;
+    let spot = verify::Policy::new(Mode::Spot, 1., 1).unwrap();
+    let exact = verify::Policy::new(Mode::Exact, 1., 1).unwrap();
+    let normal = model::row(&1f32.to_le_bytes().repeat(64), 0, 64);
+    let extreme = model::row(&f32::MAX.to_le_bytes().repeat(64), 0, 64);
+    let good = verify::evidence([1; 32], class(), meta(), &normal);
+    let bad = verify::evidence([2; 32], class(), meta(), &extreme);
+    for (left, right) in [(bad, good), (good, bad)] {
+        assert!(!exact.accepts(0, &left, &right).unwrap());
+        let error = spot.accepts(0, &left, &right).unwrap_err();
+        assert!(matches!(Fault::from(error), Fault::Peer(id) if id == bad.peer));
+    }
+    // Neither a bad assignment nor a missing calibration justifies a ban.
+    let mut incompatible = bad;
+    incompatible.arith_class.kernel_abi_version += 1;
+    for result in [spot.accepts(0, &good, &good), spot.compare(&good, &incompatible)] {
+        assert!(matches!(Fault::from(result.unwrap_err()), Fault::Local(_)));
+    }
+}
+
+#[test]
 fn exact_expert_ids_and_wide_cut_even_under_spot_policy() {
     let routed = || {
         let mut cut = model::row(&[0; 4 * 4096], 0, 4096);

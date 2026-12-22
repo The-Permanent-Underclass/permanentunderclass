@@ -66,11 +66,8 @@ impl<'a> Fleet<'a> {
             serial: 0,
         };
         let mut pending = vec![];
-        for span in STAGES
-            .into_iter()
-            .chain(STAGES)
-            .chain([STAGES[TARGET as usize]])
-        {
+        // Three disjoint groups in stage order: primary, checker, replacement.
+        for span in STAGES.into_iter().chain(STAGES).chain(STAGES) {
             pending.push(fleet.spawn(span)?);
         }
         for (process, path) in pending {
@@ -92,11 +89,7 @@ impl<'a> Fleet<'a> {
             if attempt == 2 {
                 break;
             }
-            let span = if i == 2 * STAGES.len() {
-                TARGET as usize
-            } else {
-                i % STAGES.len()
-            };
+            let span = i % STAGES.len();
             let (process, path) = self.spawn(STAGES[span])?;
             self.hosts[i] = Self::ready(process, &path)?;
             sleep(Duration::from_secs(10));
@@ -202,12 +195,11 @@ impl<'a> Fleet<'a> {
     fn plan(&self, path: &Path) -> Fallible<()> {
         let mut stages = vec![];
         for i in 0..STAGES.len() {
-            let backups = if i == TARGET as usize {
-                vec![&self.hosts.last().ok_or("backup")?.descriptor]
-            } else {
-                vec![]
-            };
-            stages.push(json!({"primary":self.hosts[i].descriptor,"checker":self.hosts[i+STAGES.len()].descriptor,"standbys":backups}));
+            stages.push(json!({
+                "primary": self.hosts[i].descriptor,
+                "checker": self.hosts[i + STAGES.len()].descriptor,
+                "standbys": [self.hosts[i + 2 * STAGES.len()].descriptor]
+            }));
         }
         fs::write(path, serde_json::to_vec(&json!({"stages":stages}))?)?;
         Ok(())
@@ -305,7 +297,7 @@ impl<'a> Fleet<'a> {
                 // Prove that the named standby really joined the replacement
                 // route; track the recovered workers through teardown too.
                 for (i, host) in self.hosts.iter().enumerate() {
-                    if i != target {
+                    if (i < 2 * STAGES.len() && i != target) || i == 2 * STAGES.len() + target {
                         pids.push(host.worker()?);
                     }
                 }

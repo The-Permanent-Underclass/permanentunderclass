@@ -1,0 +1,167 @@
+//! Pinned test peers forward to real sandboxed donors. Only the last layer
+//! of the fourth generated row changes. No fault hooks in the node binary.
+use super::{clean, client, proxy};
+use pu_net::{
+    CTorBackend, FrameLimits, GuardPolicy, IsolationCred, NodeIdentity, OnionV3Addr, StreamRole,
+    TorBackend, TorConfig, TorDialer, TorListener,
+};
+use pu_proto::{Cut, Frame, SessionMeta, TensorCut};
+use pu_verify::{JlSketch, VerifyError};
+use serde_json::{json, Value};
+use std::{fs, path::Path, sync::Arc, thread};
+
+const FAULT_POS: u32 = 6; // three prompt rows and three committed tokens
+
+fn overflow(meta: SessionMeta, original: &Cut) -> Cut {
+    // Align nine finite entries on the first JL coordinate. This overflows
+    // after normalization for every session nonce, not just a lucky draw.
+    let project = |row: &[f32]| {
+        JlSketch::project(&meta.session_nonce, meta.seq_pos.into(), meta.stage_id, row)
+    };
+    let mut row = vec![0.; original.hidden_states.data.len() / 4];
+    for i in 0..9 {
+        let mut basis = vec![0.; row.len()];
+        basis[i] = 1.;
+        row[i] = f32::MAX.copysign(project(&basis).unwrap().0[0]);
+    }
+    assert!(row.iter().all(|x| x.is_finite()));
+    assert!(matches!(project(&row), Err(VerifyError::NonFinite)));
+    let tensor = |t: &TensorCut, data| TensorCut { dtype: t.dtype, shape: t.shape.clone(), data };
+    Cut {
+        hidden_states: tensor(&original.hidden_states, row.into_iter().flat_map(f32::to_le_bytes).collect()),
+        position_ids: tensor(&original.position_ids, original.position_ids.data.clone()),
+        kv_anchor: original.kv_anchor,
+        moe_expert_ids: None,
+        moe_router_weights: None,
+        draft_mask: None,
+        logits_out: None,
+    }
+}
+
+pub struct Peers {
+    faulty: TorListener,
+    standby: TorListener,
+    dialer: TorDialer,
+    client: [u8; 32],
+}
+
+impl Peers {
+    pub fn register(proxy: &mut proxy::Proxy, client: &NodeIdentity) -> Arc<Self> {
+        let (socks, control) = proxy.endpoints();
+        let config = TorConfig::new(socks, control, GuardPolicy::PolicyA).unwrap();
+        let backend = Arc::new(CTorBackend::new(config, &[0; 32]));
+        let mut publish = || {
+            let id = NodeIdentity::generate().unwrap();
+            let address = id.onion_addr(443).unwrap();
+            thread::scope(|scope| {
+                let service = scope.spawn(|| backend.listen(id, 443).unwrap());
+                proxy.register(address);
+                service.join().unwrap()
+            })
+        };
+        Arc::new(Self {
+            faulty: publish(),
+            standby: publish(),
+            dialer: TorDialer::new(backend, client.clone()),
+            client: client.public_key(),
+        })
+    }
+
+    fn serve(&self, root: &Path, donor: &Value, checker: bool, generation: u32) -> SessionMeta {
+        let listener = if generation == 0 { &self.faulty } else { &self.standby };
+        let mut link = listener.accept(&self.client, FrameLimits::default()).unwrap();
+        let reserve = link.read_frame().unwrap();
+        let Frame::ReserveKv { meta, max_tokens } = *reserve else { panic!("missing reserve") };
+        assert_eq!(meta.generation, generation);
+        assert_eq!(meta.seq_pos, 0);
+        if generation == 1 {
+            // The replacement's very first reserve must follow durable rotation.
+            // Its blocked echo keeps the writer quiescent while we copy the log.
+            let copy = root.join("before-replay");
+            fs::copy(root.join("commit"), &copy).unwrap();
+            let journal = pu_client::CommitJournal::recover(&copy).unwrap();
+            let state = journal.snapshot();
+            assert_eq!(state.generation, 1);
+            assert_eq!(state.attempt_id, meta.attempt_id);
+            assert_eq!(state.generated_tokens().len(), 3);
+            assert_eq!(state.banned_peers, [self.faulty.address().peer_id()]);
+        }
+        let address: OnionV3Addr = donor["onion"].as_str().unwrap().parse().unwrap();
+        let role = if checker { StreamRole::Audit } else { StreamRole::Activation };
+        let cred = IsolationCred::new(meta.session_nonce, role, 1).unwrap();
+        let mut worker = self.dialer.dial_peer(&address, &address.ed25519_pubkey(), &cred, FrameLimits::default()).unwrap();
+        worker.write_frame(&reserve).unwrap();
+        drop(reserve);
+        link.write_frame(&worker.read_frame().unwrap()).unwrap();
+        let end = donor["stage_range"]["end"].as_u64().unwrap() as u16;
+        let rows = if generation == 0 { FAULT_POS + 1 } else { max_tokens };
+        for pos in 0..rows {
+            let request = link.read_frame().unwrap();
+            assert!(matches!((&*request, checker), (Frame::VerifyReq { .. }, true) | (Frame::ForwardReq { .. }, false)));
+            assert_eq!(request.session_meta().unwrap().seq_pos, pos);
+            worker.write_frame(&request).unwrap();
+            drop(request);
+            for layer in meta.stage_id..end {
+                let reply = worker.read_frame().unwrap();
+                if generation == 0 && pos == FAULT_POS && layer + 1 == end {
+                    let changed = match &*reply {
+                        Frame::ForwardResp { meta, cut } => Frame::ForwardResp { meta: *meta, cut: overflow(*meta, cut) },
+                        Frame::VerifyResp { meta, cut } => Frame::VerifyResp { meta: *meta, cut: overflow(*meta, cut) },
+                        _ => panic!("missing response"),
+                    };
+                    link.write_frame(&changed).unwrap();
+                } else {
+                    link.write_frame(&reply).unwrap();
+                }
+            }
+        }
+        let cancel = link.read_frame().unwrap();
+        assert!(matches!(*cancel, Frame::Cancel { meta } if meta.seq_pos == rows));
+        worker.write_frame(&cancel).unwrap();
+        meta
+    }
+
+    pub fn exercise(self: Arc<Self>, root: &Path, port: u16, plan: &Value, expected: &[u32]) {
+        let stage = &plan["stages"][1];
+        let descriptor = |listener: &TorListener| {
+            let mut d = stage["primary"].clone();
+            d["onion"] = json!(listener.address().to_string());
+            d["ed25519_pubkey"] = json!(hex::encode(listener.address().ed25519_pubkey()));
+            d
+        };
+        let faulty = descriptor(&self.faulty);
+        let spare = descriptor(&self.standby);
+        let healthy = &stage["checker"];
+        for checker in [false, true] {
+            let mut route = plan.clone();
+            route["stages"][1] = if checker {
+                json!({"primary":healthy,"verifier":faulty,"standbys":[spare]})
+            } else {
+                json!({"primary":faulty,"verifier":healthy,"standbys":[spare]})
+            };
+            fs::write(root.join("route.json"), route.to_string()).unwrap();
+            let peers = self.clone();
+            let backing = stage.clone();
+            let dir = root.to_owned();
+            let service = thread::spawn(move || {
+                let failed = peers.serve(&dir, &backing["primary"], checker, 0);
+                let replacement = peers.serve(&dir, &backing["standbys"][0], checker, 1);
+                assert_ne!(failed.attempt_id, replacement.attempt_id);
+                assert_ne!(failed.session_nonce, replacement.session_nonce);
+            });
+            let result = client(root, port).args(["--acknowledge-tier0-warning", "--verify-mode", "spot", "--spot-prob", "1"]).output().unwrap();
+            clean(&result.stderr);
+            assert!(result.status.success(), "projection recovery: checker={checker}");
+            service.join().unwrap();
+            let delivered: Vec<u32> = String::from_utf8(result.stdout).unwrap().lines().map(|id| id.parse().unwrap()).collect();
+            assert_eq!(delivered, expected);
+            let path = root.join("commit");
+            let journal = pu_client::CommitJournal::recover(&path).unwrap();
+            assert_eq!(journal.snapshot().generated_tokens(), expected);
+            assert_eq!(journal.snapshot().generation, 1);
+            assert_eq!(journal.snapshot().banned_peers, [self.faulty.address().peer_id()]);
+            drop(journal);
+            fs::remove_file(path).unwrap();
+        }
+    }
+}

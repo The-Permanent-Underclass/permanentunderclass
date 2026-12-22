@@ -67,6 +67,7 @@ fn live_tor_public_pilot() {
     assert!(r["tokens_per_trial"].as_u64().unwrap() >= 8);
     assert_eq!(r["roles"]["active"].as_array().unwrap().len(), 3);
     assert_eq!(r["roles"]["standby"], "backup-1");
+    assert_eq!(r["roles"]["standbys"], serde_json::json!(["backup-0", "backup-1", "backup-2"]));
     assert_eq!(r["roles"]["checkers"][1], "shadow-1");
     for suite in ["control", "hard_crash", "silent_outage", "corruption"] {
         let cell = &r[suite];

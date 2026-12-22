@@ -2,6 +2,8 @@
 // Only this test target links the loopback relay. Production has no way to
 // construct a pu-net stream except through CTorBackend.
 include!(concat!(env!("OUT_DIR"), "/test_proxy.rs"));
+#[path = "support/projection.rs"]
+mod projection;
 use pu_net::NodeIdentity;
 use rustix::process::{kill_process, set_child_subreaper, waitpid, Pid, Signal, WaitOptions};
 use serde_json::{json, Value};
@@ -18,7 +20,7 @@ use std::{
 const NODE: &str = env!("CARGO_BIN_EXE_pu-node");
 const PROMPT: &str = "17,83,152";
 const KEY: &str = "KEY_CANARY_829291";
-const DONORS: [&str; 5] = ["CANARY0", "CANARY1", "CANARY2", "CANARY3", "CANARY4"];
+const DONORS: [&str; 6] = ["CANARY0", "CANARY1", "CANARY2", "CANARY3", "CANARY4", "CANARY5"];
 
 // Printable synthetic seeds, distinct from the filename canary. NodeIdentity
 // still creates and loads the real 0600 Ed25519 keys used for mutual TLS.
@@ -539,7 +541,7 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
     assert!(bad.stdout.is_empty());
     bytes[0] ^= 1;
     fs::write(file, &bytes).unwrap();
-    for (i, span) in ["0-1", "1-4", "1-4", "0-1", "1-4"].into_iter().enumerate() {
+    for (i, span) in ["0-1", "1-4", "1-4", "0-1", "1-4", "0-1"].into_iter().enumerate() {
         let key = DONORS[i];
         let (id, child) = spawn(key, span);
         let path = format!("{key}.json");
@@ -565,9 +567,19 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         descriptors.push(descriptor);
     }
     let d = descriptors;
-    let plan = json!({"stages":[{"primary":d[0],"checker":d[3]},{"primary":d[1],"checker":d[4],"standbys":[d[2]]}]});
+    let plan = json!({"stages":[
+        {"primary":d[0],"checker":d[3],"standbys":[d[5]]},
+        {"primary":d[1],"checker":d[4],"standbys":[d[2]]}
+    ]});
     let trap = proxy::local();
     trap.set_nonblocking(true).unwrap();
+    let mut incomplete = vec![
+        json!({"primary":d[1],"standbys":[d[2]]}),
+        json!({"primary":d[1],"standbys":[d[2],d[4]]}),
+        json!({"primary":d[1],"checker":d[4],"standbys":[]}),
+        json!({"primary":d[1],"checker":d[4],"verifier":d[2],"standbys":[d[2]]}),
+        json!({"primary":d[1],"verifier":d[2],"standbys":[d[2]]}),
+    ];
     for (field, bad) in [
         ("onion", json!("127.0.0.1:1")),
         ("onion", json!("CANARY.example:443")),
@@ -575,8 +587,13 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         ("arith_class_id", json!("00".repeat(32))),
         ("model_digest", json!("00".repeat(32))),
     ] {
+        let mut stage = plan["stages"][1].clone();
+        stage["standbys"][0][field] = bad;
+        incomplete.push(stage);
+    }
+    for stage in incomplete {
         let mut invalid = plan.clone();
-        invalid["stages"][1]["standbys"][0][field] = bad;
+        invalid["stages"][1] = stage;
         fs::write(root.join("route.json"), invalid.to_string()).unwrap();
         let mut cmd = client(root, trap.local_addr().unwrap().port());
         cmd.arg("--acknowledge-tier0-warning");
@@ -632,8 +649,14 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
             std::io::ErrorKind::WouldBlock
         );
     }
+    let probes = projection::Peers::register(&mut proxy, &identity);
     proxy.run();
-    for trial in ["control", "corruption", "silent-outage", "hard-crash"] {
+    for trial in ["control", "corruption"] {
+        measured(root, port, &reference, &mut hosts.0, trial);
+    }
+    probes.exercise(root, port, &plan, &expected);
+    fs::write(root.join("route.json"), plan.to_string()).unwrap();
+    for trial in ["silent-outage", "hard-crash"] {
         measured(root, port, &reference, &mut hosts.0, trial);
     }
     let output = client(root, port)
@@ -671,7 +694,12 @@ fn full_stack_s1_s5_s6_s10_and_journal_catchup() {
         // Every responsive session, including dispute replay and the
         // checker's live stream when its primary is stopped or killed.
         // Stage 0 advances on each attempt and on upstream dispute replay.
-        let accepted = [8, 2, 4, 8, 7][index];
+        // Each projection trial adds two attempts, one session each on the
+        // excluded peer and replacement, and no third-party dispute.
+        let accepted = [12, 4, 6, 12, 11, 0][index];
+        if index == 5 {
+            assert!(events.is_empty(), "unused standby received traffic");
+        }
         for event in &events[..accepted] {
             assert_eq!(
                 event,
