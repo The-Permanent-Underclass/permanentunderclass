@@ -1,0 +1,31 @@
+[package]
+name = "pu-node"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
+ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+getrandom = "0.4"
+hex = "0.4"
+pu-client = { path = "../pu-client" }
+pu-net = { path = "../pu-net" }
+pu-proto = { path = "../pu-proto" }
+pu-sandbox = { path = "../pu-sandbox" }
+pu-shards = { path = "../pu-shards" }
+pu-verify = { path = "../pu-verify" }
+rustix = { version = "1", features = ["process", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+signal-hook = "0.4"
+tempfile = "3"
+
+[dev-dependencies]
+data-encoding = "2"
+libc = "0.2"
+safetensors = "0.6"
+seccompiler = "0.5"
