@@ -694,8 +694,10 @@ class TestCycle4AggregatorAttacks(unittest.TestCase):
         first = select_audit_order(spec, prepared, nonce=nonce)
         self.assertEqual(len(first), 3)
         self.assertEqual(set(first), {"a", "b", "c"})
-        # Nonce changes rank; bad nonce types/lengths rejected.
-        self.assertNotEqual(first, select_audit_order(spec, prepared, nonce=bytes(reversed(range(32)))))
+        # Nonce changes rank across distinct secret nonces; bad nonce types/lengths rejected.
+        orders = {select_audit_order(spec, prepared, nonce=bytes([i] * 32)) for i in range(16)}
+        self.assertGreater(len(orders), 1)
+        self.assertEqual(first, select_audit_order(spec, prepared, nonce=nonce))
         for bad_nonce in (b"", b"\x00" * 31, b"\x00" * 33, bytearray(32), 32):
             with self.subTest(nonce=bad_nonce), self.assertRaises(ValidationError):
                 select_audit_order(spec, prepared, nonce=bad_nonce)
