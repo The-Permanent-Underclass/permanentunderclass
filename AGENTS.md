@@ -1,39 +1,50 @@
-# Notes for Coding Agents
+# Guidelines for AI Coding Agents
 
-Instructions for AI coding agents contributing to Permanent Underclass.
+Read this before modifying any file in `The-Permanent-Underclass/permanentunderclass`.
 
-## Read first
+## 1. Read First (Keep Context Tight)
 
-1. [INVARIANTS.md](INVARIANTS.md) — non-negotiable architectural rules (`INV-1`–`INV-8`).
-2. [ARCHITECTURE.md](ARCHITECTURE.md) — Rust control/transport plane vs. Python/ML worker plane.
-3. [ROADMAP.md](ROADMAP.md) — active milestones (`M0`–`M4`) and pass criteria.
-4. [docs/PROTOCOL.md](docs/PROTOCOL.md) or [docs/TRAINING.md](docs/TRAINING.md) — depending on your task.
+1. [docs/CODEBASE_MAP.md](docs/CODEBASE_MAP.md) — where every Rust crate and Python package lives and how to test it.
+2. [INVARIANTS.md](INVARIANTS.md) — the 8 non-negotiable architectural rules (`INV-1`–`INV-8`).
+3. [ARCHITECTURE.md](ARCHITECTURE.md) — Rust control plane vs. Python ML worker plane.
+4. Only read deep files in [docs/agent-docs/](docs/agent-docs/README.md) for the **specific crate** your issue touches.
 
-## Engineering rules
+## 2. Hard Scope & Anti-Slop Rules
 
-- **Build real systems, not toy substitutes.** Do not replace real tensor serialization, BLAKE3 hashing, Tor circuits, or PyTorch training loops with toy integer scripts or markdown essays.
-- **No hedging or research-paper framing.** Write concrete code, wire schemas, and falsifiable tests. If something is unimplemented, use a focused `TODO(<issue>)` rather than a multi-paragraph disclaimer.
-- **Respect the 8 invariants.** Specifically:
-  - Never add clearnet fallback paths to production transport (`INV-3`, `S1`). Loopback/LAN harnesses belong strictly behind test/dev gates.
-  - Never conflate Tier 0 (network-anonymous) with Tier 1 (confidential compute), and never silently downgrade Tier 1 (`INV-4`, `S8`).
-  - Never accept arbitrary code upload or pickle deserialization in donor workers (`INV-7`, `S10`).
-  - Never weaken a negative security test (`S1`–`S10`) to make CI pass.
-- **Keep docs synchronized.** If you add a module, binary, or command, update the relevant section of `README.md` or `ARCHITECTURE.md` and keep links valid.
-- **Don't duplicate facts across files.** Link back to `INVARIANTS.md`, `docs/PROTOCOL.md`, or `docs/TRAINING.md` instead of copying tables.
+- **Stay strictly inside your issue's scope.** Do not refactor unrelated modules, reformat untouched files, or invent new abstractions/frameworks that weren't asked for.
+- **Keep PRs small and reviewable.** Aim for `<500` lines changed. If a task looks bigger, stop and propose splitting it into smaller issues.
+- **Write plain, idiomatic code and prose.** No invented internal jargon, no multi-paragraph disclaimers, and **never** put theoretical spreadsheet estimates or unbuilt features into `README.md` or `site/`.
+- **Build real systems, not toy stand-ins.** Never mock out BLAKE3 verification, tensor serialization, Tor routing, or PyTorch execution to fake a passing test.
+- **Normal test names.** Add focused unit/integration/regression tests under standard names (`test_<topic>.py`, `tests/<topic>.rs`). Keep tests concise and maintainable; fix genuinely broken tests instead of working around them.
 
-## Verification before finishing
+## 3. Non-Negotiable Invariants
+
+- **No clearnet fallback (`INV-3`, `S1`):** Production transport is Tor v3 `.onion` only. Loopback test harnesses stay strictly inside test code.
+- **Honest privacy tiers (`INV-4`, `S8`):** Never blur Tier 0 (anonymous Tor transport; donors see activations) with Tier 1 (confidential compute). Tier 1 must fail closed locally when unavailable.
+- **Isolated workers (`INV-7`, `S10`):** Donor workers never touch the network, never write outside confined scratch, and never run arbitrary uploaded code or `pickle`.
+- **Never weaken security gates (`S1`–`S10`)** just to make CI green.
+
+## 4. Required Verification Before Opening a PR
+
+Run the checks for everything you touched and paste the **real command output** into the PR description:
 
 ```sh
-python check.py
+python3 check.py
 git diff --check
 ```
 
-When Rust crates (`Cargo.toml`) and Python packages (`pyproject.toml`) are present, also run `cargo test` and `pytest` for all affected targets. Every PR must include at least one negative/failure test proving the rejection path works.
+- If you touched Rust (`crates/`):
+  ```sh
+  cargo clippy --workspace -- -D warnings
+  cargo test -p <affected-crate>
+  ```
+- If you touched Python (`python/` or `tests/`):
+  ```sh
+  python3 -m pytest <affected-test-paths>
+  ```
+- If you touched `site/concepts/welcome/`:
+  ```sh
+  python3 site/concepts/publish.py
+  ```
 
-## Writing style
-
-- Short, direct, declarative sentences.
-- State exact byte sizes, latency numbers, dtypes, and error codes rather than vague adjectives.
-- No filler openers ("It is worth noting", "Importantly", "Ultimately").
-
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Codebase Map](docs/CODEBASE_MAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

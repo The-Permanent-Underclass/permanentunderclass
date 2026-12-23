@@ -533,7 +533,7 @@ Pass `outer` in `RoundSpec.outer_optimizer_config` and call `agg.open_round(spec
 | [python/pu_diloco/tests/test_redteam_issue_28.py](../../python/pu_diloco/tests/test_redteam_issue_28.py) | FP16/INT8 min-quorum exact/−1 across all caps, partial reveal pre-copy reject, runner stops before worker work, invalid caps reject |
 | [python/pu_diloco/tests/test_redteam_issue_28_caps.py](../../python/pu_diloco/tests/test_redteam_issue_28_caps.py) | Each cap alone (local/pinned/hard-wire) exact fits and −1 refuses with `_active is None`; terminal pre-copy partial rejection; malformed outer caps reject |
 | [python/pu_diloco/tests/test_diloco.py](../../python/pu_diloco/tests/test_diloco.py) | Existing suite updated for explicit quorum budgets + new fixed-wire admission/retention regressions (old negative controls retained) |
-| [docs/modules/planner-contracts.md](planner-contracts.md) | This document |
+| [docs/agent-docs/planner-contracts.md](planner-contracts.md) | This document |
 
 ### Exact test commands
 

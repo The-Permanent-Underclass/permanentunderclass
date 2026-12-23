@@ -1,22 +1,21 @@
 ---
 name: Engineering task
-about: Implement a module, protocol component, or benchmark for M0–M4
-title: "[M0] "
+about: Well-scoped feature, refactor, benchmark, or fix
+title: "[M2] "
 labels: help wanted
 ---
 
-## Scope & milestone
+## Goal
 
-- **Milestone:** `M0` / `M1` / `M2` / `M3` / `M4`
-- **Subsystem:** transport / protocol / shards / inference / training / sandbox
-- **Spec references:** link relevant sections of `INVARIANTS.md`, `ARCHITECTURE.md`, `docs/PROTOCOL.md`, or `docs/TRAINING.md`.
+Plain-English summary of what this task builds or improves.
 
-## Interface contract
+## Where to Look
 
-Inputs, outputs, wire/IPC types, and error/rejection behavior.
+- **Files / crates:** (list exact files from `docs/CODEBASE_MAP.md`)
+- **Invariants to keep:** (relevant `INV-1`–`INV-8` or `S1`–`S10`)
 
-## Acceptance criteria
+## Acceptance Criteria
 
-- [ ] Concrete runnable test passing on real artifacts (no toy stand-ins)
-- [ ] Negative / failure test covering the relevant `S1`–`S10` invariant
-- [ ] Clean build and `python check.py` green
+- [ ] Concrete behavior implemented cleanly and concisely
+- [ ] Automated happy-path and failure-path tests passing locally
+- [ ] `python3 check.py` and affected `cargo test` / `pytest` targets pass

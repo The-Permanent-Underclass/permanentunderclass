@@ -16,10 +16,12 @@ import xml.etree.ElementTree as ET
 SHARD = 'rt_filesystem_landlock_world_writable_shard'
 LIVE_TEST = 'live_tor_public_pilot'
 CUDA_CASES = {
-    'test_cuda_split_precision_and_exact_replay[bf16]',
-    'test_cuda_split_precision_and_exact_replay[fp16]',
-    'test_cuda_long_prefix_peak_within_preflight',
-    'test_cuda_real_allocator_and_kv_release',
+    ('python.pu_worker.tests.test_gpu_and_dtype', 'test_cuda_split_precision_and_exact_replay[bf16]'),
+    ('python.pu_worker.tests.test_gpu_and_dtype', 'test_cuda_split_precision_and_exact_replay[fp16]'),
+    ('python.pu_worker.tests.test_gpu_and_dtype', 'test_cuda_long_prefix_peak_within_preflight'),
+    ('python.pu_worker.tests.test_gpu_and_dtype', 'test_cuda_real_allocator_and_kv_release'),
+    ('python.pu_worker.tests.test_gpu_lifecycle', 'test_sandboxed_cuda_allocator_on_free_and_abort[bf16]'),
+    ('python.pu_worker.tests.test_gpu_lifecycle', 'test_sandboxed_cuda_allocator_on_free_and_abort[fp16]'),
 }
 SUITES = {
     'root': ('tests', {'test_llama_70b_gqa_full_context'}),
@@ -50,8 +52,7 @@ def check_pytest(report, required, *, cuda_available=None):
         if skip is None:
             passed.add(name)
             continue
-        require(case.get('classname') == 'python.pu_worker.tests.test_gpu_and_dtype'
-                and name in CUDA_CASES and skip.get('type') == 'pytest.skip'
+        require((case.get('classname'), name) in CUDA_CASES and skip.get('type') == 'pytest.skip'
                 and skip.get('message') == 'requires an NVIDIA CUDA device', 'unexpected pytest skip')
         if cuda_available is None:
             import torch

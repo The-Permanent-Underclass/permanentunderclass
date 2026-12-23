@@ -1,42 +1,35 @@
-# Contributing
+# Contributing to Permanent Underclass
 
-Permanent Underclass is an open-source systems and ML engineering project. We optimize for fast, concrete, verified code over process overhead.
+Welcome! Whether you are a human engineer or pairing with an AI coding agent, we want your first PR to be straightforward, fast to review, and genuinely useful.
 
-## Start in 5 minutes
+## Start in 5 Minutes
 
-1. Read [INVARIANTS.md](INVARIANTS.md) (2 minutes) and [ARCHITECTURE.md](ARCHITECTURE.md) (3 minutes).
-2. Run the repo checks locally:
+1. **Orient yourself:** Read [docs/CODEBASE_MAP.md](docs/CODEBASE_MAP.md) (2 minutes) and [INVARIANTS.md](INVARIANTS.md) (2 minutes).
+2. **Run the local check:**
    ```sh
-   python check.py
+   python3 check.py
    ```
-3. Browse open [help wanted issues](https://github.com/ethan03805/permanentunderclass-network/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) filtered by milestone (`M0`, `M1`, `M2`, `M3`).
-4. Comment on an unassigned issue with your plan (2–3 lines) and open a PR once your code and tests pass.
+   On Linux with Rust + PyTorch installed, you can also run `./scripts/dev.sh rust` and `./scripts/dev.sh python`.
+3. **Pick an unassigned issue:** Browse [`good first issue`](https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
+4. **Comment before coding:** Drop a 2–3 line note on the issue saying you're taking it so contributors don't duplicate work.
+5. **Open a focused PR:** Keep your diff small, include tests (happy path + failure path), and paste real test output in the PR description.
 
-## Tech stack & module boundaries
+## What Makes a PR Easy to Merge
 
-- **Control, networking, framing, shard store, supervision:** Rust (`pu-proto`, `pu-net`, `pu-shards`, `pu-route`, `pu-node`).
-- **ML inference & distributed training workers:** Python / PyTorch + `safetensors` (with optional `llama.cpp` / `candle` inference backends later).
-- **Repo verification:** `python check.py` (offline link/doc checks + test runner; expands to `cargo test` and `pytest` as `M0` crates and packages land).
+- **One issue, one small scope:** Target under **500 changed lines** per PR unless the issue explicitly agrees on a larger design. Split big features into small, reviewable steps.
+- **Real verification, no mocks of core behavior:** Test real `safetensors`, BLAKE3 digests, PyTorch tensors, or Tor sockets — never stub away the math or security boundary just to get a green check.
+- **Happy path + failure path:** Include at least one negative test proving bad inputs, broken invariants, or peer failures are rejected cleanly. Name tests normally (`test_<feature>.py`, `tests/<feature>.rs`).
+- **Plain English everywhere:** Keep code comments, commit messages, PR summaries, and docs simple and direct. Never claim unbuilt features or theoretical spreadsheet numbers as measured results.
+- **Respect the 8 invariants:** Never add clearnet fallback paths (`INV-3`), never silently downgrade Tier 1 privacy (`INV-4`), and never execute untrusted code or pickle payloads inside donor workers (`INV-7`).
 
-Keep the transport/control plane and ML worker plane cleanly separated across the local IPC boundary (`INV-7`).
+## Using an AI Coding Agent?
 
-## What makes a strong PR
+AI-assisted PRs are welcome **if you review and understand every line you submit**. Point your agent to [AGENTS.md](AGENTS.md) (or [CLAUDE.md](CLAUDE.md)) before it starts coding. Unreviewed multi-thousand-line AI dumps or speculative rewrites will be closed to protect maintainer review bandwidth.
 
-- **One concrete scope:** Implement a clear module, protocol message, test harness, or bug fix linked to an issue (`Refs #<id>` or `Closes #<id>`).
-- **Negative tests included:** Don't only test the happy path. Include the failure/rejection case (e.g., malformed frame, flipped shard bit, killed worker, poisoned gradient) mapped to `S1`–`S10` in [SECURITY.md](SECURITY.md) where applicable.
-- **Real artifacts, not toy stand-ins:** Test tensor paths on real `safetensors` / PyTorch tensors (small real configs are fine in CI; never mock away the actual serialization, hashing, or tensor math).
-- **Zero invariant regressions:** Never add clearnet fallbacks to production transport paths, never silently downgrade Tier 1 to Tier 0, and never allow arbitrary code execution in donor workers.
-- **Clean diff:** Run `python check.py` and `git diff --check` before pushing.
+## Architecture & Breaking Changes
 
-## Changing invariants or wire protocols
+- Routine bug fixes, tests, benchmarks, and scoped feature issues merge after CI passes and maintainer review.
+- Changes to `INV-1`–`INV-8` or wire/IPC formats require opening a `decision` issue first and adding a short entry to [docs/ADR.md](docs/ADR.md).
+- **Security or privacy vulnerabilities:** Do **not** open a public issue. Follow [SECURITY.md](SECURITY.md).
 
-- Routine implementation PRs inside existing interfaces merge after CI passes and one maintainer review.
-- Breaking changes to `INV-1`–`INV-8` or stable wire protocols require opening a `decision` issue and adding an entry to [docs/ADR.md](docs/ADR.md) describing the tradeoff and migration/rollback path.
-
-## Issue workflow
-
-- **Available:** Open issue with `help wanted`, unassigned.
-- **Claimed:** Comment your approach; maintainer assigns you. If you step away for more than a week, drop a brief handoff note so someone else can pick it up.
-- **Security findings:** Never open public issues for vulnerabilities; follow [SECURITY.md](SECURITY.md).
-
-[Invariants](INVARIANTS.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Agent Notes](AGENTS.md)
+[Codebase Map](docs/CODEBASE_MAP.md) · [Invariants](INVARIANTS.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Agent Guidelines](AGENTS.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
