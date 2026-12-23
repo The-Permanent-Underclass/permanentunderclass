@@ -12,9 +12,11 @@ if __name__ == '__main__':
     sys.path.extend((str(Path(__file__).parent), sys.argv[1]))
     import wire as w
     from model import DecoderStage
+    from execution import Execution, parse_execution
 else:
     from . import wire as w
     from .model import DecoderStage
+    from .execution import Execution, parse_execution
 
 from blake3 import blake3
 import torch
@@ -25,13 +27,41 @@ def reject(code):
 
 
 class Worker:
-    def __init__(self, root):
+    def __init__(self, root, execution=Execution()):
         self.root = root
+        self.execution = execution
+        self.arith_class_id = execution.initialize()
         self.stage = None
         self.session = None
         self.retired = {}
 
+    def admit_cut(self, kind, meta, anchor, batch, length, width):
+        stage = self.stage
+        return (kind == w.REQUEST and stage is not None and meta.stage_id == stage.id
+                and self.session == (meta.nonce, meta.attempt_id, meta.generation)
+                and meta.deadline_ms > w.now_ms() and meta.seq_pos == stage.pos
+                and anchor == stage.anchor and stage.fits_forward(batch, length, width)
+                and batch * stage.heads * length * (stage.pos + length) <= w.MAX_SCORES)
+
+    def release(self):
+        if self.session is not None:
+            nonce, attempt, generation = self.session
+            self.retired[nonce] = (generation, attempt)
+            self.session = None
+        if self.stage is not None:
+            self.stage.free()
+
     def dispatch(self, version, op, req):
+        try:
+            return self._dispatch(version, op, req)
+        except (ValueError, RuntimeError, KeyError, TypeError, OSError, MemoryError):
+            # Leave the handler before flushing CUDA: exception tracebacks
+            # can retain all the temporaries of a failed kernel.
+            pass
+        self.release()
+        return reject(w.ERR_ATTEMPT)
+
+    def _dispatch(self, version, op, req):
         if version != w.OPSET_VERSION or w.REQUEST_TYPES.get(op) != req.kind:
             return reject(w.ERR_UNSUPPORTED_OP)
         if op == w.LOAD:
@@ -40,8 +70,11 @@ class Worker:
             data = (self.root / 'stage.json').read_bytes()
             if blake3(data).digest(16) != req.value:
                 return reject(w.ERR_INVALID)
-            self.stage = DecoderStage(self.root, json.loads(data))
-            return req
+            self.stage = DecoderStage(self.root, json.loads(data), self.execution)
+            if self.arith_class_id == 'cpu-fp32':
+                return req
+            ack = blake3(req.value + self.arith_class_id.encode('ascii')).digest(16)
+            return w.Frame(w.HELLO, value=ack)
         m = req.meta
         stage = self.stage
         if stage is None or m.stage_id != stage.id or m.deadline_ms <= w.now_ms():
@@ -62,9 +95,7 @@ class Worker:
         if self.session != identity or m.seq_pos != stage.pos:
             return reject(w.ERR_STALE)
         if op == w.FREE:
-            stage.free()
-            self.retired[m.nonce] = (m.generation, m.attempt_id)
-            self.session = None
+            self.release()
             return req
         if op == w.REWIND:
             if req.value > stage.pos:
@@ -76,6 +107,11 @@ class Worker:
             return req
         if req.anchor != stage.anchor:
             return reject(w.ERR_STALE)
+        if (req.hidden.ndim != 3 or req.hidden.dtype != torch.float32
+                or req.positions.dtype != torch.int32 or req.positions.shape != req.hidden.shape[:2]
+                or req.hidden.device.type != 'cpu' or req.positions.device.type != 'cpu'
+                or not w.fits_cut(*req.hidden.shape)):
+            return reject(w.ERR_INVALID)
         batch, length, width = req.hidden.shape
         if batch * stage.heads * length * (stage.pos + length) > w.MAX_SCORES:
             return reject(w.ERR_CAP)
@@ -84,7 +120,12 @@ class Worker:
                                                                dtype=torch.int32).expand(batch, -1))
                 or not torch.isfinite(req.hidden).all()):
             return reject(w.ERR_INVALID)
-        out = stage.forward(req.hidden, req.positions)
+        with torch.autocast(self.execution.device.split(':')[0], enabled=False):
+            out = stage.forward(req.hidden, req.positions)
+        if (out.dtype != torch.float32 or out.shape != req.hidden.shape
+                or out.device.type != 'cpu' or not torch.isfinite(out).all()):
+            self.release()
+            return reject(w.ERR_ATTEMPT)
         for _ in range(length):
             record = pack('<III', stage.pos, stage.start, stage.end)
             stage.advance(blake3(stage.anchor + record).digest())
@@ -92,25 +133,29 @@ class Worker:
 
 
 @torch.inference_mode()
-def serve(root):
-    worker = Worker(root)
+def serve(root, execution):
+    worker = Worker(root, execution)
     reader = sys.stdin.buffer
-    with open(0, 'wb', closefd=False) as writer:
-        while True:
-            try:
+    try:
+        with open(0, 'wb', closefd=False) as writer:
+            while True:
                 version, op = w.OP.unpack(w.read_exact(reader, w.OP.size))
-                request = w.receive(reader)
+                request = w.receive(reader, admit_cut=lambda *cut: (
+                    version == w.OPSET_VERSION and op == w.FORWARD and worker.admit_cut(*cut)))
                 reply = worker.dispatch(version, op, request)
                 writer.write(w.encode(reply))
                 writer.flush()
+                if reply.kind == w.ERROR:
+                    return
                 del request, reply
-            except EOFError:
-                return
-            except (ValueError, RuntimeError, KeyError, TypeError, OSError):
-                writer.write(w.encode(reject(w.ERR_INVALID)))
-                writer.flush()
-                return
+    except EOFError:
+        return
+    finally:
+        worker.release()
 
 
 if __name__ == '__main__':
-    serve(Path(sys.argv[2]))
+    try:
+        serve(Path(sys.argv[2]), parse_execution(sys.argv[3:], sandboxed=True))
+    except (ValueError, RuntimeError, OSError, IndexError, MemoryError):
+        sys.exit('ERR_WORKER')

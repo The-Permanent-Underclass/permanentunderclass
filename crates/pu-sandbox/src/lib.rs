@@ -1,4 +1,4 @@
-//! One isolated CPU worker per session. Paths and limits come from the local
+//! One isolated worker per session. GPU access is opt-in. Paths and limits come from the local
 //! donor, never the peer. Feed manifest-derived resource limits into
 //! [`SandboxConfig`]; the sandbox never infers shapes, dtypes, expert counts
 //! or resident memory from a model name or on-disk file size.
@@ -65,10 +65,73 @@ pub struct PythonRuntime {
     pub site_packages: PathBuf,
 }
 
+pub const MIN_VRAM_BYTES: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GpuPolicy {
+    #[default]
+    Disabled,
+    /// Requires the managed Python runtime to enforce the allocator limit.
+    Nvidia {
+        device_index: u32,
+        vram_limit_bytes: u64,
+    },
+}
+
+impl GpuPolicy {
+    pub fn validate(self) -> Result<(), SandboxError> {
+        match self {
+            Self::Disabled => Ok(()),
+            Self::Nvidia {
+                device_index,
+                vram_limit_bytes,
+            } if device_index < 64 && vram_limit_bytes >= MIN_VRAM_BYTES => Ok(()),
+            _ => Err(SandboxError::InvalidPolicy),
+        }
+    }
+
+    fn check_devices(self) -> Result<(), SandboxError> {
+        #[cfg(all(
+            target_os = "linux",
+            target_endian = "little",
+            target_pointer_width = "64",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ))]
+        platform::pin_devices(self)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ComputeDtype {
+    #[default]
+    Fp32,
+    Bf16,
+    Fp16,
+}
+
+impl ComputeDtype {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Bf16 => "bf16",
+            Self::Fp16 => "fp16",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SandboxConfig {
     pub worker_bin: PathBuf,
     pub python: Option<PythonRuntime>,
+    pub gpu_policy: GpuPolicy,
+    /// If set, require the same physical GPU across probe and stage launches.
+    pub expected_gpu_uuid: Option<String>,
+    pub dtype: ComputeDtype,
     pub ro_shard_dirs: Vec<PathBuf>,
     /// A new directory in a trusted supervisor-owned parent. Never reused.
     pub scratch_dir: PathBuf,
@@ -87,6 +150,9 @@ impl SandboxConfig {
         Self {
             worker_bin,
             python: None,
+            gpu_policy: GpuPolicy::Disabled,
+            expected_gpu_uuid: None,
+            dtype: ComputeDtype::Fp32,
             scratch_dir,
             ro_shard_dirs: Vec::new(),
             max_rss_bytes: 4 << 30,
@@ -101,6 +167,13 @@ impl SandboxConfig {
     }
 
     pub fn validate(&self) -> Result<(), SandboxError> {
+        self.validate_with_devices(GpuPolicy::check_devices)
+    }
+
+    fn validate_with_devices(
+        &self,
+        check_devices: impl FnOnce(GpuPolicy) -> Result<(), SandboxError>,
+    ) -> Result<(), SandboxError> {
         if !self.deny_network
             || !self.disable_core_dumps
             || self.max_open_fds < 4
@@ -115,6 +188,13 @@ impl SandboxConfig {
             .any(|&n| n == 0 || n > i64::MAX as u64)
             || self.allowed_opcodes == ClosedOpSet::NONE
         {
+            return Err(SandboxError::InvalidPolicy);
+        }
+        self.gpu_policy.validate()?;
+        check_devices(self.gpu_policy)?;
+        // Preserve GpuUnavailable for missing nodes. A visibility mask alone
+        // cannot enforce the VRAM cap for a native executable.
+        if self.python.is_none() && matches!(self.gpu_policy, GpuPolicy::Nvidia { .. }) {
             return Err(SandboxError::InvalidPolicy);
         }
         let runtime_dirs = self
@@ -192,6 +272,8 @@ pub struct IsolationStatus {
 pub enum SandboxError {
     #[error("invalid sandbox policy")]
     InvalidPolicy,
+    #[error("NVIDIA device unavailable")]
+    GpuUnavailable,
     #[error("invalid worker or staging path")]
     InvalidPath,
     #[error("sandbox setup failed")]

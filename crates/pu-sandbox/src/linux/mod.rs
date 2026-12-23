@@ -5,10 +5,15 @@
 mod cgroup;
 mod filesystem;
 mod filter;
+#[cfg(test)]
+mod gpu_tests;
 mod launch;
 mod monitor;
 
 use crate::*;
+pub(crate) use filesystem::pin_devices;
+pub use filesystem::{gpu_uuid, validate_gpu_policy_and_paths};
+pub use filter::build_seccomp_policy;
 use pu_proto::{Frame, ProtoError, ReceivedFrame, SessionQuota};
 use std::{
     io::{self, Write},
@@ -54,7 +59,37 @@ impl Supervisor {
     }
 
     pub fn spawn(&self, config: SandboxConfig) -> Result<SandboxedWorker> {
-        config.validate()?;
+        self.start(config, launch::Program::Worker, GpuPolicy::check_devices)
+    }
+
+    /// Only the installed runtime and device policy enter this short-lived
+    /// process. It has no stage, model paths or permission to run tensor RPCs.
+    pub fn spawn_cuda_probe(&self, mut config: SandboxConfig) -> Result<SandboxedWorker> {
+        if config.python.is_none()
+            || config.gpu_policy == GpuPolicy::Disabled
+            || !config.ro_shard_dirs.is_empty()
+        {
+            return Err(SandboxError::InvalidPolicy);
+        }
+        config.max_wall_ms = config.max_wall_ms.min(30_000);
+        config.max_cpu_secs = config.max_cpu_secs.min(30);
+        config.allowed_opcodes = ClosedOpSet::NONE.with(Opcode::Hello);
+        self.start(config, launch::Program::CudaProbe, GpuPolicy::check_devices)
+    }
+
+    fn start(
+        &self,
+        mut config: SandboxConfig,
+        program: launch::Program,
+        check_devices: impl FnOnce(GpuPolicy) -> Result<()>,
+    ) -> Result<SandboxedWorker> {
+        config.validate_with_devices(check_devices)?;
+        program.check_cuda_runtime(&config)?;
+        let identity = gpu_uuid(config.gpu_policy)?;
+        if config.expected_gpu_uuid.is_some() && config.expected_gpu_uuid != identity {
+            return Err(SandboxError::GpuUnavailable);
+        }
+        config.expected_gpu_uuid = identity;
         let (tx, rx) = mpsc::sync_channel(1);
         let state = Arc::new(State {
             supervisor: self.clone(),
@@ -67,7 +102,7 @@ impl Supervisor {
         // alive even when the client moves the handle to another executor.
         let thread = thread::Builder::new()
             .name("pu-watch".into())
-            .spawn(move || monitor::run(config, shared, tx))?;
+            .spawn(move || monitor::run(config, program, shared, tx))?;
         let Ok((pid, status, started)) = rx.recv() else {
             return Err(thread
                 .join()

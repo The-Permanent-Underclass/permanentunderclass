@@ -82,6 +82,7 @@ impl Drop for Reservation {
 
 pub(super) fn run(
     cfg: SandboxConfig,
+    program: launch::Program,
     state: Arc<State>,
     ready: SyncSender<(u32, IsolationStatus, Instant)>,
 ) -> Result<()> {
@@ -97,7 +98,7 @@ pub(super) fn run(
         fs::File::open("/proc/thread-self/children")?;
     }
     let started = Instant::now();
-    let mut launch = launch::spawn(&cfg, &scratch, cg.as_ref())?;
+    let mut launch = launch::spawn(&cfg, &scratch, cg.as_ref(), program)?;
     let pid = launch.child.id();
     let status = launch.status(cg.is_some());
     let stderr = launch.child.stderr.take();
