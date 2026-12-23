@@ -1,0 +1,44 @@
+name: Update Progress Board & Site
+
+on:
+  push:
+    branches: [main]
+  issues:
+    types: [opened, closed, reopened, labeled, unlabeled]
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-progress
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    name: Refresh progress board and deploy site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate live progress board from GitHub
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 site/concepts/update_progress.py
+
+      - name: Package static site and verify strict CSP
+        run: python3 site/concepts/publish.py
+
+      - name: Deploy site/dist to Vercel (when secrets are configured)
+        if: ${{ github.ref == 'refs/heads/main' && secrets.VERCEL_TOKEN != '' && secrets.VERCEL_ORG_ID != '' && secrets.VERCEL_PROJECT_ID != '' }}
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npx --yes vercel@latest deploy site/dist --prod --yes --token "$VERCEL_TOKEN"

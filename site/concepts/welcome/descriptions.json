@@ -1,8 +1,9 @@
 {
-  "index": "Permissionless, Tor-native distributed inference and Adapter-DiLoCo training for frontier open-weight sparse MoE models on consumer hardware.",
-  "how-it-works": "How client-local embeddings and speculative drafting drive contiguous MoE stages over Tor v3 with warm-NVMe failover and local-debt reciprocity.",
-  "privacy": "Tor v3 transport anonymity, Tier 0 and dual-attested H100 CC Tier 1 confidentiality, and a network-less 16-opcode donor worker sandbox.",
-  "architecture": "How Permanent Underclass runs pipeline partitioning, Tor SENDME flow control, Paged-MLA-KV, Adapter-DiLoCo training, verification, TFT-CreditV1, and M0–M3 milestones.",
-  "contribute": "Claim an M0 or M1 engineering module in Rust, Tor transport, sandboxed tensor kernels, verification, or distributed training on GitHub.",
-  "404": "There’s nothing at this address."
+  "index": "An open-source, Tor-native network that pools ordinary computers to run and train large open-weight AI models together.",
+  "how-it-works": "How Permanent Underclass keeps your prompt on your own machine while splitting heavy AI model layers across volunteer computers over Tor.",
+  "privacy": "Honest privacy boundaries: Tor v3 transport anonymity today, isolated donor sandboxes, and fail-closed Tier 1 confidential compute.",
+  "architecture": "How the Rust transport/sandbox plane and Python PyTorch worker plane fit together, plus our honest M0-M4 build roadmap.",
+  "progress": "Live build progress board for Permanent Underclass: verified milestones, recent commits, and open GitHub issues ready to claim.",
+  "contribute": "Jump into Permanent Underclass in 5 minutes\u2014pick a scoped issue on GitHub for yourself or with your coding agent.",
+  "404": "There\u2019s nothing at this address."
 }
