@@ -207,10 +207,11 @@ mod policy_parity {
         let left = evidence([1; 32], class(), meta(), &a);
         let right = evidence([2; 32], class(), meta(), &a);
         assert!(policy.accepts(0, &left, &right).unwrap());
-        let nan = activation(
+        let mut nan = activation(
             row(&f32::NAN.to_le_bytes().repeat(64), 0, 64).hidden_states,
             0,
         );
+        nan.kv_anchor = a.kv_anchor;
         let bad = evidence([2; 32], class(), meta(), &nan);
         assert!(!policy.accepts(0, &left, &bad).unwrap());
         let mut other = class();
@@ -739,7 +740,7 @@ fn rt_donor_rejects_bad_ranges_pins_keys_and_resource_caps_before_listen() {
             "--tor-socks",
             "127.0.0.1:1",
             "--tor-control",
-            "127.0.0.1:1",
+            "127.0.0.1:2",
             "--tor-cookie",
             "cookie",
             "--scratch-root",
