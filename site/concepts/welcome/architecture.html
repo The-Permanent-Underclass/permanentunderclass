@@ -119,17 +119,16 @@
 
       <!-- Local IPC boundary line -->
       <line x1="692" y1="204" x2="1042" y2="204" stroke="var(--warn)" stroke-width="2" stroke-dasharray="6 5" />
-      <rect x="752" y="191" width="230" height="24" fill="var(--bg)" />
-      <text x="867" y="208" fill="var(--warn)" font-size="12" font-weight="600" text-anchor="middle">LOCAL IPC + SHARED MEMORY (CLOSED OPS)</text>
-
-      <line x1="867" y1="174" x2="867" y2="232" stroke="var(--ink)" stroke-width="2" />
-      <polygon points="862,226 872,226 867,234" fill="var(--ink)" />
+      <line x1="714" y1="174" x2="714" y2="232" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="709,226 719,226 714,234" fill="var(--ink)" />
+      <rect x="734" y="191" width="298" height="24" fill="var(--bg)" />
+      <text x="883" y="207" fill="var(--warn)" font-size="11.5" font-weight="600" text-anchor="middle">LOCAL IPC + SHARED MEMORY (CLOSED OPS)</text>
 
       <!-- Execution Plane sub-box -->
       <rect x="692" y="234" width="350" height="82" fill="var(--second)" />
       <text x="708" y="257" fill="var(--on-second)" font-size="12" font-weight="600" letter-spacing="0.8">ISOLATED ML EXECUTION PLANE</text>
       <text x="708" y="280" fill="var(--on-second)" font-size="15" font-weight="600">Sandboxed Tensor Worker</text>
-      <text x="708" y="301" fill="var(--on-second)" font-size="13">CPU / CUDA / Metal · No-net namespace · seccomp · rlimits</text>
+      <text x="708" y="301" fill="var(--on-second)" font-size="11.5">CPU / CUDA / Metal · No-net · seccomp · rlimits</text>
 
       <line x1="867" y1="316" x2="867" y2="336" stroke="var(--ink)" stroke-width="2" />
       <polygon points="862,324 872,324 867,316" fill="var(--ink)" />
@@ -137,7 +136,7 @@
       <!-- Read-only weight store -->
       <rect x="692" y="336" width="350" height="52" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
       <text x="708" y="360" fill="var(--ink)" font-size="15" font-weight="600">Read-Only Weight Store</text>
-      <text x="708" y="378" fill="var(--muted)" font-size="13">BLAKE3 Merkle verified safetensors · Landlock RO mount</text>
+      <text x="708" y="378" fill="var(--muted)" font-size="11.5">BLAKE3 verified safetensors · Landlock RO</text>
     </svg>
     <figcaption>Figure 1. Strict separation between the memory-safe Control &amp; Transport Plane and the Isolated ML Execution Plane. Untrusted network bytes never reach the tensor runtime directly.</figcaption>
   </figure>
@@ -356,7 +355,7 @@
       <line x1="20" y1="242" x2="1060" y2="242" stroke="var(--rule)" stroke-width="1.5" />
 
       <!-- Track 2 label -->
-      <rect x="20" y="262" width="352" height="28" fill="var(--warn)" />
+      <rect x="20" y="262" width="408" height="28" fill="var(--warn)" />
       <text x="34" y="281" fill="var(--on-warn)" font-size="13" font-weight="600">TRACK B · MID-STREAM FAILOVER ON CRASH OR FAULT</text>
 
       <!-- Track 2 steps -->
