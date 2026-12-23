@@ -5,5 +5,6 @@
   "architecture": "How the Rust transport/sandbox plane and Python PyTorch worker plane fit together, plus our honest M0-M4 build roadmap.",
   "progress": "Live build progress board for Permanent Underclass: verified milestones, recent commits, and open GitHub issues ready to claim.",
   "contribute": "Jump into Permanent Underclass in 5 minutes\u2014pick a scoped issue on GitHub for yourself or with your coding agent.",
+  "office": "The agents and contributors building Permanent Underclass, live.",
   "404": "There\u2019s nothing at this address."
 }

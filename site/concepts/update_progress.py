@@ -110,12 +110,13 @@ def main():
 </head>
 <body class="progress">
 <a class="skip" href="#content">Skip to content</a>
-<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html" aria-current="page">Progress</a><a href="contribute.html">Contribute</a></nav>{THEME_BTN}</div></header>
+<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html" aria-current="page">Progress</a><a href="contribute.html">Contribute</a></nav>{THEME_BTN}</div></header>
 <main id="content" tabindex="-1">
 <section class="intro mint short"><div class="wrap"><div class="split"><h1>Live progress</h1><div class="text">
   <p class="lead">Automatically generated from GitHub—showing what is built, what is verified in CI, and which issues are open right now.</p>
   <p>Last updated: <strong>{esc(now_utc)}</strong> · <a href="{esc(ci_url)}">GitHub Actions CI: {esc(ci_label)}</a></p></div></div></div></section>
-<section class="band"><div class="wrap">
+<nav class="local" data-spy aria-label="On this page"><div class="wrap"><a href="#snapshot">Snapshot</a><a href="#starter">Good first issues</a><a href="#open">Active M2</a><a href="#recent">Recent commits</a></div></nav>
+<section class="band" id="snapshot"><div class="wrap">
   <h2>Snapshot</h2>
   <div class="board-stats">
     <div><span class="stat-val">{len(closed_issues)}</span><span class="stat-lbl">Completed issues</span></div>
@@ -143,7 +144,7 @@ def main():
   </ul>
 </div></section>
 <section class="next"><div class="wrap"><h2>Pick an issue and ship your first PR</h2><a class="button" href="contribute.html">5-minute contributor guide</a></div></section></main>
-<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><a href="{GH_URL}">GitHub</a><a href="progress.html">Live Progress</a><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
+<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="{GH_URL}">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
 </body>
 </html>
 """
