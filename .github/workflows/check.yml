@@ -9,6 +9,14 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: '1.100.1'
+  # Avoid scheduling unrelated test harnesses against timed worker/peer assertions.
+  RUST_TEST_THREADS: '1'
+  HF_HUB_OFFLINE: '1'
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -28,9 +36,47 @@ jobs:
   supervisor-macos:
     name: Build supervisor and verify sandbox refusal on macOS
     runs-on: macos-15
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo test -p pu-supervisor --test unsupported
+      - run: bash ci/rust.sh
+      - run: cargo test -p pu-supervisor --test unsupported --locked
+
+  linux-integration:
+    name: Linux workspace and CPU integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash ci/rust.sh
+      - run: bash ci/linux.sh
+      - run: cargo build --workspace --locked
+      - run: cargo clippy --workspace --locked -- -D warnings
+      - name: Workspace tests and unchanged world-writable shard regression
+        run: python3 ci/integration.py rust
+      - name: Planner and root tests
+        run: python3 ci/integration.py root
+      - name: Sandboxed PyTorch workers vs Hugging Face reference
+        run: python3 ci/integration.py worker
+      - name: DiLoCo training and lineage
+        run: python3 ci/integration.py diloco
+      - name: Full pytest
+        run: python3 ci/integration.py full
+      - run: cmp ci/Cargo.lock Cargo.lock
+
+  private-tor:
+    name: Private C-Tor integration (pu-node, single host)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash ci/rust.sh
+      - run: bash ci/linux.sh
+      - name: Require live pilot evidence when pu-node is present
+        run: PU_NODE_LIVE_TOR=1 python3 ci/integration.py private-tor

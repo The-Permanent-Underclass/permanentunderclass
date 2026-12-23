@@ -1,0 +1,82 @@
+{
+  "evidence_tag": "FIXTURE",
+  "source": "Parser test projection of pu-node 067789399bec478a911d1acebdc99b4008879cca pilot --live-tor --trials 1 in a separate temporary checkout. Not CI evidence.",
+  "report": {
+    "evidence_tag": "MEASURED",
+    "transport": "private C-Tor v3",
+    "separate_client_tor": true,
+    "complete": true,
+    "requested_trials": 1,
+    "n": 1,
+    "control_aborts": 0,
+    "roles": {"stage_ranges": ["0-1", "1-3", "3-4"]},
+    "tokens_per_trial": 8,
+    "greedy_match_rate": 1.0,
+    "max_logit_linf": 1.7881393432617188e-7,
+    "control": {
+      "n": 1,
+      "exact_match": true,
+      "max_logit_linf": 1.7881393432617188e-7
+    },
+    "hard_crash": {
+      "n": 1,
+      "exact_match": true,
+      "matches_control": true,
+      "max_logit_linf": 1.7881393432617188e-7,
+      "detection_delay_ms": {"n": 1, "p50": 19.313717, "p95": 19.313717},
+      "recovery_ms": {"n": 1, "p50": 5840.781903, "p95": 5840.781903},
+      "replay": {
+        "n": 1,
+        "committed_rows": 6,
+        "exact_layer_outputs": 24,
+        "comparison": "BLAKE3 of ordered verified layer tensors",
+        "anchor_scope": "position_only"
+      },
+      "loss_trials": 0,
+      "lost_tokens": 0,
+      "duplicated_tokens": 0,
+      "workers_checked": 12,
+      "leaked_workers": 0
+    },
+    "silent_outage": {
+      "n": 1,
+      "exact_match": true,
+      "matches_control": true,
+      "max_logit_linf": 1.7881393432617188e-7,
+      "detection_delay_ms": {"n": 1, "p50": 5048.028391, "p95": 5048.028391},
+      "recovery_ms": {"n": 1, "p50": 5914.151504, "p95": 5914.151504},
+      "replay": {
+        "n": 1,
+        "committed_rows": 6,
+        "exact_layer_outputs": 24,
+        "comparison": "BLAKE3 of ordered verified layer tensors",
+        "anchor_scope": "position_only"
+      },
+      "loss_trials": 0,
+      "lost_tokens": 0,
+      "duplicated_tokens": 0,
+      "workers_checked": 12,
+      "leaked_workers": 0
+    },
+    "corruption": {
+      "n": 1,
+      "exact_match": true,
+      "matches_control": true,
+      "max_logit_linf": 1.7881393432617188e-7,
+      "detection_delay_ms": {"n": 1, "p50": 25.100904, "p95": 25.100904},
+      "recovery_ms": {"n": 1, "p50": 10794.910922, "p95": 10794.910922},
+      "replay": {
+        "n": 1,
+        "committed_rows": 6,
+        "exact_layer_outputs": 24,
+        "comparison": "BLAKE3 of ordered verified layer tensors",
+        "anchor_scope": "position_only"
+      },
+      "loss_trials": 0,
+      "lost_tokens": 0,
+      "duplicated_tokens": 0,
+      "workers_checked": 12,
+      "leaked_workers": 0
+    }
+  }
+}
