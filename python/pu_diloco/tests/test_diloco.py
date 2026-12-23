@@ -1568,6 +1568,53 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             worker_roster=tuple(workers),
         )
 
+    def test_fixed_wire_quorum_budget_before_activation_and_retention(self) -> None:
+        roster = tuple("abcd")
+        with tempfile.TemporaryDirectory() as td:
+            store, cfg, corpus, root = self._setup_genesis(td)
+            for codec in ("fp16", "int8"):
+                outer = default_outer_optimizer_config(compression=codec, min_quorum=3)
+                spec = self._make_spec(root, corpus, roster, outer_cfg=outer, inner_steps_H=1)
+                size = compute_expected_wire_bytes(cfg.expected_parameter_shapes(), codec)
+                minimum = size * 3
+                for local, pinned in ((minimum - 1, minimum), (minimum, minimum - 1)):
+                    with self.subTest(codec=codec, local=local, pinned=pinned):
+                        agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, max_round_bytes=local)
+                        limited = replace(spec, outer_optimizer_config=dict(outer, max_round_bytes=pinned))
+                        with self.assertRaisesRegex(ResourceLimitError, "max_round_bytes"):
+                            agg.open_round(limited)
+                        self.assertIsNone(agg._active)
+
+                # The full roster need not fit. Retain exactly a quorum and reject
+                # the next valid frame before taking a snapshot of its bytes.
+                agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, max_round_bytes=minimum)
+                agg.open_round(spec)
+                prepared = [DiLoCoWorker(w, store, corpus).compute_round_update(spec) for w in roster]
+                for update in prepared:
+                    self.assertEqual(update.compressed_delta.byte_size, size)
+                    agg.submit_commitment(1, update.commitment)
+                agg.close_commit_window(1)
+                for worker, update in zip(roster[:3], prepared[:3]):
+                    agg.submit_reveal(1, worker, update.compressed_delta)
+                with mock.patch.object(aggregator_mod, "copy_bounded_wire_bytes", side_effect=AssertionError):
+                    with self.assertRaisesRegex(MalformedDeltaError, "round_byte_budget_exceeded"):
+                        agg.submit_reveal(1, roster[-1], prepared[-1].compressed_delta)
+                self.assertEqual(agg._active.retained_reveal_bytes, minimum)
+                self.assertEqual(set(agg._active.reveals), set(roster[:3]))
+
+    def test_impossible_wire_budget_stops_runner_before_worker_request(self) -> None:
+        cfg = _fast_model_cfg()
+        for codec in ("fp16", "int8"):
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as td:
+                size = compute_expected_wire_bytes(cfg.expected_parameter_shapes(), codec)
+                outer = default_outer_optimizer_config(compression=codec, min_quorum=2)
+                outer["max_round_bytes"] = 2 * size - 1
+                with mock.patch.object(DiLoCoWorker, "compute_round_update", side_effect=AssertionError) as work:
+                    with self.assertRaisesRegex(ResourceLimitError, "max_round_bytes"):
+                        run_diloco_training(store_dir=td, run_id="wire-limit", model_config=cfg,
+                                            num_rounds=1, outer_optimizer_config=outer)
+                    work.assert_not_called()
+
     def test_training_shard_reserves_wide_cut_hybrid_state_and_paged_weights(self) -> None:
         spec = self._make_spec(blake3_hex(b"parent"), PublicCorpus(), ("a", "b", "c"))
         # MX rows include one scale per block. A partial block never shares
@@ -2892,7 +2939,8 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
             self.assertNotIn("a", agg_shape._active.reveals)
 
             # Small max_participants cap rejects oversized roster on open_round
-            spec = self._make_spec(genesis_digest, corpus, workers, seed_label=b"budgets")
+            spec = self._make_spec(genesis_digest, corpus, workers, seed_label=b"budgets",
+                                   outer_cfg=default_outer_optimizer_config(min_quorum=2, compression="fp16"))
             agg_small_p = ByzantineResilientAggregator(store, cfg, corpus=corpus, max_participants=3)
             with self.assertRaises(ValidationError):
                 agg_small_p.open_round(spec)
@@ -3103,7 +3151,8 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store, cfg, corpus, genesis_digest = self._setup_genesis(td)
             parent_weights = store.load_checkpoint(genesis_digest).weights
-            spec = self._make_spec(genesis_digest, corpus, workers, seed_label=b"mv-bounds")
+            spec = self._make_spec(genesis_digest, corpus, workers, seed_label=b"mv-bounds",
+                                   outer_cfg=default_outer_optimizer_config(min_quorum=1, compression="fp16"))
             prep_a = DiLoCoWorker("a", store, corpus).compute_round_update(spec)
             prep_b = DiLoCoWorker("b", store, corpus).compute_round_update(spec)
 
@@ -6719,7 +6768,8 @@ class TestSecurityAndHardeningRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store, cfg, corpus, root = self._setup_genesis(td)
             spec = self._make_spec(root, corpus, ("a", "b", "c"))
-            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, max_round_bytes=1024)
+            budget = 3 * compute_expected_wire_bytes(cfg.expected_parameter_shapes(), "fp16")
+            agg = ByzantineResilientAggregator(store, cfg, corpus=corpus, max_round_bytes=budget)
             agg.open_round(spec)
             args = dict(round_id=1, worker_id="a", compressed_delta_digest=blake3_hex(b"delta"), local_loss=4.0)
             for invalid in (bytearray(2**21), -1, True, 1.0, 2**64, TaggedInt(42)):

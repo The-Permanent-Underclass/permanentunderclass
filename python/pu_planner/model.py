@@ -4,7 +4,9 @@ import math
 import re
 from dataclasses import dataclass
 
-from ._inputs import InputError, integer, mapping, read_json, tensor_metadata
+from ._cpu import CpuLayout, cpu_layout
+from ._decoder import physical_dtype, reconcile_projections, resolve_decoder
+from ._inputs import InputError, InsufficientEvidence, integer, mapping, read_json, tensor_metadata
 
 # Effective bytes per 64 parameters, including group metadata. Round each
 # inferred tensor up to a whole byte without converting counts to floats.
@@ -36,9 +38,12 @@ def _dtype(config, requested):
         else:
             raise InputError("unsupported quantization_config; specify --weight-dtype")
     else:
-        name = str(config.get("torch_dtype", config.get("dtype", "bf16"))).lower()
-        dtype = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32",
-                 "float8_e4m3fn": "fp8", "float8_e5m2": "fp8"}.get(name, name)
+        # Apply planner shorthand only after resolving the raw HF declarations.
+        # Explicit MX rates include scales even when the element format is FP8.
+        dtype = config.get("torch_dtype", "bf16").strip().lower().removeprefix("torch.")
+        if dtype not in RATES:
+            dtype = {"BF16": "bf16", "F16": "fp16", "F32": "fp32",
+                     "F8_E4M3": "fp8", "F8_E5M2": "fp8"}.get(physical_dtype(dtype))
     if dtype not in RATES:
         raise InputError("unsupported weight dtype")
     return dtype
@@ -54,18 +59,19 @@ class _Dimensions:
         self.layers = dim("num_hidden_layers")
         self.d = d = dim("hidden_size")
         self.vocab = dim("vocab_size")
-        heads = dim("num_attention_heads")
+        self.heads = heads = dim("num_attention_heads")
+        self.head_dim = None
         kv_heads = dim("num_key_value_heads", heads)
         if heads % kv_heads:
             raise InputError("KV heads must divide attention heads")
-        self.experts = dim("n_routed_experts", config.get("num_local_experts", config.get("num_experts", 0)), 0)
+        self.experts = dim("num_routed_experts", 0, 0)
         shared_count = dim("n_shared_experts", 0, 0)
         self.prefix = dim("first_k_dense_replace", 0, 0)
-        if self.prefix > self.layers:
+        if self.prefix > self.layers or (self.experts and self.prefix == self.layers):
             raise InputError("invalid dense prefix")
-        # HF top_k can also mean sampling. Prefer the explicit router field.
-        self.top_k = config.get("num_experts_per_tok", config.get("top_k") if self.experts else None)
-        if self.top_k is not None and integer(self.top_k, "num_experts_per_tok", 1) > min(32, self.experts):
+        # Bare top_k belongs to sampling, even on a routed decoder.
+        self.top_k = config.get("num_experts_per_tok")
+        if self.top_k is not None and integer(self.top_k, "num_experts_per_tok", 1) > min(32, self.experts or 32):
             raise InputError("router top_k exceeds expert count or 32")
         self.ffn = dim("intermediate_size") if "intermediate_size" in config else None
         self.moe_ffn = dim("moe_intermediate_size") if "moe_intermediate_size" in config else self.ffn
@@ -74,8 +80,8 @@ class _Dimensions:
         self.shared_width = dim("shared_expert_intermediate_size", shared_count * (self.moe_ffn or 0), 0)
         self.norms = {"input_layernorm": d, "post_attention_layernorm": d}
         self.attention = {}
-        if "kv_lora_rank" in config or "qk_rope_head_dim" in config:
-            rank, rope = dim("kv_lora_rank"), dim("qk_rope_head_dim")
+        if config.get("kv_lora_rank") or "qk_rope_head_dim" in config:
+            rank, rope = dim("kv_lora_rank"), dim("qk_rope_head_dim", minimum=0)
             self.kv_elements = rank + rope
             self.attention["kv_a_proj_with_mqa"] = (rank + rope, d)
             nope = dim("qk_nope_head_dim", minimum=0) if "qk_nope_head_dim" in config else None
@@ -99,7 +105,7 @@ class _Dimensions:
                     self.kv_elements = None  # Each layer supplies its own layout.
                     return
                 raise InputError("cannot derive head_dim")
-            head = dim("head_dim", d // heads)
+            self.head_dim = head = dim("head_dim", d // heads)
             self.kv_elements = 2 * kv_heads * head
             # Some GQA layers fuse a same-width output gate into Q. It
             # changes projection storage, not the cached key/value width.
@@ -163,19 +169,28 @@ class _State:
 def _states(config, dims, kv_dtype):
     options = config.get("pu_planner", {})
     if "layer_states" not in options:
-        full = _State(dims.kv_elements * KV_BYTES[kv_dtype])
+        # V1 stage_state_bytes charges both buffers on every layer. A
+        # schedule label alone cannot prove a window or a missing buffer.
+        fixed = config.get('recurrent_state_bytes_per_layer', 0)
+        default = _State(dims.kv_elements * KV_BYTES[kv_dtype], fixed)
         if "layer_types" not in config:
-            return (full,) * dims.layers
+            return (default,) * dims.layers
         kinds = config["layer_types"]
         if not isinstance(kinds, list) or len(kinds) != dims.layers:
             raise InputError("expected one layer type per layer")
         states = []
         for kind in kinds:
-            if kind == "full_attention":
-                states.append(full)
-            elif kind == "sliding_attention":
-                window = integer(config.get("sliding_window"), "sliding_window", 1)
-                states.append(_State(full.kv_bytes_per_token, window_tokens=window))
+            if kind == 'sliding_attention':
+                # Preserve the explicit HF sliding_window offline layout.
+                window = integer(config.get('sliding_window'), 'sliding_window', 1)
+                states.append(_State(default.kv_bytes_per_token, fixed, window))
+            elif kind in ('full_attention', 'attention', 'mla', 'mla_attention', 'gqa', 'mha',
+                          'csa', 'csa2', 'csa_attention', 'csa2_attention'):
+                states.append(default)
+            elif fixed and kind in ('kda', 'kda_attention', 'kda_recurrent', 'linear_attention',
+                                    'gated_delta_net', 'gated_deltanet', 'delta_net', 'recurrent',
+                                    'ssm', 'mamba', 'hybrid', 'hybrid_attention'):
+                states.append(default)
             else:
                 # A recurrent state has no universal dtype or layout. Never
                 # substitute a full-context KV cache for a different operator.
@@ -212,6 +227,13 @@ class Model:
     layer_states: tuple[_State, ...] = ()
     boundary_bytes_per_token: tuple[int, ...] = ()
     top_k: int | None = None
+    tied_embeddings: bool = False
+    cpu_layout: CpuLayout | None = None
+
+    @property
+    def head_alias_bytes(self):
+        shared = self.shared_boundary_bytes
+        return shared['embed'] if self.tied_embeddings and not shared['lm_head'] else 0
 
     def summary(self, ctx_len=4096, batch_size=1):
         integer(ctx_len, "ctx_len", 1)
@@ -224,7 +246,9 @@ class Model:
         boundaries = self.boundary_bytes_per_token or (2 * self.hidden_size,) * (layers + 1)
         shared = sum(self.shared_boundary_bytes.values())
         return {
+            'evidence': 'offline_estimate', 'admitted': False,
             "model_summary": {
+                'tied_embeddings': self.tied_embeddings,
                 "num_hidden_layers": layers, "hidden_size": self.hidden_size,
                 "weight_dtype": self.weight_dtype, "kv_dtype": self.kv_dtype,
                 "layer_weight_bytes": self.layer_weight_bytes,
@@ -295,26 +319,28 @@ def _tensor_bytes(shape, dtype):
 
 def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16"):
     """Read a local model; explicit byte counts take precedence over inferred shapes."""
-    config = mapping(read_json(config_path), "config")
-    # HF exports unset optional fields as null. Required dimensions still
-    # go through the same validation as missing keys.
-    if config.get("text_config") is not None:
-        config.update(mapping(config["text_config"], "text_config"))
-    config = {name: value for name, value in config.items() if value is not None}
+    raw = read_json(config_path)
+    config = resolve_decoder(raw)
     options = mapping(config.get("pu_planner", {}), "pu_planner")
     if options.keys() - {"layer_states", "boundary_bytes_per_token"}:
         raise InputError("unknown pu_planner field")
-    dims = _Dimensions(config, options)
     dtype = _dtype(config, weight_dtype)
     if kv_dtype not in KV_BYTES:
         raise InputError("unsupported KV dtype")
-    weights, sizes, shapes, active, dtypes = tensor_metadata(index_path)
+    weights, sizes, shapes, active, dtypes, descriptors = tensor_metadata(index_path)
+    reconcile_projections(config, descriptors)
+    dims = _Dimensions(config, options)
     if len(weights) < dims.layers:
         raise InputError("index missing layers")
     if any(value not in RATES for value in dtypes.values()):
         raise InputError("unsupported tensor dtype")
     states = _states(config, dims, kv_dtype)
-    boundaries = options.get("boundary_bytes_per_token", 2 * dims.d)
+    streams = integer(config.get('mhc_expansion_rate', 1), 'mhc_expansion_rate', 1)
+    if 'attn_res_blocks' in config:
+        integer(config['attn_res_blocks'], 'attn_res_blocks', 1)
+        if 'boundary_bytes_per_token' not in options and streams == 1:
+            raise InsufficientEvidence('AttnRes requires explicit boundary bytes')
+    boundaries = options.get("boundary_bytes_per_token", 2 * dims.d * streams)
     if isinstance(boundaries, list):
         if len(boundaries) != dims.layers + 1:
             raise InputError("expected one payload size per boundary")
@@ -331,11 +357,15 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
             layer, suffix = int(match[1]), match[2]
             if layer >= dims.layers:
                 raise InputError("layer outside configured range")
-            if suffix.startswith("linear_attn.") and "layer_states" not in options:
+            if (suffix.startswith("linear_attn.") and "layer_states" not in options
+                    and not states[layer].recurrent_bytes_per_sequence):
                 raise InputError("linear attention requires pu_planner.layer_states")
         else:
             layer = None
-            suffix = _SHARED.get(key.removeprefix("model."))
+            boundary = key.removeprefix("model.")
+            if name.endswith('.weight_scale') and name in descriptors and name.removesuffix('_scale') in weights:
+                boundary = boundary.removesuffix('_scale')
+            suffix = _SHARED.get(boundary)
             if not suffix:
                 raise InputError("unknown model boundary tensor")
 
@@ -356,7 +386,11 @@ def load_model(config_path, index_path, *, weight_dtype="auto", kv_dtype="bf16")
             shared[suffix] += size
     if not all(layers):
         raise InputError("index missing layers")
+    if config.get('tie_word_embeddings') and not shared['embed']:
+        raise InputError('missing tied embedding')
     per_token = _uniform([s.kv_bytes_per_token for s in states])
     return Model(dims.d, dtype, kv_dtype, tuple(layers), per_token, shared,
                  layer_active_weight_bytes=tuple(resident), layer_states=states,
-                 boundary_bytes_per_token=boundaries, top_k=dims.top_k)
+                 boundary_bytes_per_token=boundaries, top_k=dims.top_k,
+                 tied_embeddings=config.get('tie_word_embeddings', False),
+                 cpu_layout=cpu_layout(raw, config, dims, descriptors, sizes, len(weights), active))

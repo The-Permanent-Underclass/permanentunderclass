@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import Infeasible, load_fleet, load_model, plan
+from . import PlanningError, load_fleet, load_model, plan
 from ._inputs import InputError
 from .model import KV_BYTES, RATES
 
@@ -36,6 +36,8 @@ def main(argv=None):
     split.add_argument("--fleet", type=Path, required=True)
     split.add_argument("--strategy", choices=["dp", "largest-remainder"], default="dp")
     split.add_argument("--forbidden-cuts", type=_cuts, default=(), metavar="1,2,...")
+    split.add_argument('--profile', choices=('offline', 'local-cpu'), default='offline')
+    split.add_argument('--split', type=int, help='published internal cut for the local CPU profile')
     split.add_argument("--remote-boundary", action="store_true",
                        help="place embedding and LM head on donors instead of the client")
     args = parser.parse_args(argv)
@@ -46,10 +48,10 @@ def main(argv=None):
         else:
             result = plan(model, load_fleet(args.fleet), ctx_len=args.ctx_len, batch_size=args.batch_size,
                           strategy=args.strategy, forbidden_cuts=args.forbidden_cuts,
-                          remote_boundary=args.remote_boundary)
+                          remote_boundary=args.remote_boundary, profile=args.profile, split=args.split)
         print(json.dumps(result, indent=None if args.json else 2, allow_nan=False))
-    except Infeasible as error:
-        print(f"infeasible: {error}", file=sys.stderr)
+    except PlanningError as error:
+        print(f"{error.reason}: {error}", file=sys.stderr)
         return 1
     except InputError as error:
         print(f"invalid input: {error}", file=sys.stderr)

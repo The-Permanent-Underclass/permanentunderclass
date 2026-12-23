@@ -1196,6 +1196,15 @@ class ByzantineResilientAggregator:
                     effective_max_round_bytes, int(outer_cfg["max_round_bytes"])
                 )
 
+            # Both codecs have a fixed frame length for the verified schema.
+            # A quorum must fit, but the remaining roster can be spare capacity.
+            minimum_wire_bytes = min_quorum * expected_wire_bytes
+            if minimum_wire_bytes > effective_max_round_bytes:
+                raise ResourceLimitError(
+                    f"max_round_bytes={effective_max_round_bytes} cannot fit min_quorum={min_quorum} "
+                    f"({minimum_wire_bytes} bytes required)"
+                )
+
             self._active = _ActiveRoundState(
                 spec=pinned_spec,
                 parent_ckpt=parent_ckpt,
