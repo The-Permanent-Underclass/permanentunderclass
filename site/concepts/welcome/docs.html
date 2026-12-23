@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation · permanent underclass</title>
+<meta name="robots" content="noindex">
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+<script src="art.js" defer></script>
+</head>
+<body class="docs">
+<a class="skip" href="#content">Skip to content</a>
+<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html" aria-current="page">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a></nav><button class="theme" type="button" role="switch" aria-checked="false" aria-label="Dark mode" title="Light or dark" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10zM11 1h2v4h-2zM11 19h2v4h-2zM1 11h4v2h-4zM19 11h4v2h-4zM3.5 4.9l1.4-1.4 2.9 2.9-1.4 1.4zM16.2 17.6l1.4-1.4 2.9 2.9-1.4 1.4zM3.5 19.1l2.9-2.9 1.4 1.4-2.9 2.9zM16.2 6.4l2.9-2.9 1.4 1.4-2.9 2.9z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A9 9 0 0 1 9.4 3.5a9 9 0 1 0 11.1 11.1z"/></svg></button></div></header>
+<main id="content" tabindex="-1">
+<section class="intro"><div class="wrap"><div class="split"><h1>Repository<br> documentation</h1><div class="text">
+  <p class="lead">Everything on this page describes the code that exists and runs in the repository today: exact crates, commands, invariants, and negative security tests.</p>
+  <p>Every node splits cleanly into two planes—a <strong>Rust control and transport plane</strong> (<code>crates/</code>) and a <strong>Python ML execution plane</strong> (<code>python/</code>)—connected over bounded local IPC.</p>
+  <div class="cta-row"><a class="button" href="#quickstart">Jump to quickstart</a><a class="button ghost" href="https://github.com/The-Permanent-Underclass/permanentunderclass">View on GitHub</a></div></div></div></div>
+  <svg class="bleed" viewBox="0 0 1440 250" role="img" aria-label="Two-plane repository layout: eight Rust crates handle Tor v3 transport, framing, sharding, sandboxing, verification, and client routing; three Python packages handle PyTorch worker layers, model planning, and DiLoCo training; shared fixtures verify both sides.">
+    <rect x="0" y="34" width="606" height="216" fill="var(--main)" />
+    <text x="42" y="92" fill="var(--on-main)" font-size="18" font-weight="600" letter-spacing="1.2">RUST CONTROL &amp; TRANSPORT PLANE · crates/</text>
+    <text x="42" y="142" fill="var(--on-main)" font-size="34" font-weight="300">pu-node · pu-proto · pu-net · pu-client</text>
+    <text x="42" y="186" fill="var(--on-main)" font-size="24" font-weight="400">pu-shards · pu-sandbox · pu-supervisor · pu-verify</text>
+    <text x="42" y="224" fill="var(--on-main)" font-size="16" opacity="0.88">Tor v3 onion sockets · BLAKE3 shards · Linux Landlock/seccomp · failover</text>
+    <rect x="614" y="54" width="212" height="196" fill="var(--you)" />
+    <text x="720" y="122" fill="var(--on-you)" font-size="16" font-weight="600" text-anchor="middle">LOCAL IPC</text>
+    <text x="720" y="156" fill="var(--on-you)" font-size="24" font-weight="300" text-anchor="middle">contracts/</text>
+    <text x="720" y="188" fill="var(--second)" font-size="15" text-anchor="middle">planner-v1.json</text>
+    <text x="720" y="216" fill="var(--second)" font-size="14" text-anchor="middle">zero network in worker</text>
+    <rect x="834" y="34" width="606" height="216" fill="var(--second)" />
+    <text x="876" y="92" fill="var(--on-second)" font-size="18" font-weight="600" letter-spacing="1.2">PYTHON ML EXECUTION PLANE · python/</text>
+    <text x="876" y="142" fill="var(--on-second)" font-size="34" font-weight="300">pu_worker · pu_planner · pu_diloco</text>
+    <text x="876" y="186" fill="var(--on-second)" font-size="22" font-weight="400">PyTorch layer splits · memory budgets · DiLoCo prototype</text>
+    <text x="876" y="224" fill="var(--on-second)" font-size="16">CPU FP32 default · opt-in CUDA BF16/FP16 · safetensors only</text>
+  </svg>
+</section>
+
+<nav class="local" data-spy aria-label="On this page"><div class="wrap"><a href="#quickstart">Quickstart</a><a href="#codebase-map">Codebase map</a><a href="#invariants">Invariants</a><a href="#security">Security suite</a><a href="#status">Current status</a><a href="#agents">Agent rules</a></div></nav>
+
+<section class="band" id="quickstart"><div class="wrap">
+  <div class="split"><h2>5-minute quickstart</h2><div class="text">
+    <p class="lead">Clone the repository and verify your local setup with one command.</p>
+    <p><code>python3 check.py</code> runs fast repository, planner, and link checks on Linux, macOS, and Windows. Full Rust sandbox tests and the live private C-Tor split-inference pilot require Linux (with <code>tor</code> installed for the live Tor pilot).</p>
+  </div></div>
+
+  <div class="prompt-box">
+    <div class="prompt-bar">
+      <strong>Clone &amp; run core verification commands</strong>
+      <button type="button" class="copy-btn" data-copy="cmd-quickstart">Copy commands</button>
+    </div>
+    <pre class="codeblock" id="cmd-quickstart">git clone https://github.com/The-Permanent-Underclass/permanentunderclass.git
+cd permanentunderclass
+
+# 1. Fast repo &amp; planner checks (Linux, macOS, Windows)
+python3 check.py
+
+# 2. Build &amp; test all Rust crates (Linux required for sandbox/Tor integration tests)
+cargo test --workspace
+
+# 3. Run Python worker, planner &amp; training tests (requires PyTorch + safetensors + pytest)
+pytest
+
+# 4. Run the live single-host private C-Tor split-inference pilot (Linux + tor installed)
+PU_NODE_LIVE_TOR=1 cargo test -p pu-node --test pilot</pre>
+  </div>
+
+  <div class="prompt-box">
+    <div class="prompt-bar">
+      <strong>Helper script shortcuts (<code>./scripts/dev.sh</code>)</strong>
+      <button type="button" class="copy-btn" data-copy="cmd-devsh">Copy script commands</button>
+    </div>
+    <pre class="codeblock" id="cmd-devsh">./scripts/dev.sh check   # python3 check.py + git diff --check
+./scripts/dev.sh rust    # cargo clippy --workspace -- -D warnings + cargo test --workspace
+./scripts/dev.sh python  # python3 -m pytest -q
+./scripts/dev.sh pilot   # PU_NODE_LIVE_TOR=1 cargo test -p pu-node --test pilot -- --nocapture
+./scripts/dev.sh site    # python3 site/concepts/publish.py (builds site/dist/)</pre>
+  </div>
+</div></section>
+
+<section class="band grey" id="codebase-map"><div class="wrap">
+  <div class="split"><h2>Codebase map</h2><div class="text">
+    <p class="lead">Every Rust crate, Python package, shared contract fixture, and website source directory in one table.</p>
+    <p>Mirrors <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/CODEBASE_MAP.md">docs/CODEBASE_MAP.md</a>. Click any entry file to inspect the source directly on GitHub.</p>
+  </div></div>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th scope="col">Module</th>
+          <th scope="col">Language</th>
+          <th scope="col">Responsibility</th>
+          <th scope="col">Start reading</th>
+          <th scope="col">Fast test command</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>crates/pu-node</code></td>
+          <td>Rust</td>
+          <td>Runnable CLI binary (<code>donor</code>, <code>client</code>, <code>pilot</code>) wiring all crates together into a live Tor inference node.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-node/src/main.rs">src/main.rs</a></td>
+          <td><code>cargo test -p pu-node --bin pu-node</code></td>
+        </tr>
+        <tr>
+          <td><code>crates/pu-proto</code></td>
+          <td>Rust</td>
+          <td>Bounded binary wire protocol (<code>PU01</code>). Validates headers and reserves quotas before allocating payload bytes.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-proto/src/frame.rs">src/frame.rs</a></td>
+          <td><code>cargo test -p pu-proto</code></td>
+        </tr>
+        <tr>
+          <td><code>crates/pu-net</code></td>
+          <td>Rust</td>
+          <td>Tor v3 <code>.onion</code> dialer/listener with per-session stream isolation and mutually pinned Ed25519 TLS 1.3. Zero clearnet fallback.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-net/src/stream.rs">src/stream.rs</a></td>
+          <td><code>cargo test -p pu-net</code></td>
+        </tr>
+        <tr>
+          <td><code>crates/pu-shards</code></td>
+          <td>Rust</td>
+          <td>BLAKE3 content-addressed <code>safetensors</code> shard splitter, Merkle manifest verifier, and reassembler.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-shards/src/lib.rs">src/lib.rs</a></td>
+          <td><code>cargo test -p pu-shards</code></td>
+        </tr>
+        <tr>
+          <td><code>crates/pu-sandbox</code></td>
+          <td>Rust</td>
+          <td>Linux worker isolation: no-network namespace, Landlock read-only weights, seccomp-BPF allowlist, cgroup limits, opt-in NVIDIA pass-through.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-sandbox/src/lib.rs">src/lib.rs</a></td>
+          <td><code>cargo test -p pu-sandbox</code></td>
+        </tr>
+        <tr>
+          <td><code>crates/pu-supervisor</code></td>
+          <td>Rust</td>
+          <td>Launches sandboxed Python workers over local IPC and enforces memory and runtime bounds.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-supervisor/src/launcher/mod.rs">src/launcher/mod.rs</a></td>
+          <td><code>cargo test -p pu-supervisor</code></td>
+        </tr>
+        <tr>
+          <td><code>crates/pu-verify</code></td>
+          <td>Rust</td>
+          <td>Verifies donor outputs via exact replay or probabilistic spot-checking with calibrated numerical tolerances.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-verify/src/lib.rs">src/lib.rs</a></td>
+          <td><code>cargo test -p pu-verify</code></td>
+        </tr>
+        <tr>
+          <td><code>crates/pu-client</code></td>
+          <td>Rust</td>
+          <td>Client session state machine, durable commit-before-reveal journal, and standby failover on donor crash or timeout.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/crates/pu-client/src/route.rs">src/route.rs</a></td>
+          <td><code>cargo test -p pu-client</code></td>
+        </tr>
+        <tr>
+          <td><code>python/pu_worker</code></td>
+          <td>Python</td>
+          <td>Real PyTorch transformer stage worker (CPU FP32 default, opt-in CUDA BF16/FP16) with KV cache and zero network access.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/python/pu_worker/worker.py">worker.py</a></td>
+          <td><code>pytest python/pu_worker/tests</code></td>
+        </tr>
+        <tr>
+          <td><code>python/pu_planner</code></td>
+          <td>Python</td>
+          <td>Computes model weight/KV memory budgets and plans layer splits across heterogeneous consumer machines.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/python/pu_planner/planner.py">planner.py</a></td>
+          <td><code>pytest python/pu_planner/tests tests/test_planner*.py</code></td>
+        </tr>
+        <tr>
+          <td><code>python/pu_diloco</code></td>
+          <td>Python</td>
+          <td>WAN-tolerant DiLoCo outer-step training prototype with Byzantine-robust aggregation and BLAKE3 checkpoint lineage.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/python/pu_diloco/runner.py">runner.py</a></td>
+          <td><code>pytest python/pu_diloco/tests</code></td>
+        </tr>
+        <tr>
+          <td><code>contracts/fixtures</code></td>
+          <td>JSON</td>
+          <td>Shared model-config fixtures verified by both Rust (<code>pu-shards</code>) and Python (<code>pu_planner</code>).</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/contracts/fixtures/planner-v1.json">planner-v1.json</a></td>
+          <td><code>cargo test -p pu-shards --test planner_contract</code></td>
+        </tr>
+        <tr>
+          <td><code>site/concepts/welcome</code></td>
+          <td>HTML/CSS/JS</td>
+          <td>Source for the public website (<code>permanentunderclass.me</code>), built and CSP-checked by <code>site/concepts/publish.py</code>.</td>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/tree/main/site/concepts/welcome">site/concepts/welcome</a></td>
+          <td><code>python3 site/concepts/publish.py</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band" id="invariants"><div class="wrap">
+  <div class="split"><h2>Architectural invariants</h2><div class="text">
+    <p class="lead">Eight non-negotiable rules every pull request must preserve.</p>
+    <p>Libraries and schedules evolve; these boundaries do not silently bend. Modifying any invariant requires an open decision issue, an entry in <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/ADR.md">docs/ADR.md</a>, and maintainer sign-off. Full text in <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/INVARIANTS.md">INVARIANTS.md</a>.</p>
+  </div></div>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th scope="col">ID</th>
+          <th scope="col">Invariant</th>
+          <th scope="col">Non-negotiable requirement</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>INV-1</code></td>
+          <td><strong>Dual-workload core</strong></td>
+          <td>One shared network for distributed inference (large dense and MoE models) and distributed training across heterogeneous consumer hardware. No single donor holds a full frontier model.</td>
+        </tr>
+        <tr>
+          <td><code>INV-2</code></td>
+          <td><strong>Permissionless &amp; censorship-resistant</strong></td>
+          <td>Zero accounts, zero KYC, and zero runtime dependency on centralized model hubs. Weights, checkpoints, and public datasets are BLAKE3 content-addressed Merkle shards mirrored peer-to-peer with no single kill switch.</td>
+        </tr>
+        <tr>
+          <td><code>INV-3</code></td>
+          <td><strong>Network anonymity by default</strong></td>
+          <td>All production peer traffic runs over Tor v3 onion circuits with per-session stream isolation and pinned Ed25519 peer identities. Zero clearnet fallback, zero external DNS lookups, client dials out only. Loopback harnesses are test-only.</td>
+        </tr>
+        <tr>
+          <td><code>INV-4</code></td>
+          <td><strong>Tiered confidentiality (fail-closed)</strong></td>
+          <td>Tier 0 gives unlinkable Tor transport and local tokenization/sampling but explicitly warns that route operators see activations. Tier 1 requires hardware-attested enclaves or benchmarked crypto and fails closed locally with zero bytes sent when unavailable.</td>
+        </tr>
+        <tr>
+          <td><code>INV-5</code></td>
+          <td><strong>Verified inference &amp; failover</strong></td>
+          <td>Never trust unchecked remote outputs. Verify via deterministic replay or calibrated probabilistic spot-checking (plus exact integer checks on tokens and MoE router indices). Commit locally before revealing tokens; replay from the committed prefix on peer failure.</td>
+        </tr>
+        <tr>
+          <td><code>INV-6</code></td>
+          <td><strong>Verifiable, Byzantine-resilient training</strong></td>
+          <td>Every training round binds <code>(parent_checkpoint, data_manifest, step_id, hyperparams) → child_checkpoint</code> idempotently. WAN aggregation enforces Byzantine filtering (norm clipping, trimmed mean / geometric median, validation gating) and replay audits.</td>
+        </tr>
+        <tr>
+          <td><code>INV-7</code></td>
+          <td><strong>Donor host safety</strong></td>
+          <td>Lending hardware never grants remote code execution. Workers run a closed, versioned op set inside an isolated subprocess with read-only weight mounts, hard RAM/VRAM/CPU/time caps, and zero direct network access.</td>
+        </tr>
+        <tr>
+          <td><code>INV-8</code></td>
+          <td><strong>Reciprocity first, anonymous incentives later</strong></td>
+          <td>Core network operates permissionlessly on volunteer and reciprocal compute sharing with zero wallet or mint blockers on the critical path. Any future paid layer must be decoupled, non-custodial, and leak no route topology.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band grey" id="security"><div class="wrap">
+  <div class="split"><h2>Negative security suite</h2><div class="text">
+    <p class="lead">Happy-path tests are not enough. Every security boundary maps to an explicit attack or fault test (<code>S1</code>–<code>S10</code>).</p>
+    <p>Pull requests must never weaken or bypass these checks to pass a benchmark or turn CI green. Full threat model and private vulnerability reporting instructions live in <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+  </div></div>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th scope="col">ID</th>
+          <th scope="col">Injected fault or attack</th>
+          <th scope="col">What the test proves</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>S1</code></td>
+          <td>Dead Tor proxy, external DNS trap, wrong pinned Ed25519 key, dropped stream isolation, or clearnet IP peer address.</td>
+          <td>Immediate stop with zero direct sockets, zero external DNS queries, and zero clearnet fallback.</td>
+        </tr>
+        <tr>
+          <td><code>S2</code></td>
+          <td>Oversize frame header, malformed tensor dimensions, 1-bit corrupted shard byte, or symlink/path traversal in manifest.</td>
+          <td>Bounded rejection before payload allocation or shard mount, with zero implicit downloads.</td>
+        </tr>
+        <tr>
+          <td><code>S3</code></td>
+          <td>Flipped logit bit (even preserving argmax), wrong MoE expert index, missing layer range, or corrupted KV/draft rewind.</td>
+          <td>Rejected by the exact/tolerance verifier; step never commits and the bad peer is excluded for the session.</td>
+        </tr>
+        <tr>
+          <td><code>S4</code></td>
+          <td>Peer advertises 10× fake speed, duplicate peer IDs appear in directory, or the eligible peer pool is exhausted.</td>
+          <td>Randomized draw distribution stays unaffected by fake speed; duplicates are dropped; exhausted pools fail cleanly.</td>
+        </tr>
+        <tr>
+          <td><code>S5</code></td>
+          <td>Worker dies pre-commit or post-commit, a late reply from a killed attempt arrives after replacement, or client crashes mid-turn.</td>
+          <td>Attempt closes, KV reservations free, standby replays the committed prefix cleanly, late replies drop, and zero duplicate tokens commit.</td>
+        </tr>
+        <tr>
+          <td><code>S6</code></td>
+          <td>Canary secret, prompt, and route markers injected across normal runs, cancellations, and crashes.</td>
+          <td>Zero canary markers appear in logs, crash dumps, or telemetry; all sockets and memory reservations are released.</td>
+        </tr>
+        <tr>
+          <td><code>S7</code></td>
+          <td>Kill any single bootstrap authority, directory node, or shard seed mirror.</td>
+          <td>A fresh client still verifies manifests, discovers peers, fetches shards, and completes inference or training.</td>
+        </tr>
+        <tr>
+          <td><code>S8</code></td>
+          <td>Tier 1 confidential request sent when no attested TEE route exists (or when an attestation quote is invalid).</td>
+          <td>Local refusal before opening any request-shaped packet, with zero silent downgrade to Tier 0.</td>
+        </tr>
+        <tr>
+          <td><code>S9</code></td>
+          <td>Malicious training worker submits a 100× poisoned gradient, random noise, duplicate <code>(parent, round_id)</code> update, or fails replay audit.</td>
+          <td>Poisoned update is filtered by the Byzantine aggregator or validation gate; duplicates reject; cheating peer is evicted cleanly.</td>
+        </tr>
+        <tr>
+          <td><code>S10</code></td>
+          <td>Worker tries an outbound socket connect, filesystem write outside scratch, memory bomb beyond cap, or unsupported op.</td>
+          <td>Blocked by OS sandbox, resource limits, or closed op table; supervisor kills the worker cleanly and frees resources.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band" id="status"><div class="wrap">
+  <div class="split"><h2>Current build status</h2><div class="text">
+    <p class="lead">An honest snapshot of what runs and passes in CI today versus what is actively being built next.</p>
+    <p>Everything marked working below is backed by automated tests in the repository. For live open issues, recent commits, and milestone tracking, see the <a href="progress.html">Progress page</a>.</p>
+  </div></div>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th scope="col">Area</th>
+          <th scope="col">Status today</th>
+          <th scope="col">What runs in CI vs. what comes next</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Transport &amp; framing</strong><br><code>pu-proto</code>, <code>pu-net</code></td>
+          <td><strong>Working</strong></td>
+          <td>Bounded binary <code>PU01</code> framing, Tor v3 <code>.onion</code> dialer/listener, per-session stream isolation, pinned Ed25519 TLS 1.3, and zero clearnet fallback (<code>S1</code>, <code>S2</code>) pass in automated Rust tests.</td>
+        </tr>
+        <tr>
+          <td><strong>Content-addressed shards</strong><br><code>pu-shards</code></td>
+          <td><strong>Working</strong></td>
+          <td>BLAKE3 Merkle manifests and <code>safetensors</code> layer splitter/verifier with strict bounds and path checks pass in Rust and cross-language contract tests.</td>
+        </tr>
+        <tr>
+          <td><strong>Isolated worker sandbox</strong><br><code>pu-sandbox</code>, <code>pu-supervisor</code>, <code>pu_worker</code></td>
+          <td><strong>Working (Linux CPU)</strong></td>
+          <td>Linux Landlock, seccomp, and no-network namespace sandbox runs real PyTorch transformer layer splits. Opt-in NVIDIA CUDA/BF16 pass-through is implemented and CPU-tested; live multi-host GPU verification is next.</td>
+        </tr>
+        <tr>
+          <td><strong>End-to-end node &amp; live Tor pilot</strong><br><code>pu-node</code>, <code>pu-client</code>, <code>pu-verify</code></td>
+          <td><strong>Working (single-host Tor CPU)</strong></td>
+          <td>Runnable <code>pu-node donor</code>, <code>client</code>, and <code>pilot</code> binary. Single-host private C-Tor pilot matches single-process PyTorch reference token-for-token with crash, timeout, and fault failover (<code>INV-5</code>, <code>S5</code>, <code>S10</code>) in Linux CI.</td>
+        </tr>
+        <tr>
+          <td><strong>Distributed training prototype</strong><br><code>pu_diloco</code></td>
+          <td><strong>Working (local prototype)</strong></td>
+          <td>WAN-tolerant DiLoCo outer-step training loop with Byzantine-robust filtering and BLAKE3 <code>parent → child</code> checkpoint lineage passes locally in <code>pytest</code>. Multi-host Tor wiring is next.</td>
+        </tr>
+        <tr>
+          <td><strong>Multi-host network &amp; backends</strong></td>
+          <td><strong>Building next</strong></td>
+          <td>Onion-DHT peer discovery, two-host+ real GPU pilots, Apple Silicon (MLX/MPS) and llama.cpp worker backends, sparse MoE routing, and a loopback OpenAI-compatible HTTP API.</td>
+        </tr>
+        <tr>
+          <td><strong>Confidential compute tier</strong><br><code>Tier 1</code></td>
+          <td><strong>Fail-closed stub</strong></td>
+          <td>Requests for Tier 1 fail closed locally (<code>CONFIDENTIAL_UNAVAILABLE</code>, 0 bytes sent, verified by <code>S8</code>) until attested hardware enclave routing is built.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band grey" id="agents"><div class="wrap">
+  <div class="split"><h2>Coding agent rules</h2><div class="text">
+    <p class="lead">Human-reviewed PRs assisted by coding agents are welcome when they follow <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/AGENTS.md">AGENTS.md</a>.</p>
+    <p>Keep context tight: read <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/CODEBASE_MAP.md">docs/CODEBASE_MAP.md</a>, <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/INVARIANTS.md">INVARIANTS.md</a>, and <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/ARCHITECTURE.md">ARCHITECTURE.md</a> first, then only open the deep crate manual inside <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/agent-docs/README.md">docs/agent-docs/</a> for the exact module you are touching.</p>
+  </div></div>
+
+  <div class="cols three">
+    <div>
+      <h3>Tight scope (&lt;500 LOC)</h3>
+      <p>Stay strictly inside your issue’s scope and aim for under <strong>500 changed lines</strong> per PR. Do not refactor unrelated modules, reformat untouched files, or invent unrequested abstractions. If a task grows larger, split it into smaller issues first.</p>
+    </div>
+    <div>
+      <h3>Real tests, zero mocks</h3>
+      <p>Never mock out BLAKE3 verification, tensor serialization, Tor routing, or PyTorch execution to fake a green check. Include both happy-path and failure-path tests under standard names (<code>test_&lt;topic&gt;.py</code>, <code>tests/&lt;topic&gt;.rs</code>).</p>
+    </div>
+    <div>
+      <h3>Paste real check output</h3>
+      <p>Run <code>python3 check.py</code>, <code>git diff --check</code>, and the Rust (<code>cargo clippy --workspace -- -D warnings</code>, <code>cargo test -p &lt;crate&gt;</code>), Python (<code>python3 -m pytest</code>), or site checks for every file you touched—and paste the real output in the PR description.</p>
+    </div>
+  </div>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th scope="col">Reference document</th>
+          <th scope="col">When to read it</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/AGENTS.md">AGENTS.md</a> &amp; <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/CLAUDE.md">CLAUDE.md</a></td>
+          <td>Required reading before an AI coding agent modifies any file in the repo.</td>
+        </tr>
+        <tr>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a></td>
+          <td>Issue claiming workflow, review expectations, and ADR rules for breaking changes.</td>
+        </tr>
+        <tr>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/PROTOCOL.md">docs/PROTOCOL.md</a> &amp; <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/TRAINING.md">docs/TRAINING.md</a></td>
+          <td>Wire framing, RPC field layouts, and distributed DiLoCo training specifications.</td>
+        </tr>
+        <tr>
+          <td><a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/agent-docs/README.md">docs/agent-docs/</a></td>
+          <td>Deep per-crate reference manuals (<code>pu-proto</code>, <code>pu-net</code>, <code>pu-shards</code>, <code>pu-sandbox</code>, <code>pu-ipc</code>, <code>pu-verify</code>, <code>pu-client</code>, <code>pu-gpu</code>, <code>pu-planner</code>, <code>pu-diloco</code>).</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="next"><div class="wrap"><h2>Ready to pick an issue or pair with your agent?</h2><a class="button" href="contribute.html">Start contributing</a></div></section>
+</main>
+<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="https://github.com/The-Permanent-Underclass/permanentunderclass">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
+</body>
+</html>

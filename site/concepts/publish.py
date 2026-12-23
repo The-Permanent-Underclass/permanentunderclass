@@ -60,7 +60,7 @@ def build():
             if key == "office" or not name.startswith("office"):
                 page = once(page, f'"{name}"', f'"{address}"')
         page = page.replace('href="index.html"', 'href="/"')
-        page = re.sub(r'href="(how-it-works|privacy|architecture|progress|contribute)\.html(#[\w-]+)?"', lambda m: f'href="/{m[1]}{m[2] or ""}"', page)
+        page = re.sub(r'href="(how-it-works|privacy|architecture|technical|docs|progress|contribute)\.html(#[\w-]+)?"', lambda m: f'href="/{m[1]}{m[2] or ""}"', page)
         assert not re.search(r"""<style|<script>|<[^>]+\s(style|on\w+)\s*=""", page), f"inline style or script in {key}: the live security policy blocks it"
         assert ".html\"" not in page and ".html#" not in page, f"unconverted link in {key}"
         (OUT / f"{key}.html").write_bytes(page.encode())

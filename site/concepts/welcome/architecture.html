@@ -11,46 +11,576 @@
 </head>
 <body class="architecture">
 <a class="skip" href="#content">Skip to content</a>
-<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html" aria-current="page">Architecture</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a></nav><button class="theme" type="button" role="switch" aria-checked="false" aria-label="Dark mode" title="Light or dark" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10zM11 1h2v4h-2zM11 19h2v4h-2zM1 11h4v2h-4zM19 11h4v2h-4zM3.5 4.9l1.4-1.4 2.9 2.9-1.4 1.4zM16.2 17.6l1.4-1.4 2.9 2.9-1.4 1.4zM3.5 19.1l2.9-2.9 1.4 1.4-2.9 2.9zM16.2 6.4l2.9-2.9 1.4 1.4-2.9 2.9z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A9 9 0 0 1 9.4 3.5a9 9 0 1 0 11.1 11.1z"/></svg></button></div></header>
+<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html" aria-current="page">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a></nav><button class="theme" type="button" role="switch" aria-checked="false" aria-label="Dark mode" title="Light or dark" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10zM11 1h2v4h-2zM11 19h2v4h-2zM1 11h4v2h-4zM19 11h4v2h-4zM3.5 4.9l1.4-1.4 2.9 2.9-1.4 1.4zM16.2 17.6l1.4-1.4 2.9 2.9-1.4 1.4zM3.5 19.1l2.9-2.9 1.4 1.4-2.9 2.9zM16.2 6.4l2.9-2.9 1.4 1.4-2.9 2.9z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A9 9 0 0 1 9.4 3.5a9 9 0 1 0 11.1 11.1z"/></svg></button></div></header>
 <main id="content" tabindex="-1">
 <section class="intro"><div class="wrap"><div class="split"><h1>System<br> architecture</h1><div class="text">
-  <p class="lead">A clean split between a Rust control plane (networking, safety, verification) and a Python/PyTorch execution plane (actual model math).</p>
-  <p>Every component below maps directly to real crates and packages you can build and test today in the repository.</p></div></div></div>
-  <svg class="bleed" viewBox="0 0 1440 270" role="img" aria-label="Four core subsystems: Rust Tor networking and framing, verified safetensors sharding, Linux worker sandbox and PyTorch layers, and distributed training."><rect x="0" y="50" width="354" height="220" fill="var(--main)" /><text x="177" y="148" fill="var(--on-main)" font-size="44" font-weight="300" text-anchor="middle">Rust Net</text><text x="177" y="192" fill="var(--on-main)" font-size="20" font-weight="600" text-anchor="middle">pu-proto · pu-net · pu-client</text><rect x="362" y="16" width="354" height="254" fill="var(--you)" /><text x="539" y="132" fill="var(--on-you)" font-size="44" font-weight="300" text-anchor="middle">Sandboxed ML</text><text x="539" y="176" fill="var(--on-you)" font-size="20" font-weight="600" text-anchor="middle">pu-sandbox · pu-supervisor</text><text x="539" y="210" fill="var(--second)" font-size="17" text-anchor="middle">python/pu_worker (PyTorch)</text><rect x="724" y="50" width="354" height="220" fill="var(--second)" /><text x="901" y="148" fill="var(--on-second)" font-size="44" font-weight="300" text-anchor="middle">Verified Data</text><text x="901" y="192" fill="var(--on-second)" font-size="20" font-weight="600" text-anchor="middle">pu-shards · pu-verify</text><rect x="1086" y="50" width="354" height="220" fill="var(--main)" /><text x="1263" y="148" fill="var(--on-main)" font-size="44" font-weight="300" text-anchor="middle">Training</text><text x="1263" y="192" fill="var(--on-main)" font-size="20" font-weight="600" text-anchor="middle">python/pu_diloco</text></svg></section>
-<nav class="local" data-spy aria-label="On this page"><div class="wrap"><a href="#inference">Inference</a><a href="#training">Training</a><a href="#verification">Safety &amp; checks</a><a href="#roadmap">Roadmap</a></div></nav>
-<section class="band" id="inference"><div class="wrap lab"><article><h2>Distributed inference</h2><p><code>crates/pu-node</code> wires together all M0–M1 crates into a runnable binary with three subcommands: <code>donor</code> (serves a slice of model layers over Tor), <code>client</code> (keeps prompt/tokenization local and coordinates the chain), and <code>pilot</code> (runs an automated multi-process Tor verification harness).</p><p>Each donor verifies local <code>safetensors</code> shards with BLAKE3 (<code>pu-shards</code>), spawns an isolated PyTorch worker (<code>pu-sandbox</code> + <code>python/pu_worker</code>), and publishes a Tor v3 onion service with pinned Ed25519 TLS 1.3 (<code>pu-net</code>). If a donor crashes or stalls mid-generation, <code>pu-client</code> replays from its local commit journal onto a standby peer.</p><details><summary>Exact crates involved</summary><p><code>crates/pu-node</code> (CLI &amp; pilot), <code>crates/pu-proto</code> (bounded binary framing), <code>crates/pu-net</code> (Tor v3 + TLS 1.3), <code>crates/pu-client</code> (routing, journal, failover), <code>crates/pu-supervisor</code> + <code>python/pu_worker</code> (split PyTorch execution), and <code>python/pu_planner</code> (memory &amp; cut sizing).</p></details></article>
-  <div class="bench"><fieldset><legend>Inspect inference modules</legend><input class="r-complete" type="radio" name="inf-profile" id="inf-node" checked><label for="inf-node">pu-node (End-to-end)</label><input class="r-missing" type="radio" name="inf-profile" id="inf-net"><label for="inf-net">pu-net &amp; pu-proto</label><input class="r-changed" type="radio" name="inf-profile" id="inf-worker"><label for="inf-worker">pu_worker (PyTorch)</label></fieldset>
-    <div class="states" aria-live="polite">
-      <div class="st st-complete"><dl><div class="a"><dt>Status</dt><dd>Verified</dd></div><div class="b"><dt>Tested today</dt><dd>Single-host Tor CPU</dd></div><div class="res"><dt>Next step</dt><dd>Two-host &amp; GPU</dd></div></dl><p>Runs a real 4-layer Hugging Face Llama model split across sandboxed donor processes over private C-Tor, matching single-process PyTorch token-for-token with crash and timeout recovery.</p></div>
-      <div class="st st-missing"><dl><div class="a"><dt>Transport</dt><dd>Tor v3 only</dd></div><div class="b"><dt>Auth</dt><dd>Pinned Ed25519</dd></div><div class="res"><dt>Clearnet</dt><dd>Blocked (S1)</dd></div></dl><p>Header-first binary framing checks message types, tensor shapes, and session byte quotas before allocating memory. Per-session stream isolation prevents route correlation.</p></div>
-      <div class="st st-changed"><dl><div class="a"><dt>Default</dt><dd>CPU FP32</dd></div><div class="b"><dt>Opt-in GPU</dt><dd>CUDA BF16/FP16</dd></div><div class="res"><dt>Network</dt><dd>Zero access</dd></div></dl><p>Small, readable Python/PyTorch stage worker (~720 LOC). Executes verified <code>safetensors</code> layers inside a Linux sandbox. Opt-in NVIDIA pass-through is built and ready for real GPU testing.</p></div>
-    </div></div></div></section>
-<section class="band grey" id="training"><div class="wrap lab"><article><h2>Distributed training</h2><p>Home internet links are far too slow to sync gradients on every step. <code>python/pu_diloco</code> implements a local-SGD / DiLoCo outer-step training prototype: workers run multiple training steps locally, then exchange compressed updates and verify them before advancing a shared checkpoint.</p><p>Before any update is accepted, the aggregator filters norm/cosine outliers, applies Byzantine-robust averaging, checks held-out evaluation loss, and links every new checkpoint cryptographically to its parent and dataset manifest via BLAKE3.</p><details><summary>Where training stands today</summary><p>Fully tested locally in Python/PyTorch (<code>pytest python/pu_diloco/tests</code>). Connecting it over multi-host Tor v3 and simplifying the codebase are active <code>M3</code> / contributor tracks.</p></details></article>
-  <div class="bench"><fieldset><legend>Inspect training stages</legend><input class="r-complete" type="radio" name="trn-case" id="trn-local" checked><label for="trn-local">Local steps</label><input class="r-missing" type="radio" name="trn-case" id="trn-filter"><label for="trn-filter">Byzantine filter</label><input class="r-changed" type="radio" name="trn-case" id="trn-chain"><label for="trn-chain">Checkpoint DAG</label></fieldset>
-    <div class="states" aria-live="polite">
-      <div class="st st-complete"><dl><div class="a"><dt>Method</dt><dd>DiLoCo / Local-SGD</dd></div><div class="b"><dt>Compression</dt><dd>FP16 / INT8</dd></div><div class="res"><dt>Status</dt><dd>Local prototype</dd></div></dl><p>Workers train locally on public deterministic dataset shards and only exchange compressed outer deltas, keeping WAN bandwidth low.</p></div>
-      <div class="st st-missing refused"><dl><div class="a"><dt>Poisoned updates</dt><dd>Filtered out</dd></div><div class="b"><dt>Replay check</dt><dd>Probabilistic audit</dd></div><div class="res"><dt>Bad peers</dt><dd>Rejected</dd></div></dl><p>Outlier filtering, trimmed averaging, and held-out evaluation gates stop malicious contributors from steering a shared training run.</p></div>
-      <div class="st st-changed"><dl><div class="a"><dt>Lineage</dt><dd>parent → child</dd></div><div class="b"><dt>Hashing</dt><dd>BLAKE3</dd></div><div class="res"><dt>Replays</dt><dd>Idempotent (S9)</dd></div></dl><p>Every checkpoint commits to its parent hash, dataset shard manifest, and hyperparameters so anyone can audit how a model was trained.</p></div>
-    </div></div></div></section>
-<section class="band" id="verification"><div class="wrap lab"><article><h2>Safety &amp; verification</h2><p>Every crate is tested against a concrete negative security suite (<code>S1</code>–<code>S10</code> in <code>SECURITY.md</code>): clearnet/DNS rejection, malformed frame bombs, corrupted shard bits, injected stage faults, late replies from killed workers, prompt-free logs, Tier 1 refusal, and worker sandbox escapes.</p><p>Linux CI runs real Rust builds, Clippy (<code>-D warnings</code>), unit/integration tests, PyTorch reference parity tests, DiLoCo tests, and the live single-host private C-Tor pilot.</p></article>
-  <div class="bench"><fieldset><legend>Inspect core safeguards</legend><input class="r-complete" type="radio" name="ver-case" id="ver-check" checked><label for="ver-check">pu-verify</label><input class="r-missing" type="radio" name="ver-case" id="ver-box"><label for="ver-box">pu-sandbox</label><input class="r-changed" type="radio" name="ver-case" id="ver-ci"><label for="ver-ci">Linux CI</label></fieldset>
-    <div class="states" aria-live="polite">
-      <div class="st st-complete"><dl><div class="a"><dt>Modes</dt><dd>Exact &amp; spot-check</dd></div><div class="b"><dt>Non-finite</dt><dd>Fail closed</dd></div><div class="res"><dt>Faults</dt><dd>Ban + failover</dd></div></dl><p>Validates donor outputs against exact replay or calibrated tolerance bounds and rotates to a standby donor when a fault is detected.</p></div>
-      <div class="st st-missing"><dl><div class="a"><dt>Network</dt><dd>Isolated netns</dd></div><div class="b"><dt>Files</dt><dd>Landlock RO</dd></div><div class="res"><dt>Syscalls</dt><dd>Seccomp filter</dd></div></dl><p>Worker processes cannot open sockets, read outside their verified shard directory, or exceed configured memory/wall-clock limits.</p></div>
-      <div class="st st-changed"><dl><div class="a"><dt>Checks</dt><dd>Rust + PyTorch</dd></div><div class="b"><dt>Tor pilot</dt><dd>Automated job</dd></div><div class="res"><dt>Docs</dt><dd>Link-checked</dd></div></dl><p>Pull requests run automated repo checks and Ubuntu Linux integration suites before merge.</p></div>
-    </div></div></div></section>
+  <p class="lead">Permanent Underclass pools consumer computers into an anonymous, fault-tolerant network for frontier inference and distributed training.</p>
+  <p>This page describes the complete system architecture end to end. For mathematical specifications see the <a href="technical.html">Technical reference</a>; for current repository documentation and live build status, see <a href="docs.html">Docs</a> and <a href="progress.html">Progress</a>.</p></div></div></div>
+  <svg class="bleed" viewBox="0 0 1440 240" role="img" aria-label="Four architectural layers: local client boundary, Tor v3 onion transport, sandboxed donor execution, and verification plus distributed training.">
+    <rect x="0" y="32" width="352" height="208" fill="var(--you)" />
+    <text x="36" y="88" fill="var(--on-you)" font-size="14" font-weight="600" letter-spacing="1.4">01 · CLIENT BOUNDARY</text>
+    <text x="36" y="138" fill="var(--on-you)" font-size="34" font-weight="300">Local Control</text>
+    <text x="36" y="176" fill="var(--on-you)" font-size="16" opacity="0.88">Tokenizer · Embeddings · Sampler</text>
+    <text x="36" y="202" fill="var(--on-you)" font-size="16" opacity="0.88">Commit journal · Local HTTP API</text>
+
+    <rect x="362" y="32" width="352" height="208" fill="var(--main)" />
+    <text x="398" y="88" fill="var(--on-main)" font-size="14" font-weight="600" letter-spacing="1.4">02 · TRANSPORT OVERLAY</text>
+    <text x="398" y="138" fill="var(--on-main)" font-size="34" font-weight="300">Tor v3 Network</text>
+    <text x="398" y="176" fill="var(--on-main)" font-size="16" opacity="0.9">Stream-isolated onion circuits</text>
+    <text x="398" y="202" fill="var(--on-main)" font-size="16" opacity="0.9">Pinned Ed25519 TLS 1.3 · Onion-DHT</text>
+
+    <rect x="724" y="32" width="352" height="208" fill="var(--second)" />
+    <text x="760" y="88" fill="var(--on-second)" font-size="14" font-weight="600" letter-spacing="1.4">03 · DONOR EXECUTION</text>
+    <text x="760" y="138" fill="var(--on-second)" font-size="34" font-weight="300">Sandboxed ML</text>
+    <text x="760" y="176" fill="var(--on-second)" font-size="16">Contiguous layer stages · KV cache</text>
+    <text x="760" y="202" fill="var(--on-second)" font-size="16">BLAKE3 shards · No-net OS sandbox</text>
+
+    <rect x="1086" y="32" width="354" height="208" fill="var(--scr)" />
+    <text x="1122" y="88" fill="var(--second)" font-size="14" font-weight="600" letter-spacing="1.4">04 · INTEGRITY &amp; LEARNING</text>
+    <text x="1122" y="138" fill="var(--scr-text)" font-size="34" font-weight="300">Verify &amp; Train</text>
+    <text x="1122" y="176" fill="var(--scr-text)" font-size="16" opacity="0.9">Spot-checking · Standby failover</text>
+    <text x="1122" y="202" fill="var(--scr-text)" font-size="16" opacity="0.9">Local-SGD DiLoCo · Checkpoint DAG</text>
+  </svg>
+</section>
+
+<nav class="local" data-spy aria-label="On this page"><div class="wrap"><a href="#overview">System overview</a><a href="#inference">Inference flow</a><a href="#verification">Verification &amp; failover</a><a href="#training">Distributed training</a><a href="#roadmap">Build modules</a></div></nav>
+
+<section class="band" id="overview"><div class="wrap">
+  <div class="split">
+    <h2>Two-plane node<br> architecture</h2>
+    <div class="text">
+      <p class="lead">Every node splits into a memory-safe control and transport daemon and an isolated machine-learning execution process.</p>
+      <p>The control plane owns Tor sockets, cryptographic peer identities, header-first frame parsing, shard integrity checks, and process supervision. The execution plane holds verified read-only model weights, runs a fixed set of tensor operations, and has no network access or host filesystem write permissions.</p>
+    </div>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 430" role="img" aria-label="Two-plane node diagram connecting a Client Node through the Tor v3 Onion Network to a Donor Node split into a Control Daemon and a Sandboxed ML Worker.">
+      <!-- Client Node container -->
+      <rect x="18" y="24" width="330" height="382" fill="var(--bg)" stroke="var(--rule)" stroke-width="2" />
+      <rect x="18" y="24" width="330" height="44" fill="var(--you)" />
+      <text x="36" y="52" fill="var(--on-you)" font-size="16" font-weight="600">CLIENT NODE (REQUESTER)</text>
+
+      <rect x="38" y="88" width="290" height="58" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <text x="54" y="113" fill="var(--ink)" font-size="15" font-weight="600">Local API &amp; CLI</text>
+      <text x="54" y="133" fill="var(--muted)" font-size="13">127.0.0.1 OpenAI API · Capability token</text>
+
+      <line x1="183" y1="146" x2="183" y2="164" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="178,160 188,160 183,168" fill="var(--ink)" />
+
+      <rect x="38" y="168" width="290" height="58" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="54" y="193" fill="var(--ink)" font-size="15" font-weight="600">Local Tokenizer &amp; Sampler</text>
+      <text x="54" y="213" fill="var(--muted)" font-size="13">Prompt text &amp; token choice stay on device</text>
+
+      <line x1="183" y1="226" x2="183" y2="244" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="178,240 188,240 183,248" fill="var(--ink)" />
+
+      <rect x="38" y="248" width="290" height="62" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <text x="54" y="274" fill="var(--ink)" font-size="15" font-weight="600">Session Orchestrator</text>
+      <text x="54" y="294" fill="var(--muted)" font-size="13">Cut planner · Commit journal · Failover</text>
+
+      <line x1="183" y1="310" x2="183" y2="328" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="178,324 188,324 183,332" fill="var(--ink)" />
+
+      <rect x="38" y="332" width="290" height="56" fill="var(--main)" />
+      <text x="54" y="356" fill="var(--on-main)" font-size="15" font-weight="600">Tor v3 Transport Daemon</text>
+      <text x="54" y="376" fill="var(--on-main)" font-size="13" opacity="0.9">Isolated circuits · Pinned Ed25519 TLS 1.3</text>
+
+      <!-- Tor v3 Network middle column -->
+      <rect x="404" y="96" width="212" height="238" fill="var(--scr)" />
+      <text x="510" y="138" fill="var(--second)" font-size="14" font-weight="600" text-anchor="middle" letter-spacing="1">TOR v3 OVERLAY</text>
+      <text x="510" y="172" fill="var(--scr-text)" font-size="18" font-weight="600" text-anchor="middle">Onion Circuits</text>
+      <line x1="432" y1="190" x2="588" y2="190" stroke="var(--second)" stroke-width="1" opacity="0.4" />
+      <text x="510" y="218" fill="var(--scr-text)" font-size="13" text-anchor="middle">Mutually pinned TLS 1.3</text>
+      <text x="510" y="242" fill="var(--scr-text)" font-size="13" text-anchor="middle">Per-session stream isolation</text>
+      <text x="510" y="266" fill="var(--scr-text)" font-size="13" text-anchor="middle">Header-first binary frames</text>
+      <text x="510" y="290" fill="var(--scr-text)" font-size="13" text-anchor="middle">Onion-DHT peer discovery</text>
+      <text x="510" y="314" fill="var(--second)" font-size="12" font-weight="600" text-anchor="middle">No clearnet · No external DNS</text>
+
+      <!-- Bidirectional arrows Client <-> Tor <-> Donor -->
+      <line x1="348" y1="215" x2="404" y2="215" stroke="var(--main)" stroke-width="3" />
+      <polygon points="396,209 406,215 396,221" fill="var(--main)" />
+      <polygon points="356,209 346,215 356,221" fill="var(--main)" />
+
+      <line x1="616" y1="215" x2="672" y2="215" stroke="var(--main)" stroke-width="3" />
+      <polygon points="664,209 674,215 664,221" fill="var(--main)" />
+      <polygon points="624,209 614,215 624,221" fill="var(--main)" />
+
+      <!-- Donor Node container -->
+      <rect x="672" y="24" width="390" height="382" fill="var(--bg)" stroke="var(--rule)" stroke-width="2" />
+      <rect x="672" y="24" width="390" height="44" fill="var(--main)" />
+      <text x="690" y="52" fill="var(--on-main)" font-size="16" font-weight="600">DONOR NODE (VOLUNTEER WORKER)</text>
+
+      <!-- Control Plane sub-box -->
+      <rect x="692" y="88" width="350" height="86" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="708" y="112" fill="var(--main)" font-size="12" font-weight="600" letter-spacing="0.8">CONTROL &amp; TRANSPORT PLANE</text>
+      <text x="708" y="136" fill="var(--ink)" font-size="15" font-weight="600">Daemon &amp; Process Supervisor</text>
+      <text x="708" y="158" fill="var(--muted)" font-size="13">Tor listener · Bounded framer · Quota &amp; timeout caps</text>
+
+      <!-- Local IPC boundary line -->
+      <line x1="692" y1="204" x2="1042" y2="204" stroke="var(--warn)" stroke-width="2" stroke-dasharray="6 5" />
+      <rect x="752" y="191" width="230" height="24" fill="var(--bg)" />
+      <text x="867" y="208" fill="var(--warn)" font-size="12" font-weight="600" text-anchor="middle">LOCAL IPC + SHARED MEMORY (CLOSED OPS)</text>
+
+      <line x1="867" y1="174" x2="867" y2="232" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="862,226 872,226 867,234" fill="var(--ink)" />
+
+      <!-- Execution Plane sub-box -->
+      <rect x="692" y="234" width="350" height="82" fill="var(--second)" />
+      <text x="708" y="257" fill="var(--on-second)" font-size="12" font-weight="600" letter-spacing="0.8">ISOLATED ML EXECUTION PLANE</text>
+      <text x="708" y="280" fill="var(--on-second)" font-size="15" font-weight="600">Sandboxed Tensor Worker</text>
+      <text x="708" y="301" fill="var(--on-second)" font-size="13">CPU / CUDA / Metal · No-net namespace · seccomp · rlimits</text>
+
+      <line x1="867" y1="316" x2="867" y2="336" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="862,324 872,324 867,316" fill="var(--ink)" />
+
+      <!-- Read-only weight store -->
+      <rect x="692" y="336" width="350" height="52" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <text x="708" y="360" fill="var(--ink)" font-size="15" font-weight="600">Read-Only Weight Store</text>
+      <text x="708" y="378" fill="var(--muted)" font-size="13">BLAKE3 Merkle verified safetensors · Landlock RO mount</text>
+    </svg>
+    <figcaption>Figure 1. Strict separation between the memory-safe Control &amp; Transport Plane and the Isolated ML Execution Plane. Untrusted network bytes never reach the tensor runtime directly.</figcaption>
+  </figure>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th>Plane</th>
+          <th>Primary Responsibilities</th>
+          <th>Isolation Boundary</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Control &amp; Transport Plane</strong></td>
+          <td>Tor v3 onion circuits, mutually pinned Ed25519 TLS 1.3, Onion-DHT discovery, header-first frame validation, BLAKE3 shard verification, session routing, commit journaling, and worker supervision.</td>
+          <td>Holds network sockets and peer keys, validates tensor dimensions and byte quotas before allocating buffers, and kills workers immediately on deadline or cap breach.</td>
+        </tr>
+        <tr>
+          <td><strong>Isolated ML Execution Plane</strong></td>
+          <td>Loads verified read-only <code>safetensors</code> layer shards, runs contiguous transformer and sparse MoE forward passes, manages bounded per-session KV caches, and executes local training steps.</td>
+          <td>Runs inside an empty network namespace with Landlock read-only mounts, a strict <code>seccomp</code> syscall allowlist, closed tensor operation dispatch, and hard RAM/VRAM/wall-clock caps.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band grey" id="inference"><div class="wrap">
+  <div class="split">
+    <h2>Distributed inference<br> across mixed hardware</h2>
+    <div class="text">
+      <p class="lead">Frontier open models require 400 to 600 GB of memory even when quantized—far beyond any single consumer GPU.</p>
+      <p>Permanent Underclass splits a model into contiguous ranges of full transformer layers across ordinary volunteer machines. Keeping each full layer intact on one donor avoids sending high-frequency all-reduce traffic across Tor, sending only compact hidden-state vectors between pipeline hops.</p>
+    </div>
+  </div>
+
+  <div class="cols three">
+    <div>
+      <h3>1. Plan layer cuts</h3>
+      <p>The client reads the model's signed manifest—exact per-layer byte sizes, legal cut boundaries, and per-token KV cache footprint—and maps contiguous layer spans onto available hardware classes while keeping peer selection strictly separate from capacity planning.</p>
+    </div>
+    <div>
+      <h3>2. Reserve &amp; route</h3>
+      <p>The client discovers eligible peers for each layer span via Onion-DHT, selects primary and standby donors through an unbiased randomized draw (immune to fake speed advertisements), and reserves bounded per-session KV cache upfront.</p>
+    </div>
+    <div>
+      <h3>3. Stream activations</h3>
+      <p>Your device converts the prompt into embeddings locally, streams compact hidden vectors across the Tor pipeline, and runs final sampling on your own machine. High-memory Macs collapse multiple stages into single hops to lower round-trip latency.</p>
+    </div>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 390" role="img" aria-label="Memory allocation bar chart comparing how 24 GB GPUs, 64 GB and 128 GB Apple Silicon Macs, and 80 GB Confidential Compute nodes divide weights, KV cache headroom, and runtime overhead for a 500 GB quantized 80-layer model.">
+      <!-- Title & Legend -->
+      <text x="20" y="28" fill="var(--ink)" font-size="16" font-weight="600">Memory Budget by Hardware Class (500 GB 4-bit Frontier Model · 80 Layers · ~6.25 GB/Layer)</text>
+      <rect x="20" y="44" width="16" height="14" fill="var(--main)" />
+      <text x="44" y="56" fill="var(--body)" font-size="13">Model Weights (Contiguous Layers)</text>
+      <rect x="290" y="44" width="16" height="14" fill="var(--second)" />
+      <text x="314" y="56" fill="var(--body)" font-size="13">KV Cache Headroom</text>
+      <rect x="476" y="44" width="16" height="14" fill="var(--you)" />
+      <text x="500" y="56" fill="var(--body)" font-size="13">OS / Runtime / Enclave Overhead</text>
+
+      <!-- Chart gridlines: x=260 is 0 GB, x=900 is 128 GB (5px per GB) -->
+      <line x1="260" y1="80" x2="260" y2="338" stroke="var(--rule)" stroke-width="1.5" />
+      <line x1="380" y1="80" x2="380" y2="338" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+      <line x1="580" y1="80" x2="580" y2="338" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+      <line x1="660" y1="80" x2="660" y2="338" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+      <line x1="900" y1="80" x2="900" y2="338" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+
+      <!-- Row 1: 24 GB Consumer GPU (18.75 GB weights = 94px, 3.25 GB KV = 16px, 2 GB OS = 10px -> total 120px) -->
+      <text x="20" y="114" fill="var(--ink)" font-size="15" font-weight="600">24 GB Consumer GPU</text>
+      <text x="20" y="134" fill="var(--muted)" font-size="13">RTX 3090 / 4090 class</text>
+      <rect x="260" y="96" width="94" height="40" fill="var(--main)" />
+      <rect x="354" y="96" width="16" height="40" fill="var(--second)" />
+      <rect x="370" y="96" width="10" height="40" fill="var(--you)" />
+      <text x="394" y="113" fill="var(--ink)" font-size="14" font-weight="600">3 layers (18.8 GB)</text>
+      <text x="394" y="131" fill="var(--muted)" font-size="13">3.2 GB KV · ~27 nodes homogeneous</text>
+
+      <!-- Row 2: 64 GB Apple Silicon (43.75 GB weights = 219px, 12.25 GB KV = 61px, 8 GB OS = 40px -> total 320px) -->
+      <text x="20" y="178" fill="var(--ink)" font-size="15" font-weight="600">64 GB Apple Silicon</text>
+      <text x="20" y="198" fill="var(--muted)" font-size="13">Unified memory Mac</text>
+      <rect x="260" y="160" width="219" height="40" fill="var(--main)" />
+      <text x="369" y="185" fill="var(--on-main)" font-size="13" font-weight="600" text-anchor="middle">7 layers · 43.8 GB</text>
+      <rect x="479" y="160" width="61" height="40" fill="var(--second)" />
+      <rect x="540" y="160" width="40" height="40" fill="var(--you)" />
+      <text x="594" y="177" fill="var(--ink)" font-size="14" font-weight="600">12.2 GB KV</text>
+      <text x="594" y="195" fill="var(--muted)" font-size="13">~12 nodes full model</text>
+
+      <!-- Row 3: 80 GB Confidential Compute Node (62.5 GB weights = 313px, 12.5 GB KV = 62px, 5 GB enclave = 25px -> total 400px) -->
+      <text x="20" y="242" fill="var(--ink)" font-size="15" font-weight="600">80 GB Attested GPU</text>
+      <text x="20" y="262" fill="var(--muted)" font-size="13">Tier 1 Confidential Compute</text>
+      <rect x="260" y="224" width="313" height="40" fill="var(--main)" />
+      <text x="416" y="249" fill="var(--on-main)" font-size="13" font-weight="600" text-anchor="middle">10 layers · 62.5 GB</text>
+      <rect x="573" y="224" width="62" height="40" fill="var(--second)" />
+      <rect x="635" y="224" width="25" height="40" fill="var(--you)" />
+      <text x="674" y="241" fill="var(--ink)" font-size="14" font-weight="600">12.5 GB KV</text>
+      <text x="674" y="259" fill="var(--muted)" font-size="13">~8 attested nodes (Tier 1)</text>
+
+      <!-- Row 4: 128 GB Apple Silicon (93.75 GB weights = 469px, 22.25 GB KV = 111px, 12 GB OS = 60px -> total 640px) -->
+      <text x="20" y="306" fill="var(--ink)" font-size="15" font-weight="600">128 GB Apple Silicon</text>
+      <text x="20" y="326" fill="var(--muted)" font-size="13">High-RAM Mac Studio / Pro</text>
+      <rect x="260" y="288" width="469" height="40" fill="var(--main)" />
+      <text x="494" y="313" fill="var(--on-main)" font-size="13" font-weight="600" text-anchor="middle">15 layers · 93.8 GB</text>
+      <rect x="729" y="288" width="111" height="40" fill="var(--second)" />
+      <text x="784" y="313" fill="var(--on-second)" font-size="12" font-weight="600" text-anchor="middle">22.2 GB KV</text>
+      <rect x="840" y="288" width="60" height="40" fill="var(--you)" />
+      <text x="916" y="305" fill="var(--ink)" font-size="14" font-weight="600">~6 nodes</text>
+      <text x="916" y="323" fill="var(--muted)" font-size="13">Hop-collapsing</text>
+
+      <!-- X-axis labels -->
+      <text x="260" y="362" fill="var(--muted)" font-size="12" text-anchor="middle">0 GB</text>
+      <text x="380" y="362" fill="var(--muted)" font-size="12" text-anchor="middle">24 GB</text>
+      <text x="580" y="362" fill="var(--muted)" font-size="12" text-anchor="middle">64 GB</text>
+      <text x="660" y="362" fill="var(--muted)" font-size="12" text-anchor="middle">80 GB</text>
+      <text x="900" y="362" fill="var(--muted)" font-size="12" text-anchor="middle">128 GB</text>
+    </svg>
+    <figcaption>Figure 2. Contiguous layer allocation across heterogeneous consumer and confidential hardware classes. Mixed pipelines pair high-memory Macs that collapse Tor hops with plentiful 24 GB GPUs that cover scarce spans and warm standbys.</figcaption>
+  </figure>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th>Hardware Class</th>
+          <th>Usable Budget</th>
+          <th>Typical Span</th>
+          <th>Pipeline Role</th>
+          <th>Privacy Tier</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>24 GB Consumer GPU</strong></td>
+          <td>~22 GB VRAM</td>
+          <td>2–4 layers</td>
+          <td>Fast matrix compute, scarce-block coverage, standby redundancy, and spot-check auditing.</td>
+          <td>Tier 0</td>
+        </tr>
+        <tr>
+          <td><strong>64–128 GB Apple Silicon</strong></td>
+          <td>56–116 GB unified</td>
+          <td>7–15 layers</td>
+          <td>Collapses multiple stages into a single node to cut Tor round-trip latency and hold deep KV caches.</td>
+          <td>Tier 0</td>
+        </tr>
+        <tr>
+          <td><strong>80 GB Confidential GPU</strong></td>
+          <td>~75 GB enclave</td>
+          <td>9–11 layers</td>
+          <td>Hardware-attested execution with encrypted KV state and activations inside CPU + GPU enclaves.</td>
+          <td>Tier 0 &amp; Tier 1</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band" id="verification"><div class="wrap">
+  <div class="split">
+    <h2>Verification &amp;<br> mid-stream failover</h2>
+    <div class="text">
+      <p class="lead">Because volunteers are anonymous and home connections drop without warning, integrity checks and recovery are built directly into the client protocol.</p>
+      <p>The client verifies stage outputs using exact replay or randomized spot-checking, writes every confirmed token to a local commit journal before displaying it, and swaps crashed or dishonest peers onto standby donors without restarting your answer.</p>
+    </div>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 440" role="img" aria-label="Flow diagram showing normal inference with independent spot-check verification on the top track, and mid-stream failover to a standby donor on the bottom track.">
+      <!-- Track 1 label -->
+      <rect x="20" y="18" width="310" height="28" fill="var(--main)" />
+      <text x="34" y="37" fill="var(--on-main)" font-size="13" font-weight="600">TRACK A · NORMAL EXECUTION &amp; SPOT-CHECK</text>
+
+      <!-- Track 1 nodes -->
+      <rect x="20" y="64" width="180" height="74" fill="var(--you)" />
+      <text x="110" y="96" fill="var(--on-you)" font-size="15" font-weight="600" text-anchor="middle">Client + Journal</text>
+      <text x="110" y="118" fill="var(--on-you)" font-size="12" text-anchor="middle" opacity="0.88">Embed · Commit · Reveal</text>
+
+      <line x1="200" y1="101" x2="256" y2="101" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="250,95 260,101 250,107" fill="var(--ink)" />
+
+      <rect x="260" y="64" width="160" height="74" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="340" y="96" fill="var(--ink)" font-size="15" font-weight="600" text-anchor="middle">Stage 1</text>
+      <text x="340" y="118" fill="var(--muted)" font-size="12" text-anchor="middle">Layers 0..25</text>
+
+      <line x1="420" y1="101" x2="476" y2="101" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="470,95 480,101 470,107" fill="var(--ink)" />
+
+      <rect x="480" y="64" width="160" height="74" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="560" y="96" fill="var(--ink)" font-size="15" font-weight="600" text-anchor="middle">Stage 2</text>
+      <text x="560" y="118" fill="var(--muted)" font-size="12" text-anchor="middle">Layers 26..52</text>
+
+      <line x1="640" y1="101" x2="696" y2="101" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="690,95 700,101 690,107" fill="var(--ink)" />
+
+      <rect x="700" y="64" width="160" height="74" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="780" y="96" fill="var(--ink)" font-size="15" font-weight="600" text-anchor="middle">Stage 3</text>
+      <text x="780" y="118" fill="var(--muted)" font-size="12" text-anchor="middle">Layers 53..79</text>
+
+      <line x1="860" y1="101" x2="916" y2="101" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="910,95 920,101 910,107" fill="var(--ink)" />
+
+      <rect x="920" y="64" width="140" height="74" fill="var(--main)" />
+      <text x="990" y="96" fill="var(--on-main)" font-size="15" font-weight="600" text-anchor="middle">Commit</text>
+      <text x="990" y="118" fill="var(--on-main)" font-size="12" text-anchor="middle">Persist → Stream</text>
+
+      <!-- Spot-check branch -->
+      <line x1="560" y1="138" x2="560" y2="168" stroke="var(--main)" stroke-width="2" stroke-dasharray="5 4" />
+      <polygon points="555,163 565,163 560,171" fill="var(--main)" />
+      <rect x="370" y="172" width="380" height="46" fill="var(--second)" />
+      <text x="560" y="193" fill="var(--on-second)" font-size="14" font-weight="600" text-anchor="middle">Independent Auditor (Exact Replay or Spot-Check p)</text>
+      <text x="560" y="211" fill="var(--on-second)" font-size="12" text-anchor="middle">Exact check on token &amp; expert IDs · Bounded L2 &amp; cosine tolerance</text>
+
+      <!-- Divider -->
+      <line x1="20" y1="242" x2="1060" y2="242" stroke="var(--rule)" stroke-width="1.5" />
+
+      <!-- Track 2 label -->
+      <rect x="20" y="262" width="352" height="28" fill="var(--warn)" />
+      <text x="34" y="281" fill="var(--on-warn)" font-size="13" font-weight="600">TRACK B · MID-STREAM FAILOVER ON CRASH OR FAULT</text>
+
+      <!-- Track 2 steps -->
+      <rect x="20" y="308" width="215" height="106" fill="var(--panel)" stroke="var(--warn)" stroke-width="2" />
+      <text x="36" y="334" fill="var(--warn)" font-size="13" font-weight="600">1. FAULT DETECTED</text>
+      <text x="36" y="358" fill="var(--ink)" font-size="14" font-weight="600">Stage 2 drops / fails</text>
+      <text x="36" y="378" fill="var(--muted)" font-size="12">Timeout, disconnect, or</text>
+      <text x="36" y="395" fill="var(--muted)" font-size="12">tolerance mismatch</text>
+
+      <line x1="235" y1="361" x2="269" y2="361" stroke="var(--warn)" stroke-width="2.5" />
+      <polygon points="264,355 274,361 264,367" fill="var(--warn)" />
+
+      <rect x="274" y="308" width="230" height="106" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <text x="290" y="334" fill="var(--main)" font-size="13" font-weight="600">2. FREEZE &amp; FENCE</text>
+      <text x="290" y="358" fill="var(--ink)" font-size="14" font-weight="600">generation ← g + 1</text>
+      <text x="290" y="378" fill="var(--muted)" font-size="12">Exclude faulty peer for session</text>
+      <text x="290" y="395" fill="var(--muted)" font-size="12">Drop stale packets from attempt g</text>
+
+      <line x1="504" y1="361" x2="538" y2="361" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="533,355 543,361 533,367" fill="var(--ink)" />
+
+      <rect x="543" y="308" width="245" height="106" fill="var(--second)" />
+      <text x="559" y="334" fill="var(--on-second)" font-size="13" font-weight="600">3. STANDBY REPLAY</text>
+      <text x="559" y="358" fill="var(--on-second)" font-size="14" font-weight="600">Promote Standby 2</text>
+      <text x="559" y="378" fill="var(--on-second)" font-size="12">Replay committed prefix from</text>
+      <text x="559" y="395" fill="var(--on-second)" font-size="12">client journal to rebuild KV cache</text>
+
+      <line x1="788" y1="361" x2="822" y2="361" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="817,355 827,361 817,367" fill="var(--ink)" />
+
+      <rect x="827" y="308" width="233" height="106" fill="var(--main)" />
+      <text x="843" y="334" fill="var(--on-main)" font-size="13" font-weight="600">4. RESUME STREAM</text>
+      <text x="843" y="358" fill="var(--on-main)" font-size="14" font-weight="600">Continue token output</text>
+      <text x="843" y="378" fill="var(--on-main)" font-size="12">Uninterrupted sequence with</text>
+      <text x="843" y="395" fill="var(--on-main)" font-size="12">consistent rolling KV anchors</text>
+    </svg>
+    <figcaption>Figure 3. Verification and recovery lifecycle. Exact replay serves identical hardware classes; probabilistic spot-checking verifies heterogeneous rings; monotonic generation counters fence off late frames from dead peers.</figcaption>
+  </figure>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th>Failure Condition</th>
+          <th>Detection Signal</th>
+          <th>Protocol Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Donor crash or stall</strong></td>
+          <td>Per-step deadline expires or Tor stream closes.</td>
+          <td>Cancel in-flight work, release downstream KV reservations, increment <code>generation</code>, and promote a warm standby donor.</td>
+        </tr>
+        <tr>
+          <td><strong>Corrupted activations</strong></td>
+          <td>Non-finite value (<code>NaN</code>/<code>Inf</code>) or L2/cosine tolerance failure on spot-check.</td>
+          <td>Reject uncommitted output, ban the peer for the session, and replay from the last committed journal cursor on a clean donor.</td>
+        </tr>
+        <tr>
+          <td><strong>Wrong MoE expert routing</strong></td>
+          <td>Discrete <code>moe_expert_ids</code> mismatch against auditor replay.</td>
+          <td>Fail immediately—discrete indices require bit-exact equality across hardware classes—and rotate to a replacement stage.</td>
+        </tr>
+        <tr>
+          <td><strong>Late packet after failover</strong></td>
+          <td>Incoming frame carries stale <code>generation</code> or <code>attempt_id</code>.</td>
+          <td>Discard before reaching the worker or sampler so dead attempts never splice into live state.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band grey" id="training"><div class="wrap">
+  <div class="split">
+    <h2>WAN-tolerant<br> distributed training</h2>
+    <div class="text">
+      <p class="lead">Home broadband and Tor circuits cannot sustain datacenter per-step gradient synchronization, so training moves synchronization to an outer loop.</p>
+      <p>Donor machines train locally for dozens to hundreds of inner optimization steps on disjoint public dataset shards, then exchange compressed outer deltas through Byzantine-robust aggregation and held-out validation before advancing a cryptographically linked checkpoint chain.</p>
+    </div>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 330" role="img" aria-label="Five-stage distributed training pipeline: local inner steps, compressed outer delta commit-reveal, outlier filtering and trimmed mean, held-out evaluation gate, and BLAKE3 checkpoint chain.">
+      <!-- Step 1 -->
+      <rect x="16" y="38" width="184" height="214" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <rect x="16" y="38" width="184" height="34" fill="var(--main)" />
+      <text x="108" y="60" fill="var(--on-main)" font-size="13" font-weight="600" text-anchor="middle">1 · LOCAL INNER STEPS</text>
+      <rect x="32" y="88" width="152" height="32" fill="var(--bg)" stroke="var(--rule)" />
+      <text x="108" y="109" fill="var(--ink)" font-size="13" font-weight="600" text-anchor="middle">Worker A · H steps</text>
+      <rect x="32" y="130" width="152" height="32" fill="var(--bg)" stroke="var(--rule)" />
+      <text x="108" y="151" fill="var(--ink)" font-size="13" font-weight="600" text-anchor="middle">Worker B · H steps</text>
+      <rect x="32" y="172" width="152" height="32" fill="var(--bg)" stroke="var(--warn)" stroke-width="1.5" />
+      <text x="108" y="193" fill="var(--warn)" font-size="13" font-weight="600" text-anchor="middle">Outlier C · Poisoned</text>
+      <text x="108" y="232" fill="var(--muted)" font-size="12" text-anchor="middle">Disjoint BLAKE3 shards</text>
+
+      <line x1="200" y1="145" x2="226" y2="145" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="222,139 232,145 222,151" fill="var(--ink)" />
+
+      <!-- Step 2 -->
+      <rect x="232" y="38" width="184" height="214" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <rect x="232" y="38" width="184" height="34" fill="var(--second)" />
+      <text x="324" y="60" fill="var(--on-second)" font-size="13" font-weight="600" text-anchor="middle">2 · DELTA EXCHANGE</text>
+      <text x="324" y="106" fill="var(--ink)" font-size="15" font-weight="600" text-anchor="middle">Δ = θ_parent − θ_local</text>
+      <text x="324" y="134" fill="var(--muted)" font-size="12" text-anchor="middle">FP16 / INT8 quantization</text>
+      <text x="324" y="154" fill="var(--muted)" font-size="12" text-anchor="middle">+ local error feedback</text>
+      <rect x="248" y="174" width="152" height="56" fill="var(--bg)" stroke="var(--rule)" />
+      <text x="324" y="197" fill="var(--ink)" font-size="12" font-weight="600" text-anchor="middle">Commit-Before-Reveal</text>
+      <text x="324" y="216" fill="var(--muted)" font-size="11" text-anchor="middle">Signed BLAKE3 hash first</text>
+
+      <line x1="416" y1="145" x2="442" y2="145" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="438,139 448,145 438,151" fill="var(--ink)" />
+
+      <!-- Step 3 -->
+      <rect x="448" y="38" width="184" height="214" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <rect x="448" y="38" width="184" height="34" fill="var(--you)" />
+      <text x="540" y="60" fill="var(--on-you)" font-size="13" font-weight="600" text-anchor="middle">3 · ROBUST FILTER</text>
+      <text x="540" y="104" fill="var(--ink)" font-size="14" font-weight="600" text-anchor="middle">Norm &amp; Cosine Gate</text>
+      <rect x="466" y="120" width="148" height="32" fill="var(--warn)" />
+      <text x="540" y="141" fill="var(--on-warn)" font-size="12" font-weight="600" text-anchor="middle">Drop Outlier C</text>
+      <text x="540" y="182" fill="var(--ink)" font-size="14" font-weight="600" text-anchor="middle">Trimmed Mean</text>
+      <text x="540" y="204" fill="var(--muted)" font-size="12" text-anchor="middle">Coordinate-wise trim</text>
+      <text x="540" y="222" fill="var(--muted)" font-size="12" text-anchor="middle">Outer Nesterov step</text>
+
+      <line x1="632" y1="145" x2="658" y2="145" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="654,139 664,145 654,151" fill="var(--ink)" />
+
+      <!-- Step 4 -->
+      <rect x="664" y="38" width="184" height="214" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <rect x="664" y="38" width="184" height="34" fill="var(--second)" />
+      <text x="756" y="60" fill="var(--on-second)" font-size="13" font-weight="600" text-anchor="middle">4 · EVAL &amp; AUDIT</text>
+      <text x="756" y="108" fill="var(--ink)" font-size="14" font-weight="600" text-anchor="middle">Held-Out Loss Gate</text>
+      <text x="756" y="130" fill="var(--muted)" font-size="12" text-anchor="middle">Verify candidate improves</text>
+      <text x="756" y="148" fill="var(--muted)" font-size="12" text-anchor="middle">on pinned eval shard</text>
+      <line x1="686" y1="168" x2="826" y2="168" stroke="var(--rule)" />
+      <text x="756" y="192" fill="var(--ink)" font-size="13" font-weight="600" text-anchor="middle">Random Replay Audit</text>
+      <text x="756" y="212" fill="var(--muted)" font-size="12" text-anchor="middle">Evict peers failing replay</text>
+
+      <line x1="848" y1="145" x2="874" y2="145" stroke="var(--ink)" stroke-width="2.5" />
+      <polygon points="870,139 880,145 870,151" fill="var(--ink)" />
+
+      <!-- Step 5 -->
+      <rect x="880" y="38" width="184" height="214" fill="var(--scr)" />
+      <text x="972" y="64" fill="var(--second)" font-size="13" font-weight="600" text-anchor="middle">5 · CHECKPOINT DAG</text>
+      <rect x="900" y="84" width="144" height="36" fill="var(--main)" />
+      <text x="972" y="107" fill="var(--on-main)" font-size="13" font-weight="600" text-anchor="middle">H_(t-1) Parent</text>
+      <line x1="972" y1="120" x2="972" y2="142" stroke="var(--second)" stroke-width="2" />
+      <polygon points="967,138 977,138 972,146" fill="var(--second)" />
+      <rect x="900" y="146" width="144" height="44" fill="var(--second)" />
+      <text x="972" y="167" fill="var(--on-second)" font-size="13" font-weight="600" text-anchor="middle">H_t Child Root</text>
+      <text x="972" y="183" fill="var(--on-second)" font-size="11" text-anchor="middle">BLAKE3 Merkle Commit</text>
+      <text x="972" y="216" fill="var(--scr-text)" font-size="12" text-anchor="middle">Idempotent lineage</text>
+      <text x="972" y="234" fill="var(--scr-text)" font-size="12" text-anchor="middle">P2P shard distribution</text>
+
+      <!-- Bottom round feedback loop -->
+      <path d="M 972 252 L 972 294 L 108 294 L 108 258" fill="none" stroke="var(--main)" stroke-width="2" stroke-dasharray="6 5" />
+      <polygon points="102,262 108,252 114,262" fill="var(--main)" />
+      <rect x="390" y="280" width="300" height="26" fill="var(--bg)" />
+      <text x="540" y="298" fill="var(--main)" font-size="12" font-weight="600" text-anchor="middle">NEXT ROUND PINS H_t AS NEW PARENT CHECKPOINT</text>
+    </svg>
+    <figcaption>Figure 4. Outer-step distributed training round. Local inner optimization amortizes Tor latency by two orders of magnitude while norm clipping, trimmed averaging, and validation gating block poisoned updates.</figcaption>
+  </figure>
+
+  <div class="cols three">
+    <div>
+      <h3>Data- &amp; pipeline-parallel groups</h3>
+      <p>Models that fit on a single donor train via pure data-parallel Local-SGD. Larger frontier models group volunteers into small layer pipelines that complete <code>H</code> inner steps together before synchronizing outer pseudo-gradients across groups.</p>
+    </div>
+    <div>
+      <h3>Byzantine resilience</h3>
+      <p>Commit-before-reveal prevents adaptive gradient copying. Norm clipping, coordinate-wise trimmed averaging, held-out evaluation gating, and deterministic replay audits reject malicious workers before a checkpoint advances.</p>
+    </div>
+    <div>
+      <h3>Strict data separation</h3>
+      <p>Training rounds execute strictly on public, immutable dataset manifests verified by BLAKE3 root hash. User inference prompts are kept local to the requesting client and are never collected or routed into training corpora.</p>
+    </div>
+  </div>
+</div></section>
+
 <section class="band dark" id="roadmap"><div class="wrap">
-  <div class="split"><h2>Build roadmap</h2><div class="text">
-    <p class="lead">Clear milestones from local foundations to a real multi-host consumer network.</p>
-    <p>See live milestone progress, recent commits, and open starter issues on the <a href="progress.html">Progress Board</a>.</p></div></div>
+  <div class="split">
+    <h2>System modules</h2>
+    <div class="text">
+      <p class="lead">The complete platform is composed of six decoupled engineering modules, each governed by explicit wire contracts and automated negative security tests.</p>
+      <p>Track active development and claim open contributor work on the <a href="progress.html">Progress Board</a>, or inspect repository guides in <a href="docs.html">Docs</a>.</p>
+    </div>
+  </div>
   <ol class="milestones">
-    <li><span class="tag">M0 · Done</span><h3>Foundations &amp; two-node split</h3><p>Bounded binary wire framing (<code>pu-proto</code>), BLAKE3 <code>safetensors</code> sharding (<code>pu-shards</code>), model cut planner (<code>pu_planner</code>), two-process PyTorch split (<code>pu-supervisor</code> + <code>pu_worker</code>), and local DiLoCo prototype (<code>pu_diloco</code>).</p></li>
-    <li><span class="tag">M1 · Verified (Single-Host)</span><h3>Tor v3 transport, sandbox &amp; pu-node</h3><p>Tor v3 onion transport with pinned Ed25519 TLS 1.3 (<code>pu-net</code>), Linux worker sandbox (<code>pu-sandbox</code>), verification &amp; failover (<code>pu-verify</code>, <code>pu-client</code>), runnable <code>pu-node</code> binary, opt-in CUDA worker, and Linux CI.</p></li>
-    <li><span class="tag">M2 · Active Now</span><h3>Multi-host inference network</h3><p>Real two-host Tor &amp; NVIDIA GPU pilots, decentralized Onion-DHT peer discovery, Apple Silicon (MLX/MPS) donor backend, sparse MoE layer execution, and a local OpenAI-compatible HTTP API.</p></li>
-    <li><span class="tag">M3–M4 · Next</span><h3>WAN training &amp; Tier 1 enclaves</h3><p>Multi-host DiLoCo training over Tor with verified community checkpoints, codebase simplification, and dual-attested Tier 1 confidential compute routes.</p></li>
+    <li>
+      <span class="tag">Module 1</span>
+      <h3>Transport &amp; Discovery</h3>
+      <p>Tor v3 onion circuits with mutually pinned Ed25519 TLS 1.3, per-session and per-role stream isolation, header-first bounded wire framing, and decentralized Onion-DHT peer discovery without clearnet or external DNS fallback.</p>
+    </li>
+    <li>
+      <span class="tag">Module 2</span>
+      <h3>Verified Model Sharding</h3>
+      <p>Content-addressed <code>safetensors</code> model splitting into deterministic chunks hashed into BLAKE3 Merkle manifests, strict pre-load digest and tensor-shape verification, and peer-to-peer shard distribution across volunteers.</p>
+    </li>
+    <li>
+      <span class="tag">Module 3</span>
+      <h3>Sandboxed Inference Engine</h3>
+      <p>Isolated CPU, NVIDIA GPU, and Apple Silicon workers executing contiguous transformer and sparse MoE layers inside network-isolated, read-only OS sandboxes with bounded KV caches and a local OpenAI-compatible HTTP API.</p>
+    </li>
+    <li>
+      <span class="tag">Module 4</span>
+      <h3>Verification &amp; Failover</h3>
+      <p>Cross-hardware floating-point tolerance calibration, exact verification of discrete tokens and MoE expert indices, randomized spot-checking, durable client commit journaling, generation fencing, and automatic warm-standby recovery.</p>
+    </li>
+    <li>
+      <span class="tag">Module 5</span>
+      <h3>Distributed Training</h3>
+      <p>WAN-tolerant Local-SGD / DiLoCo outer-step training across data-parallel and pipeline-parallel volunteer groups, FP16/INT8 delta compression with error feedback, Byzantine-robust trimmed aggregation, validation gating, and BLAKE3 checkpoint lineage.</p>
+    </li>
+    <li>
+      <span class="tag">Module 6</span>
+      <h3>Confidential Compute (Tier 1)</h3>
+      <p>Dual CPU and GPU hardware attestation bound to ephemeral enclave session keys, encrypted KV state and activations inside confidential hardware, quote verification, and fail-closed confidential routing that never downgrades to Tier 0.</p>
+    </li>
   </ol>
 </div></section>
-<section class="next"><div class="wrap"><h2>Track live progress or claim an issue</h2><a class="button" href="progress.html">Open Progress Board</a></div></section></main>
-<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="https://github.com/The-Permanent-Underclass/permanentunderclass">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
+
+<section class="next"><div class="wrap"><h2>Read the full technical specification</h2><a class="button" href="technical.html">Open Technical Reference</a></div></section>
+</main>
+<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="https://github.com/The-Permanent-Underclass/permanentunderclass">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
 </body>
 </html>

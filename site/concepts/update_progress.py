@@ -110,7 +110,7 @@ def main():
 </head>
 <body class="progress">
 <a class="skip" href="#content">Skip to content</a>
-<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html" aria-current="page">Progress</a><a href="contribute.html">Contribute</a></nav>{THEME_BTN}</div></header>
+<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html" aria-current="page">Progress</a><a href="contribute.html">Contribute</a></nav>{THEME_BTN}</div></header>
 <main id="content" tabindex="-1">
 <section class="intro mint short"><div class="wrap"><div class="split"><h1>Live progress</h1><div class="text">
   <p class="lead">Automatically generated from GitHub—showing what is built, what is verified in CI, and which issues are open right now.</p>
@@ -132,7 +132,7 @@ def main():
   </ul>
 </div></section>
 <section class="band" id="open"><div class="wrap">
-  <div class="split"><h2>Active M2 &amp; cleanup tracks</h2><div class="text"><p>Higher-impact engineering issues for multi-host Tor pilots, NVIDIA/Apple Silicon backends, Onion-DHT discovery, local API, and codebase simplification.</p></div></div>
+  <div class="split"><h2>Active module &amp; cleanup tracks</h2><div class="text"><p>Open engineering issues across multi-host Tor pilots, GPU and Apple Silicon workers, decentralized discovery, local API, and codebase simplification.</p></div></div>
   <ul class="board-list">
 {open_html}
   </ul>
@@ -144,7 +144,7 @@ def main():
   </ul>
 </div></section>
 <section class="next"><div class="wrap"><h2>Pick an issue and ship your first PR</h2><a class="button" href="contribute.html">5-minute contributor guide</a></div></section></main>
-<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="{GH_URL}">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
+<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="{GH_URL}">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
 </body>
 </html>
 """
@@ -156,7 +156,7 @@ def main():
     summary = (
         "<!-- PROGRESS_SUMMARY_START -->\n"
         '  <div class="board-stats">\n'
-        f'    <div><span class="stat-val">{len(closed_issues)}</span><span class="stat-lbl">Completed issues (M0–M1)</span></div>\n'
+        f'    <div><span class="stat-val">{len(closed_issues)}</span><span class="stat-lbl">Completed issues</span></div>\n'
         f'    <div><span class="stat-val">{len(gfi)}</span><span class="stat-lbl">Good first issues open</span></div>\n'
         f'    <div><span class="stat-val">{len(open_issues)}</span><span class="stat-lbl">Total open issues</span></div>\n'
         f'    <div><span class="stat-val">{esc(ci_label)}</span><span class="stat-lbl">Linux CI · updated {esc(now_utc[:10])}</span></div>\n'

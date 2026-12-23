@@ -11,37 +11,147 @@
 </head>
 <body class="contribute">
 <a class="skip" href="#content">Skip to content</a>
-<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html">Progress</a><a href="contribute.html" aria-current="page">Contribute</a></nav><button class="theme" type="button" role="switch" aria-checked="false" aria-label="Dark mode" title="Light or dark" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10zM11 1h2v4h-2zM11 19h2v4h-2zM1 11h4v2h-4zM19 11h4v2h-4zM3.5 4.9l1.4-1.4 2.9 2.9-1.4 1.4zM16.2 17.6l1.4-1.4 2.9 2.9-1.4 1.4zM3.5 19.1l2.9-2.9 1.4 1.4-2.9 2.9zM16.2 6.4l2.9-2.9 1.4 1.4-2.9 2.9z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A9 9 0 0 1 9.4 3.5a9 9 0 1 0 11.1 11.1z"/></svg></button></div></header>
+<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html" aria-current="page">Contribute</a></nav><button class="theme" type="button" role="switch" aria-checked="false" aria-label="Dark mode" title="Light or dark" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10zM11 1h2v4h-2zM11 19h2v4h-2zM1 11h4v2h-4zM19 11h4v2h-4zM3.5 4.9l1.4-1.4 2.9 2.9-1.4 1.4zM16.2 17.6l1.4-1.4 2.9 2.9-1.4 1.4zM3.5 19.1l2.9-2.9 1.4 1.4-2.9 2.9zM16.2 6.4l2.9-2.9 1.4 1.4-2.9 2.9z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A9 9 0 0 1 9.4 3.5a9 9 0 1 0 11.1 11.1z"/></svg></button></div></header>
 <main id="content" tabindex="-1">
 <section class="intro mint short"><div class="wrap duo"><div><h1>Contribute in<br> 5 minutes</h1><div class="text">
-  <p class="lead">Permanent Underclass is built in the open under Apache-2.0. Whether you write code by hand or pair with a coding agent, you can jump in immediately.</p>
-  <p><a class="button" href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">Browse good first issues</a></p></div></div>
-  <div class="art q"><div class="plates n2 bare" role="img" aria-label="M0 to M4 in striped lettering."><span>M0</span><span>M4</span></div></div></div></section>
-<section class="band"><div class="wrap">
+  <p class="lead">Permanent Underclass is built in the open under Apache-2.0. Whether you write every line yourself or pair with a coding agent, you can run the checks locally and ship a small, verified pull request today.</p>
+  <div class="cta-row"><a class="button" href="#get-started">How to get started</a><a class="button ghost" href="#agent-prompt">Prompt your coding agent</a></div></div></div>
+  <div class="art">
+    <svg viewBox="0 0 540 340" role="img" aria-label="Contribution workflow: a contributor and coding agent read the codebase map, run automated checks, and merge a verified pull request into the open distributed network.">
+      <rect x="8" y="8" width="524" height="324" fill="var(--scr)" stroke="var(--second)" stroke-width="2" />
+      <text x="28" y="38" fill="var(--second)" font-size="13" font-weight="600" letter-spacing="1.2">OPEN WORKFLOW · APACHE-2.0</text>
+      <path fill="none" stroke="var(--second)" stroke-width="1.5" opacity="0.45" d="M28 50H512" />
+
+      <rect x="28" y="70" width="144" height="86" fill="var(--main)" />
+      <text x="42" y="98" fill="var(--on-main)" font-size="16" font-weight="600">You + Agent</text>
+      <text x="42" y="120" fill="var(--on-main)" font-size="13" opacity="0.9">Read codebase map</text>
+      <text x="42" y="140" fill="var(--on-main)" font-size="13" opacity="0.9">&amp; 8 invariants</text>
+
+      <path fill="none" stroke="var(--on-main)" stroke-width="2.5" d="M172 113h36" />
+      <path fill="var(--on-main)" d="M202 106l12 7-12 7z" />
+
+      <rect x="216" y="70" width="146" height="86" fill="none" stroke="var(--on-main)" stroke-width="2" />
+      <text x="230" y="98" fill="var(--on-main)" font-size="16" font-weight="600">Local checks</text>
+      <text x="230" y="120" fill="var(--second)" font-size="13" font-weight="600">python3 check.py</text>
+      <text x="230" y="140" fill="var(--on-main)" font-size="12" opacity="0.88">cargo test · pytest</text>
+
+      <path fill="none" stroke="var(--on-main)" stroke-width="2.5" d="M362 113h32" />
+      <path fill="var(--on-main)" d="M388 106l12 7-12 7z" />
+
+      <rect x="402" y="70" width="110" height="86" fill="var(--second)" />
+      <text x="457" y="106" fill="var(--scr)" font-size="16" font-weight="600" text-anchor="middle">Verified</text>
+      <text x="457" y="128" fill="var(--scr)" font-size="16" font-weight="600" text-anchor="middle">PR</text>
+      <text x="457" y="146" fill="var(--scr)" font-size="11" font-weight="600" text-anchor="middle">&lt; 500 LOC</text>
+
+      <path fill="none" stroke="var(--second)" stroke-width="2" stroke-dasharray="5 5" d="M457 156v32H270v22" />
+      <path fill="var(--second)" d="M263 204l7 12 7-12z" />
+
+      <rect x="28" y="218" width="484" height="92" fill="var(--main)" opacity="0.28" stroke="var(--second)" stroke-width="1.5" />
+      <text x="46" y="246" fill="var(--on-main)" font-size="15" font-weight="600">Merged into the open network</text>
+      <text x="46" y="268" fill="var(--second)" font-size="13">Real crates · real PyTorch · Tor v3 · verified shards</text>
+
+      <path fill="none" stroke="var(--second)" stroke-width="2" d="M332 264h44m34-18l38 18m-38 18l38-18m-72 0l34-18m-34 18l34 18" />
+      <circle cx="332" cy="264" r="9" fill="var(--on-main)" />
+      <circle cx="376" cy="264" r="9" fill="var(--second)" />
+      <circle cx="410" cy="246" r="9" fill="var(--on-main)" />
+      <circle cx="410" cy="282" r="9" fill="var(--on-main)" />
+      <circle cx="448" cy="264" r="10" fill="var(--second)" stroke="var(--on-main)" stroke-width="2" />
+      <text x="46" y="294" fill="var(--on-main)" font-size="12" opacity="0.82">Happy path + failure path tests · real command output in every PR</text>
+    </svg>
+  </div></div></section>
+
+<nav class="local" data-spy aria-label="On this page"><div class="wrap"><a href="#get-started">Get started</a><a href="#agent-prompt">Prompt your agent</a><a href="#tracks">Modules needing help</a><a href="#contact">Contact</a></div></nav>
+
+<section class="band" id="get-started"><div class="wrap">
   <div class="split"><h2>How to get started</h2><div class="text">
-    <p class="lead">Three quick steps to go from curious visitor to your first merged pull request.</p>
-    <p>Using an AI coding agent (Antigravity, Claude Code, Codex, Cursor)? Point it at <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/AGENTS.md">AGENTS.md</a> and <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/CODEBASE_MAP.md">docs/CODEBASE_MAP.md</a> first so it stays small, scoped, and aligned with our invariants.</p></div></div>
-  <div class="cols three">
-    <div><h3>1. Read the 2-minute map</h3><p>Start with <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/CODEBASE_MAP.md">docs/CODEBASE_MAP.md</a> to see every Rust crate and Python package in one table, plus <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/INVARIANTS.md">INVARIANTS.md</a> for the 8 core rules.</p></div>
-    <div><h3>2. Run one check command</h3><p>Clone the repo and run <code>python3 check.py</code> (or <code>./scripts/dev.sh check</code>). On Linux with Rust and PyTorch, run <code>cargo test --workspace</code> and <code>pytest</code>.</p></div>
-    <div><h3>3. Claim an issue &amp; ship small</h3><p>Comment on an unassigned issue so others don’t duplicate your work, keep PRs focused (&lt;500 lines when possible), and paste your real test output.</p></div>
+    <p class="lead">Three crisp steps from cloning the repository to your first merged pull request.</p>
+    <p>Need exact crate paths, invariants, or negative security test definitions? Read the <a href="docs.html">Documentation page</a> first.</p>
+  </div></div>
+
+  <ol class="guide-steps">
+    <li>
+      <span class="step-kicker">Step 1</span>
+      <h3>Clone &amp; run the check</h3>
+      <p>Clone the repository and run the fast baseline check. It works on Linux, macOS, and Windows; on Linux with Rust and PyTorch, you can also run the full Rust and Python suites.</p>
+      <pre class="codeblock">git clone https://github.com/The-Permanent-Underclass/permanentunderclass.git
+cd permanentunderclass
+python3 check.py</pre>
+    </li>
+    <li>
+      <span class="step-kicker">Step 2</span>
+      <h3>Read the map &amp; claim an issue</h3>
+      <p>Skim <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/CODEBASE_MAP.md">docs/CODEBASE_MAP.md</a> and <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/INVARIANTS.md">INVARIANTS.md</a> (2 minutes each), pick an unassigned open issue, and comment with a short plan so no one duplicates work.</p>
+      <pre class="codeblock"># Key orientation files
+docs/CODEBASE_MAP.md
+INVARIANTS.md
+CONTRIBUTING.md
+AGENTS.md</pre>
+    </li>
+    <li>
+      <span class="step-kicker">Step 3</span>
+      <h3>Ship a small, tested PR</h3>
+      <p>Keep your diff focused (target under 500 changed lines), add happy-path and failure-path tests without mocking core checks, and paste real command output into your PR description.</p>
+      <pre class="codeblock">./scripts/dev.sh check
+./scripts/dev.sh rust
+./scripts/dev.sh python</pre>
+    </li>
+  </ol>
+</div></section>
+
+<section class="band grey" id="agent-prompt"><div class="wrap">
+  <div class="split"><h2>Bring your coding agent</h2><div class="text">
+    <p class="lead">AI-assisted pull requests are welcome when you review every line and run real tests.</p>
+    <p>Paste the starter prompt below into your coding agent. It orients the agent on <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/docs/CODEBASE_MAP.md">docs/CODEBASE_MAP.md</a>, <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/INVARIANTS.md">INVARIANTS.md</a>, and <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/AGENTS.md">AGENTS.md</a>, verifies your local checkout, and proposes three scoped open issues for you to pick from.</p>
+  </div></div>
+
+  <div class="prompt-box">
+    <div class="prompt-bar">
+      <strong>Starter prompt for Antigravity, Claude Code, Codex, or Cursor</strong>
+      <button type="button" class="copy-btn" data-copy="agent-starter-prompt">Copy prompt</button>
+    </div>
+    <pre id="agent-starter-prompt">Help me contribute a clean, small, verified pull request to Permanent Underclass (https://github.com/The-Permanent-Underclass/permanentunderclass).
+
+Follow these steps in order:
+1. Clone https://github.com/The-Permanent-Underclass/permanentunderclass.git (or use my existing local clone) and check out an up-to-date main branch.
+2. Read docs/CODEBASE_MAP.md, INVARIANTS.md, CONTRIBUTING.md, and AGENTS.md before proposing or editing any code.
+3. Run `python3 check.py` (and `./scripts/dev.sh rust` / `./scripts/dev.sh python` if this machine has Linux, Rust, and PyTorch) to verify the local baseline.
+4. Inspect open, unassigned GitHub issues labeled `good first issue` or `help wanted` in The-Permanent-Underclass/permanentunderclass. Recommend 3 concrete options to me—listing the crate or Python package touched, why it is well-scoped, and how we will verify it—then pause and wait for me to choose one.
+5. Once I pick an issue, read only the relevant crate/package files (plus its entry in docs/agent-docs/ if needed), implement the change strictly inside scope (&lt;500 lines changed), preserve all 8 invariants (INV-1 to INV-8), and include both happy-path and failure-path tests without mocking away real verification or security checks.
+6. Run the required checks (`python3 check.py`, `git diff --check`, and the affected Rust/Python/site commands) and show me the real command output and diff summary so I can review everything before opening the PR.</pre>
   </div>
 </div></section>
-<section class="band grey"><div class="wrap">
-  <div class="split"><h2>Where we need help now</h2><div class="text">
-    <p class="lead">Concrete, self-contained tracks ready for contributors today.</p>
-    <p>See every open issue and live milestone status on the <a href="progress.html">Progress Board</a>.</p></div></div>
+
+<section class="band" id="tracks"><div class="wrap">
+  <div class="split"><h2>Modules needing help</h2><div class="text">
+    <p class="lead">Four concrete, self-contained module tracks open for contributors right now.</p>
+    <p>Each card opens the live GitHub issue filter for that track. You can also check active status and recent commits on the <a href="progress.html">Progress Board</a>.</p>
+  </div></div>
+
   <div class="tiles two">
-    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"><h3>Good first issues</h3><p>CLI UX improvements, Docker/devcontainer setup, consumer hardware sizing examples, and test-helper cleanup. Great for a first PR.</p></a>
-    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22M2%22"><h3>Multi-host Tor &amp; GPU pilots</h3><p>Run the first real two-host Tor split-inference pilot, verify our opt-in NVIDIA CUDA worker on real GPUs, or build an Apple Silicon (MLX/MPS) backend.</p></a>
-    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22inference%22"><h3>Local API &amp; MoE inference</h3><p>Add a loopback OpenAI-compatible <code>/v1/chat/completions</code> server to <code>pu-node</code>, implement Onion-DHT peer discovery, or add sparse MoE layer execution.</p></a>
-    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22"><h3>Codebase simplification &amp; training</h3><p>Help slim down <code>pu-shards</code> and <code>pu_diloco</code> while keeping every security and Byzantine-resilience test green.</p></a>
+    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">
+      <h3>Starter tasks &amp; developer experience</h3>
+      <p>CLI ergonomics, container and devcontainer setup, consumer hardware sizing examples, and test-helper cleanup. The fastest path to a first merged PR.</p>
+    </a>
+    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22inference%22">
+      <h3>Multi-host Tor &amp; GPU / Apple Silicon workers</h3>
+      <p>Run real multi-host Tor split-inference pilots, validate the opt-in NVIDIA CUDA worker on live GPUs, build Apple Silicon (MLX/MPS) or llama.cpp backends, and add sparse MoE layer execution.</p>
+    </a>
+    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22transport%22">
+      <h3>Peer discovery, routing &amp; local API</h3>
+      <p>Implement decentralized Onion-DHT peer discovery, tighten Tor v3 session routing and standby failover, and add a loopback OpenAI-compatible HTTP endpoint to <code>pu-node</code>.</p>
+    </a>
+    <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22">
+      <h3>Distributed training &amp; codebase cleanup</h3>
+      <p>Connect the DiLoCo outer-step training loop over Tor with verified community checkpoints and help simplify <code>pu-shards</code> and <code>pu_diloco</code> while keeping every security test green.</p>
+    </a>
   </div>
 </div></section>
+
 <section class="band dark" id="contact"><div class="wrap split"><h2>Links &amp; contact</h2><div class="text">
-  <p class="lead">Everything happens in the open on GitHub. For security or privacy reports, follow <code>SECURITY.md</code> privately first.</p>
+  <p class="lead">All engineering happens in the open on GitHub. For security or privacy vulnerabilities, report privately first following <a href="https://github.com/The-Permanent-Underclass/permanentunderclass/blob/main/SECURITY.md">SECURITY.md</a>.</p>
   <p><a class="contact" href="https://github.com/The-Permanent-Underclass/permanentunderclass">github.com/The-Permanent-Underclass/permanentunderclass</a></p>
-  <p><a class="contact" href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a></p></div></div></section></main>
-<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="https://github.com/The-Permanent-Underclass/permanentunderclass">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
+  <p><a class="contact" href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a></p></div></div></section>
+</main>
+<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="https://github.com/The-Permanent-Underclass/permanentunderclass">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
 </body>
 </html>

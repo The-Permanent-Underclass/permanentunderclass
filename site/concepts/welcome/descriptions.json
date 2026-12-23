@@ -1,10 +1,12 @@
 {
-  "index": "An open-source, Tor-native network that pools ordinary computers to run and train large open-weight AI models together.",
-  "how-it-works": "How Permanent Underclass keeps your prompt on your own machine while splitting heavy AI model layers across volunteer computers over Tor.",
-  "privacy": "Honest privacy boundaries: Tor v3 transport anonymity today, isolated donor sandboxes, and fail-closed Tier 1 confidential compute.",
-  "architecture": "How the Rust transport/sandbox plane and Python PyTorch worker plane fit together, plus our honest M0-M4 build roadmap.",
-  "progress": "Live build progress board for Permanent Underclass: verified milestones, recent commits, and open GitHub issues ready to claim.",
-  "contribute": "Jump into Permanent Underclass in 5 minutes\u2014pick a scoped issue on GitHub for yourself or with your coding agent.",
+  "index": "An open-source, Tor-native network that turns ordinary computers into shared infrastructure for frontier AI inference and distributed training.",
+  "how-it-works": "How Permanent Underclass splits large AI models across volunteer computers over Tor while keeping your prompt on your own device.",
+  "privacy": "Explicit Tier 0 and Tier 1 privacy boundaries, Tor v3 transport anonymity, and locked-down host isolation for volunteer computers.",
+  "architecture": "Step-by-step system architecture for Permanent Underclass: distributed inference, verification, failover, training, and build modules.",
+  "technical": "Complete technical architecture and math for Permanent Underclass: model partitioning, Tor wire framing, verification tolerances, failover, and distributed training.",
+  "docs": "Developer documentation for the Permanent Underclass repository: quickstart commands, codebase map, invariants, security tests, and coding-agent guidelines.",
+  "progress": "Live build progress board for Permanent Underclass: completed work, active modules, recent commits, and open GitHub issues.",
+  "contribute": "Start contributing to Permanent Underclass in 5 minutes—step-by-step setup, copyable agent prompt, and open modules.",
   "office": "The agents and contributors building Permanent Underclass, live.",
-  "404": "There\u2019s nothing at this address."
+  "404": "There’s nothing at this address."
 }

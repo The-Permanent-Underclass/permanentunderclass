@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Technical · permanent underclass</title>
+<meta name="robots" content="noindex">
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+<script src="art.js" defer></script>
+</head>
+<body class="technical">
+<a class="skip" href="#content">Skip to content</a>
+<header class="masthead" id="top"><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><button class="menu-button" type="button" data-menu aria-expanded="false" aria-controls="menu">Menu</button><nav id="menu" aria-label="Main"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html" aria-current="page">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a></nav><button class="theme" type="button" role="switch" aria-checked="false" aria-label="Dark mode" title="Light or dark" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10zM11 1h2v4h-2zM11 19h2v4h-2zM1 11h4v2h-4zM19 11h4v2h-4zM3.5 4.9l1.4-1.4 2.9 2.9-1.4 1.4zM16.2 17.6l1.4-1.4 2.9 2.9-1.4 1.4zM3.5 19.1l2.9-2.9 1.4 1.4-2.9 2.9zM16.2 6.4l2.9-2.9 1.4 1.4-2.9 2.9z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A9 9 0 0 1 9.4 3.5a9 9 0 1 0 11.1 11.1z"/></svg></button></div></header>
+<main id="content" tabindex="-1">
+<section class="intro short"><div class="wrap"><div class="split"><h1>Technical<br> specification</h1><div class="text">
+  <p class="lead">The complete mathematical, wire-protocol, verification, and security design of the Permanent Underclass network, written in human-readable form.</p>
+  <p>This specification defines the full target architecture across inference, training, and confidential routing. For the high-level overview see <a href="architecture.html">Architecture</a>; for repository build instructions and live status see <a href="docs.html">Docs</a> and <a href="progress.html">Progress</a>.</p></div></div></div></section>
+
+<nav class="local" data-spy aria-label="On this page"><div class="wrap"><a href="#memory">Partitioning &amp; memory</a><a href="#transport">Tor &amp; framing</a><a href="#verify-math">Verification math</a><a href="#failover">Failover protocol</a><a href="#training-math">Distributed training</a><a href="#security-model">Security &amp; attestation</a></div></nav>
+
+<section class="band" id="memory"><div class="wrap">
+  <div class="split">
+    <h2>1. Model partitioning<br> &amp; memory math</h2>
+    <div class="text">
+      <p class="lead">Every stage admission decision is computed deterministically from a signed model manifest before any weights are fetched or sessions accepted.</p>
+      <p>The capacity planner budgets static weight bytes, dynamic per-token key-value (KV) cache growth, active scratch activations, and OS/driver headroom so consumer devices never thrash swap or exhaust GPU memory mid-generation.</p>
+    </div>
+  </div>
+
+  <div class="formula">
+    M_weights = N_params · (b_w / 8) · (1 + α_meta)
+    <small><strong>Static weight footprint:</strong> <code>N_params</code> is the parameter count hosted by a stage, <code>b_w</code> is the effective bit-width per parameter (for example, 4.25 bits for group-quantized MXFP4 or 8 bits for FP8/INT8), and <code>α_meta</code> (typically 0.03–0.08) covers quantization scales and <code>safetensors</code> header alignment.</small>
+  </div>
+
+  <div class="formula">
+    M_kv = 2 · L · n_kv · d_head · b_kv · B · S
+    <small><strong>Dynamic KV-cache footprint:</strong> factor <code>2</code> stores both Key and Value tensors; <code>L</code> is the count of hosted layers; <code>n_kv</code> is the number of grouped-query attention (GQA) KV heads per layer; <code>d_head</code> is the head dimension; <code>b_kv</code> is bytes per cached scalar (2 for BF16/FP16, 1 for FP8); <code>B</code> is concurrent batch size; and <code>S</code> is maximum sequence length.</small>
+  </div>
+
+  <div class="formula">
+    M_stage(l_a, l_b) = M_weights(l_a..l_b) + M_kv(l_a..l_b, B, S) + M_act + M_os &lt;= M_usable
+    <small><strong>Stage admission rule:</strong> A donor may advertise contiguous layer range <code>[l_a, l_b)</code> only when static weights, worst-case reserved KV cache, peak activation scratch <code>M_act</code>, and host OS/driver margin <code>M_os</code> remain strictly within usable device memory <code>M_usable</code>.</small>
+  </div>
+
+  <div class="cols two">
+    <div>
+      <h3>Why contiguous full-layer partitioning</h3>
+      <p>Datacenter clusters use Tensor Parallelism (TP) or Expert Parallelism (EP), which require two All-Reduce or All-to-All synchronizations inside every transformer layer. Over Tor round-trip times of 100–350 ms per hop, an 80-layer model under TP would incur 160 WAN round-trips per token—over 30 seconds for a single word.</p>
+      <p>Contiguous full-layer partitioning keeps each layer's attention and feed-forward weights together on one donor. Only the residual hidden-state vector crosses the network between stages, reducing network crossings from 160 per token to the number of pipeline hops <code>K</code>.</p>
+    </div>
+    <div>
+      <h3>Heterogeneous hop-collapsing placement</h3>
+      <p>The fleet mixes 12–24 GB consumer GPUs with 64–512 GB unified-memory Apple Silicon machines and 80 GB confidential servers. Because end-to-end network latency scales linearly with hop count (<code>T_wan ≈ (K + 1) · RTT_hop</code>), assigning wider contiguous spans to high-memory nodes collapses a 24-hop GPU ring into 6–8 hops.</p>
+      <p>Crucially, capacity planning operates only on anonymous hardware-class counts, while individual peer assignment uses an unbiased randomized draw so malicious nodes cannot hijack routes by advertising inflated speeds.</p>
+    </div>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 310" role="img" aria-label="Comparison chart showing WAN round-trips per generated token: 160 for Tensor Parallelism, 80 for Cross-WAN Expert Parallelism, 24 for Uniform 24 GB Pipeline, and 6 for Heterogeneous Hop-Collapsed Pipeline.">
+      <text x="20" y="28" fill="var(--ink)" font-size="16" font-weight="600">WAN Synchronizations per Generated Token (80-Layer Frontier Model over Tor)</text>
+
+      <!-- Axis baseline at x=280, max 160 syncs at x=920 (4px per sync) -->
+      <line x1="280" y1="54" x2="280" y2="254" stroke="var(--rule)" stroke-width="1.5" />
+      <line x1="440" y1="54" x2="440" y2="254" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+      <line x1="600" y1="54" x2="600" y2="254" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+      <line x1="760" y1="54" x2="760" y2="254" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+      <line x1="920" y1="54" x2="920" y2="254" stroke="var(--rule)" stroke-width="1" stroke-dasharray="4 4" />
+
+      <!-- Row 1: Tensor Parallelism (160) -->
+      <text x="20" y="88" fill="var(--ink)" font-size="14" font-weight="600">Tensor Parallelism (TP)</text>
+      <text x="20" y="106" fill="var(--muted)" font-size="12">2 All-Reduces per layer</text>
+      <rect x="280" y="70" width="640" height="34" fill="var(--warn)" />
+      <text x="932" y="92" fill="var(--warn)" font-size="14" font-weight="600">160 syncs / tok</text>
+
+      <!-- Row 2: Expert Parallelism (80) -->
+      <text x="20" y="138" fill="var(--ink)" font-size="14" font-weight="600">Cross-WAN Expert (EP)</text>
+      <text x="20" y="156" fill="var(--muted)" font-size="12">All-to-All every MoE block</text>
+      <rect x="280" y="120" width="320" height="34" fill="var(--second)" />
+      <text x="612" y="142" fill="var(--ink)" font-size="14" font-weight="600">80 syncs / tok</text>
+
+      <!-- Row 3: Uniform 24 GB Pipeline (24) -->
+      <text x="20" y="188" fill="var(--ink)" font-size="14" font-weight="600">Uniform 24 GB Pipeline</text>
+      <text x="20" y="206" fill="var(--muted)" font-size="12">3–4 layers per GPU</text>
+      <rect x="280" y="170" width="96" height="34" fill="var(--main)" />
+      <text x="388" y="192" fill="var(--ink)" font-size="14" font-weight="600">24 hops / tok</text>
+
+      <!-- Row 4: Hop-Collapsed Mixed Pipeline (6) -->
+      <text x="20" y="238" fill="var(--ink)" font-size="14" font-weight="600">Hop-Collapsed Mixed</text>
+      <text x="20" y="256" fill="var(--muted)" font-size="12">High-RAM Macs + GPUs</text>
+      <rect x="280" y="220" width="24" height="34" fill="var(--you)" />
+      <text x="316" y="242" fill="var(--main)" font-size="14" font-weight="600">6 hops / tok (26× fewer WAN crossings than TP)</text>
+
+      <!-- Axis labels -->
+      <text x="280" y="280" fill="var(--muted)" font-size="12" text-anchor="middle">0</text>
+      <text x="440" y="280" fill="var(--muted)" font-size="12" text-anchor="middle">40</text>
+      <text x="600" y="280" fill="var(--muted)" font-size="12" text-anchor="middle">80</text>
+      <text x="760" y="280" fill="var(--muted)" font-size="12" text-anchor="middle">120</text>
+      <text x="920" y="280" fill="var(--muted)" font-size="12" text-anchor="middle">160</text>
+    </svg>
+    <figcaption>Figure 1. Per-token WAN crossings across parallelization strategies. Contiguous full-layer cuts eliminate intra-layer synchronization, and heterogeneous hop-collapsing minimizes total Tor round trips.</figcaption>
+  </figure>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th>Boundary Quantity</th>
+          <th>Frontier Anchor (~1T MoE, 256k vocab)</th>
+          <th>Wire Implication</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Quantized weights (4-bit / 8-bit)</strong></td>
+          <td>~500 GB / ~1 TB</td>
+          <td>Distributed as content-addressed BLAKE3 <code>safetensors</code> shards across volunteer pools.</td>
+        </tr>
+        <tr>
+          <td><strong>Single hidden vector (BF16 / FP32)</strong></td>
+          <td>16 KiB / 32 KiB per token (at <code>d = 8,192–32,768</code>)</td>
+          <td>Fits inside ~33–66 Tor relay cells; latency is RTT-bound, favoring speculative decoding and chunked prefill.</td>
+        </tr>
+        <tr>
+          <td><strong>Full vocabulary logits (256k FP32)</strong></td>
+          <td>1 MiB per sampled position</td>
+          <td>Never shipped raw when avoidable; final stage returns Top-K/Top-P filtered logits or BF16 slices to cut downlink load.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band grey" id="transport"><div class="wrap">
+  <div class="split">
+    <h2>2. Tor v3 geometry<br> &amp; bounded framing</h2>
+    <div class="text">
+      <p class="lead">Every byte crossing the network travels inside Tor v3 onion circuits wrapped in mutually pinned Ed25519 TLS 1.3 and decoded through a header-first bounded binary protocol.</p>
+      <p>The control daemon validates magic bytes, version, message enum, tensor dimensions, and active session quotas before allocating payload memory—stopping memory-exhaustion attacks before bytes ever cross local IPC.</p>
+    </div>
+  </div>
+
+  <div class="formula">
+    N_cells(P) = ceil((P + H_tls + H_frame) / 498)
+    <small><strong>Tor v3 cell packing:</strong> Every Tor relay cell has a fixed wire size of <strong>514 bytes</strong>, leaving exactly <strong>498 bytes</strong> of usable relay payload after cell and relay headers. Here <code>P</code> is the tensor payload length, <code>H_tls</code> is TLS 1.3 record framing (~22 B per record), and <code>H_frame</code> is the protocol header. Chunked streaming aligns write boundaries to multiples of 498 bytes to minimize partially filled trailing cells.</small>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 260" role="img" aria-label="Binary wire frame layout showing fixed header fields validated before payload allocation, followed by bounded chunked tensor payloads.">
+      <text x="20" y="28" fill="var(--ink)" font-size="16" font-weight="600">Header-First Bounded Binary Frame (Decoded in Control Daemon Before Allocation)</text>
+
+      <!-- Fixed Header Fields -->
+      <rect x="20" y="54" width="90" height="72" fill="var(--you)" />
+      <text x="65" y="86" fill="var(--on-you)" font-size="14" font-weight="600" text-anchor="middle">magic</text>
+      <text x="65" y="108" fill="var(--on-you)" font-size="12" text-anchor="middle" opacity="0.88">4 B ("PU01")</text>
+
+      <rect x="112" y="54" width="84" height="72" fill="var(--you)" />
+      <text x="154" y="86" fill="var(--on-you)" font-size="14" font-weight="600" text-anchor="middle">version</text>
+      <text x="154" y="108" fill="var(--on-you)" font-size="12" text-anchor="middle" opacity="0.88">2 B</text>
+
+      <rect x="198" y="54" width="110" height="72" fill="var(--main)" />
+      <text x="253" y="86" fill="var(--on-main)" font-size="14" font-weight="600" text-anchor="middle">msg_type</text>
+      <text x="253" y="108" fill="var(--on-main)" font-size="12" text-anchor="middle">2 B (closed)</text>
+
+      <rect x="310" y="54" width="128" height="72" fill="var(--main)" />
+      <text x="374" y="86" fill="var(--on-main)" font-size="14" font-weight="600" text-anchor="middle">payload_len</text>
+      <text x="374" y="108" fill="var(--on-main)" font-size="12" text-anchor="middle">4 B (&lt;= MAX)</text>
+
+      <rect x="440" y="54" width="240" height="72" fill="var(--second)" />
+      <text x="560" y="82" fill="var(--on-second)" font-size="14" font-weight="600" text-anchor="middle">Fencing Metadata</text>
+      <text x="560" y="102" fill="var(--on-second)" font-size="11" text-anchor="middle">session_nonce · generation · attempt_id</text>
+      <text x="560" y="118" fill="var(--on-second)" font-size="11" text-anchor="middle">stage_id · seq_pos · deadline_ms</text>
+
+      <!-- Validation Gate vertical bar -->
+      <line x1="696" y1="42" x2="696" y2="230" stroke="var(--warn)" stroke-width="3" stroke-dasharray="6 4" />
+      <rect x="596" y="146" width="200" height="32" fill="var(--warn)" />
+      <text x="696" y="167" fill="var(--on-warn)" font-size="12" font-weight="600" text-anchor="middle">VALIDATE BEFORE ALLOCATE</text>
+
+      <!-- Bounded Payload -->
+      <rect x="712" y="54" width="348" height="72" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="886" y="84" fill="var(--ink)" font-size="15" font-weight="600" text-anchor="middle">Typed Tensor Payload (Chunked)</text>
+      <text x="886" y="106" fill="var(--muted)" font-size="12" text-anchor="middle">hidden_states · position_ids · moe_expert_ids · kv_anchor</text>
+
+      <!-- Bottom notes -->
+      <text x="20" y="206" fill="var(--ink)" font-size="13" font-weight="600">Pre-allocation checks (must pass before buffer alloc):</text>
+      <text x="20" y="226" fill="var(--muted)" font-size="12">1. Exact magic &amp; version · 2. Closed msg_type enum</text>
+      <text x="20" y="244" fill="var(--muted)" font-size="12">3. payload_len &lt;= MAX_FRAME_BYTES · 4. Valid shape &amp; quota</text>
+      <text x="712" y="206" fill="var(--ink)" font-size="13" font-weight="600">Stream transport:</text>
+      <text x="712" y="226" fill="var(--muted)" font-size="12">Packed into 498 B Tor relay payloads over TLS 1.3</text>
+      <text x="712" y="244" fill="var(--muted)" font-size="12">Stale generation or attempt_id frames dropped silently</text>
+    </svg>
+    <figcaption>Figure 2. Wire framing contract. Any malformed magic, oversize length, unknown enum, or stale fencing counter closes the stream before a single payload buffer is allocated.</figcaption>
+  </figure>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th>Stream Role</th>
+          <th>Tor Isolation Scope</th>
+          <th>Traffic Carried</th>
+          <th>Quota &amp; Chunking Rule</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Control</strong></td>
+          <td>Per-session fresh SOCKS credential</td>
+          <td>Handshake, capability check, <code>ReserveKv</code>, <code>RewindKv</code>, <code>Cancel</code>.</td>
+          <td>Small fixed control frames (&lt;= 64 KiB); strict handshake deadline.</td>
+        </tr>
+        <tr>
+          <td><strong>Activation</strong></td>
+          <td>Per-assignment isolated circuit</td>
+          <td><code>hidden_states</code>, <code>position_ids</code>, <code>moe_expert_ids</code>, <code>kv_anchor</code>, filtered logits.</td>
+          <td>Chunked streaming for large prefills; hard 64 MiB frame ceiling and per-session byte budget.</td>
+        </tr>
+        <tr>
+          <td><strong>Audit</strong></td>
+          <td>Independent circuit to separate peer</td>
+          <td>Spot-check inputs, Johnson–Lindenstrauss activation sketches, exact replay verdicts.</td>
+          <td>Decoupled from primary pipeline circuits so primary donors cannot detect which steps are audited.</td>
+        </tr>
+        <tr>
+          <td><strong>Bulk</strong></td>
+          <td>Separate shard-transfer circuits</td>
+          <td>Content-addressed 16–64 MiB <code>safetensors</code> chunks and BLAKE3 Merkle proofs.</td>
+          <td>Verified chunk-by-chunk on write; never shares circuits with live user inference traffic.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band" id="verify-math"><div class="wrap">
+  <div class="split">
+    <h2>3. Verification math &amp;<br> spot-checking bounds</h2>
+    <div class="text">
+      <p class="lead">Floating-point matrix multiplication is not associative across hardware vendors, so verification separates exact discrete fields from calibrated continuous tolerances.</p>
+      <p>NVIDIA Tensor Cores, Apple Metal, and CPU SIMD kernels accumulate fused multiply-adds in different orders, causing benign low-bit drift even when two nodes run identical weights. Relying on top-1 argmax equality alone is unsafe—subtle corruption can perturb hidden states without flipping one token. Permanent Underclass verifies both discrete decisions and continuous geometry.</p>
+    </div>
+  </div>
+
+  <div class="formula">
+    ε_L2 = || y_donor − y_ref ||_2 / (|| y_ref ||_2 + δ) &lt;= τ_L2
+    <small><strong>Relative L2 tolerance:</strong> Measures Euclidean distance between donor output tensor <code>y_donor</code> and an independent auditor reference <code>y_ref</code>, normalized by reference magnitude plus stability floor <code>δ = 10⁻⁶</code>. Threshold <code>τ_L2</code> is calibrated per hardware precision class (FP32, BF16, FP16, MXFP4) and layer depth.</small>
+  </div>
+
+  <div class="formula">
+    cos(y_donor, y_ref) = (y_donor · y_ref) / (|| y_donor ||_2 · || y_ref ||_2) &gt;= 1 − τ_cos
+    <small><strong>Directional cosine bound:</strong> Enforces angular alignment between donor and reference hidden states, catching directional steering attacks that stay small in raw L2 norm. Any <code>NaN</code>, <code>Inf</code>, or violation of either bound fails closed immediately.</small>
+  </div>
+
+  <div class="formula">
+    z = (1 / sqrt(m)) · R · y, &nbsp;&nbsp; m &gt;= (8 · ln(N)) / ε²
+    <small><strong>Johnson–Lindenstrauss (JL) activation sketches:</strong> To audit high-dimensional hidden states (<code>d = 8,192–32,768</code>) over Tor without doubling bandwidth, both donor and auditor project activations through a round-seeded random matrix <code>R ∈ R^{m × d}</code> into a compact sketch <code>z</code> of dimension <code>m = 128–256</code>. By the JL lemma, Euclidean distances and inner products are preserved within <code>(1 ± ε)</code> with high probability across <code>N</code> audited vectors.</small>
+  </div>
+
+  <div class="formula">
+    P_catch(p, k) = 1 − (1 − p)^k
+    <small><strong>Probabilistic spot-checking catch rate:</strong> When an independent auditor replays each stage step with probability <code>p</code>, a dishonest donor that corrupts <code>k</code> steps is caught with probability <code>P_catch</code>. Discrete outputs—sampled <code>token_id</code> and sparse MoE <code>moe_expert_ids</code>—are checked bit-exact on every audited step.</small>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 360" role="img" aria-label="Line chart of spot-checking catch probability P_catch = 1 - (1 - p)^k over 0 to 50 corrupted steps for audit rates p = 5%, 10%, and 20%.">
+      <text x="20" y="28" fill="var(--ink)" font-size="16" font-weight="600">Detection Probability P_catch(p, k) = 1 − (1 − p)^k vs. Corrupted Steps (k)</text>
+
+      <!-- Legend -->
+      <line x1="20" y1="52" x2="48" y2="52" stroke="var(--you)" stroke-width="3.5" />
+      <text x="56" y="57" fill="var(--body)" font-size="13">p = 20% audit rate</text>
+      <line x1="210" y1="52" x2="238" y2="52" stroke="var(--main)" stroke-width="3.5" />
+      <text x="246" y="57" fill="var(--body)" font-size="13">p = 10% (default)</text>
+      <line x1="394" y1="52" x2="422" y2="52" stroke="var(--second)" stroke-width="3.5" />
+      <text x="430" y="57" fill="var(--body)" font-size="13">p = 5% audit rate</text>
+
+      <!-- Plot area: x=90..990 (width 900 -> 18px per k), y=80 (100%) .. 300 (0%) (height 220 -> y = 300 - 220 * P) -->
+      <!-- Horizontal gridlines: 100%=80, 90%=102, 75%=135, 50%=190, 25%=245, 0%=300 -->
+      <line x1="90" y1="80" x2="990" y2="80" stroke="var(--rule)" stroke-width="1" />
+      <line x1="90" y1="102" x2="990" y2="102" stroke="var(--warn)" stroke-width="1.2" stroke-dasharray="5 4" />
+      <line x1="90" y1="135" x2="990" y2="135" stroke="var(--rule)" stroke-width="1" stroke-dasharray="3 4" />
+      <line x1="90" y1="190" x2="990" y2="190" stroke="var(--rule)" stroke-width="1" stroke-dasharray="3 4" />
+      <line x1="90" y1="245" x2="990" y2="245" stroke="var(--rule)" stroke-width="1" stroke-dasharray="3 4" />
+      <line x1="90" y1="300" x2="990" y2="300" stroke="var(--ink)" stroke-width="1.5" />
+      <line x1="90" y1="80" x2="90" y2="300" stroke="var(--ink)" stroke-width="1.5" />
+
+      <!-- Y-axis labels -->
+      <text x="80" y="84" fill="var(--muted)" font-size="12" text-anchor="end">100%</text>
+      <text x="80" y="106" fill="var(--warn)" font-size="12" font-weight="600" text-anchor="end">90%</text>
+      <text x="80" y="139" fill="var(--muted)" font-size="12" text-anchor="end">75%</text>
+      <text x="80" y="194" fill="var(--muted)" font-size="12" text-anchor="end">50%</text>
+      <text x="80" y="249" fill="var(--muted)" font-size="12" text-anchor="end">25%</text>
+      <text x="80" y="304" fill="var(--muted)" font-size="12" text-anchor="end">0%</text>
+
+      <!-- X-axis ticks: k=0(90), 10(270), 20(450), 30(630), 40(810), 50(990) -->
+      <text x="90" y="322" fill="var(--muted)" font-size="12" text-anchor="middle">0</text>
+      <text x="270" y="322" fill="var(--muted)" font-size="12" text-anchor="middle">10</text>
+      <text x="450" y="322" fill="var(--muted)" font-size="12" text-anchor="middle">20</text>
+      <text x="630" y="322" fill="var(--muted)" font-size="12" text-anchor="middle">30</text>
+      <text x="810" y="322" fill="var(--muted)" font-size="12" text-anchor="middle">40</text>
+      <text x="990" y="322" fill="var(--muted)" font-size="12" text-anchor="middle">50 steps</text>
+      <text x="540" y="346" fill="var(--muted)" font-size="13" text-anchor="middle">Number of corrupted steps attempted by a cheating donor (k)</text>
+
+      <!-- Curve p = 0.05 -->
+      <polyline fill="none" stroke="var(--second)" stroke-width="3" points="90,300 180,250.2 270,211.7 360,181.9 450,158.9 540,141.0 630,127.2 720,116.5 810,108.3 900,101.9 990,96.9" />
+      <!-- Curve p = 0.10 -->
+      <polyline fill="none" stroke="var(--main)" stroke-width="3.5" points="90,300 180,209.9 270,156.7 360,125.3 450,106.7 540,95.8 630,89.3 720,85.5 810,83.2 900,81.9 990,81.1" />
+      <!-- Curve p = 0.20 -->
+      <polyline fill="none" stroke="var(--you)" stroke-width="3" points="90,300 180,152.1 270,103.6 360,87.7 450,82.5 540,80.8 630,80.3 720,80.1 810,80.0 900,80.0 990,80.0" />
+
+      <!-- Annotated milestone dots -->
+      <circle cx="288" cy="100.2" r="5" fill="var(--you)" />
+      <text x="276" y="96" fill="var(--ink)" font-size="12" font-weight="600" text-anchor="end">k=11 → 91% (p=20%)</text>
+
+      <circle cx="486" cy="101.7" r="5" fill="var(--main)" />
+      <text x="496" y="118" fill="var(--main)" font-size="12" font-weight="600">k=22 → 90% (p=10%)</text>
+
+      <circle cx="882" cy="82.1" r="5" fill="var(--main)" />
+      <text x="868" y="74" fill="var(--main)" font-size="12" font-weight="600" text-anchor="end">k=44 → 99% (p=10%)</text>
+
+      <circle cx="900" cy="101.9" r="5" fill="var(--second)" />
+      <text x="900" y="120" fill="var(--muted)" font-size="12" font-weight="600" text-anchor="middle">k=45 → 90% (p=5%)</text>
+    </svg>
+    <figcaption>Figure 3. Catch probability curve across spot-check audit rates. At a 10% spot-check rate, a persistent cheater faces a 90% detection probability within 22 steps and 99% within 44 steps, triggering immediate session ban and failover.</figcaption>
+  </figure>
+</div></section>
+
+<section class="band grey" id="failover"><div class="wrap">
+  <div class="split">
+    <h2>4. Failover protocol<br> &amp; generation fencing</h2>
+    <div class="text">
+      <p class="lead">Every inference session moves through a strict six-state forward lifecycle anchored by a durable client-side commit journal.</p>
+      <p>Tokens are never revealed to the caller until committed locally. When a donor crashes, stalls, or fails verification, monotonic generation counters fence off dead attempts so warm standbys can rebuild KV state cleanly.</p>
+    </div>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 280" role="img" aria-label="Six-state inference machine from Idle through Planned, Admitted, Provisional, Verified, Committed, and Reconciled, with a failover rewind loop incrementing generation.">
+      <!-- Top forward chain -->
+      <rect x="18" y="52" width="114" height="58" fill="var(--panel)" stroke="var(--rule)" stroke-width="1.5" />
+      <text x="75" y="86" fill="var(--ink)" font-size="14" font-weight="600" text-anchor="middle">Idle</text>
+
+      <line x1="132" y1="81" x2="156" y2="81" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="152,76 160,81 152,86" fill="var(--ink)" />
+
+      <rect x="160" y="52" width="128" height="58" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="224" y="78" fill="var(--ink)" font-size="14" font-weight="600" text-anchor="middle">Planned</text>
+      <text x="224" y="96" fill="var(--muted)" font-size="11" text-anchor="middle">Manifest + Tier check</text>
+
+      <line x1="288" y1="81" x2="312" y2="81" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="308,76 316,81 308,86" fill="var(--ink)" />
+
+      <rect x="316" y="52" width="134" height="58" fill="var(--second)" />
+      <text x="383" y="78" fill="var(--on-second)" font-size="14" font-weight="600" text-anchor="middle">Admitted</text>
+      <text x="383" y="96" fill="var(--on-second)" font-size="11" text-anchor="middle">KV reserved · g=0</text>
+
+      <line x1="450" y1="81" x2="474" y2="81" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="470,76 478,81 470,86" fill="var(--ink)" />
+
+      <rect x="478" y="52" width="134" height="58" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="545" y="78" fill="var(--ink)" font-size="14" font-weight="600" text-anchor="middle">Provisional</text>
+      <text x="545" y="96" fill="var(--muted)" font-size="11" text-anchor="middle">Forward in flight</text>
+
+      <line x1="612" y1="81" x2="636" y2="81" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="632,76 640,81 632,86" fill="var(--ink)" />
+
+      <rect x="640" y="52" width="128" height="58" fill="var(--panel)" stroke="var(--main)" stroke-width="2" />
+      <text x="704" y="78" fill="var(--ink)" font-size="14" font-weight="600" text-anchor="middle">Verified</text>
+      <text x="704" y="96" fill="var(--muted)" font-size="11" text-anchor="middle">Checks passed</text>
+
+      <line x1="768" y1="81" x2="792" y2="81" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="788,76 796,81 788,86" fill="var(--ink)" />
+
+      <rect x="796" y="52" width="132" height="58" fill="var(--main)" />
+      <text x="862" y="78" fill="var(--on-main)" font-size="14" font-weight="600" text-anchor="middle">Committed</text>
+      <text x="862" y="96" fill="var(--on-main)" font-size="11" text-anchor="middle">Journaled → Reveal</text>
+
+      <line x1="928" y1="81" x2="952" y2="81" stroke="var(--ink)" stroke-width="2" />
+      <polygon points="948,76 956,81 948,86" fill="var(--ink)" />
+
+      <rect x="956" y="52" width="106" height="58" fill="var(--you)" />
+      <text x="1009" y="78" fill="var(--on-you)" font-size="14" font-weight="600" text-anchor="middle">Reconciled</text>
+      <text x="1009" y="96" fill="var(--on-you)" font-size="11" text-anchor="middle">Advance KV</text>
+
+      <!-- Next token loop from Reconciled -> Provisional -->
+      <path d="M 1009 52 L 1009 22 L 545 22 L 545 48" fill="none" stroke="var(--main)" stroke-width="2" />
+      <polygon points="540,44 550,44 545,52" fill="var(--main)" />
+      <rect x="700" y="10" width="164" height="22" fill="var(--bg)" />
+      <text x="782" y="25" fill="var(--main)" font-size="12" font-weight="600" text-anchor="middle">Next token step (seq_pos++)</text>
+
+      <!-- Failover loop from Provisional / Verified back to Admitted -->
+      <path d="M 545 110 L 545 194 L 383 194 L 383 116" fill="none" stroke="var(--warn)" stroke-width="2.5" stroke-dasharray="6 4" />
+      <path d="M 704 110 L 704 194 L 545 194" fill="none" stroke="var(--warn)" stroke-width="2.5" stroke-dasharray="6 4" />
+      <polygon points="377,120 383,110 389,120" fill="var(--warn)" />
+
+      <rect x="394" y="176" width="322" height="68" fill="var(--bg)" stroke="var(--warn)" stroke-width="2" />
+      <text x="555" y="199" fill="var(--warn)" font-size="13" font-weight="600" text-anchor="middle">FAILOVER &amp; KV ROLLBACK</text>
+      <text x="555" y="218" fill="var(--ink)" font-size="12" text-anchor="middle">Ban failed peer · generation ← g + 1</text>
+      <text x="555" y="235" fill="var(--muted)" font-size="12" text-anchor="middle">Promote Standby · Replay committed prefix</text>
+    </svg>
+    <figcaption>Figure 4. Session state machine. Failover always rolls back to the last committed journal cursor and advances <code>generation</code>, preventing late responses from dead attempts from corrupting state.</figcaption>
+  </figure>
+
+  <div class="formula">
+    A_{p+1} = BLAKE3(A_p || p:u32 || l_start:u32 || l_end:u32)
+    <small><strong>Rolling KV anchor commitment:</strong> Starting from 32 zero bytes <code>A_0</code>, every appended token position <code>p</code> extends a rolling BLAKE3 digest bound to the stage's layer span <code>[l_start, l_end)</code>. A KV cursor rewind restores the anchor at the rewound cursor and increments <code>generation</code> so replayed frames at an identical cursor cannot collide with pre-rewind traffic.</small>
+  </div>
+
+  <div class="formula">
+    T_recover = T_detect + T_circuit + T_replay(N_commit) + T_step
+    <small><strong>Warm-standby recovery budget:</strong> Total recovery pause equals failure detection timeout <code>T_detect</code>, plus circuit activation <code>T_circuit</code> (near-zero when a warm standby already holds loaded weights and an open Tor stream), plus batched prefix prefill replay <code>T_replay(N_commit)</code> over the committed token count <code>N_commit</code>, plus one decode step <code>T_step</code>.</small>
+  </div>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th>Mechanism</th>
+          <th>Invariant Enforced</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Commit-before-reveal journal</strong></td>
+          <td><code>(committed_prefix, sampler_state, kv_anchors)</code> is flushed to local disk before streaming the token. On client crash, restart resumes without resampling committed tokens.</td>
+        </tr>
+        <tr>
+          <td><strong>Lexicographic fencing</strong></td>
+          <td>Every endpoint enforces strictly increasing <code>(generation, attempt_id)</code> tuples per <code>session_nonce</code>. Late packets from evicted peers are dropped silently.</td>
+        </tr>
+        <tr>
+          <td><strong>Zero-copy KV rewind</strong></td>
+          <td>Rewinding rejected speculative tail tokens resets logical KV pointers and anchors without reallocating or copying GPU memory buffers.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div></section>
+
+<section class="band" id="training-math"><div class="wrap">
+  <div class="split">
+    <h2>5. Distributed training<br> &amp; Byzantine math</h2>
+    <div class="text">
+      <p class="lead">Local-SGD (DiLoCo) compresses WAN communication by two orders of magnitude while norm clipping, trimmed averaging, and validation gating defend against malicious contributors.</p>
+      <p>Every training round pins its parent checkpoint, public dataset manifest, inner step count <code>H</code>, and optimizer configuration before workers start.</p>
+    </div>
+  </div>
+
+  <div class="formula">
+    θ_i^{(t, h+1)} = AdamW(θ_i^{(t, h)}, ∇L(θ_i^{(t, h)}; D_{i,h})) &nbsp;&nbsp; for h = 0, …, H − 1<br>
+    Δ_i^{(t)} = θ^{(t)} − θ_i^{(t, H)}<br>
+    e_i^{(t+1)} = Δ_i^{(t)} − Q^{-1}(Q(Δ_i^{(t)}))
+    <small><strong>Local inner loop &amp; compressed delta with error feedback:</strong> Worker (or pipeline group) <code>i</code> starts from pinned parent weights <code>θ^{(t)}</code> and executes <code>H</code> local AdamW steps (<code>H = 50–500</code>) on disjoint BLAKE3 dataset batches <code>D_{i,h}</code>. It computes outer pseudo-gradient <code>Δ_i^{(t)}</code>, compresses it with deterministic FP16 or INT8 blockwise quantization <code>Q</code> (carrying quantization residual <code>e_i</code> into the next round), and submits a signed hash commitment before opening the delta.</small>
+  </div>
+
+  <div class="formula">
+    g_k = (1 / (n − 2f)) · Σ_{j = f + 1}^{n − f} Δ_{(j), k} &nbsp;&nbsp;&nbsp; (requires n &gt;= 2f + 1)<br>
+    θ^{(t+1)} = OuterNesterov(θ^{(t)}, g)
+    <small><strong>Byzantine-robust coordinate-wise trimmed mean:</strong> After rejecting non-finite tensors and clipping or dropping updates exceeding norm (<code>c · median_norm</code>) or cosine thresholds, the aggregator sorts the <code>n</code> surviving updates per parameter coordinate <code>k</code>, discards the lowest <code>f</code> and highest <code>f</code> values, and averages the middle <code>n − 2f</code> values before applying outer Nesterov momentum. An honest majority (<code>n &gt;= 2f + 1</code>, with practical operational margin <code>n &gt;= 3f + 1</code>) prevents up to <code>f</code> colluding peers from biasing the aggregate.</small>
+  </div>
+
+  <div class="formula">
+    H_t = BLAKE3(H_{t-1} || M_data || step || H_cfg)
+    <small><strong>Deterministic checkpoint DAG:</strong> Once the candidate child checkpoint passes held-out evaluation loss gating on a pinned validation shard and random deterministic replay audits, it commits under digest <code>H_t</code> bound to parent digest <code>H_{t-1}</code>, dataset manifest root <code>M_data</code>, monotonic round index <code>step</code>, and hyperparameter hash <code>H_cfg</code>. Duplicate updates for an already-committed <code>(H_{t-1}, step)</code> are rejected idempotently.</small>
+  </div>
+
+  <figure class="diagram-box">
+    <svg viewBox="0 0 1080 310" role="img" aria-label="Dual chart showing WAN traffic reduction from Sync All-Reduce to DiLoCo INT8 on the left, and coordinate-wise trimmed mean discarding poisoned Byzantine outliers on the right.">
+      <!-- Left Panel: Communication Reduction -->
+      <rect x="16" y="18" width="510" height="274" fill="var(--bg)" stroke="var(--rule)" stroke-width="1.5" />
+      <text x="36" y="48" fill="var(--ink)" font-size="15" font-weight="600">WAN Bytes per 1,000 Steps (Relative Log Scale)</text>
+
+      <!-- Bars: x=196 baseline, max width 290 -->
+      <text x="36" y="96" fill="var(--ink)" font-size="13" font-weight="600">Sync All-Reduce</text>
+      <rect x="196" y="78" width="290" height="26" fill="var(--warn)" />
+      <text x="480" y="96" fill="var(--on-warn)" font-size="12" font-weight="600" text-anchor="end">1,000× (FP32 every step)</text>
+
+      <text x="36" y="146" fill="var(--ink)" font-size="13" font-weight="600">DiLoCo H=50 FP16</text>
+      <rect x="196" y="128" width="128" height="26" fill="var(--second)" />
+      <text x="332" y="146" fill="var(--ink)" font-size="12" font-weight="600">10× (100× less)</text>
+
+      <text x="36" y="196" fill="var(--ink)" font-size="13" font-weight="600">DiLoCo H=200 INT8</text>
+      <rect x="196" y="178" width="56" height="26" fill="var(--main)" />
+      <text x="260" y="196" fill="var(--ink)" font-size="12" font-weight="600">1.25× (800× less)</text>
+
+      <text x="36" y="246" fill="var(--ink)" font-size="13" font-weight="600">DiLoCo H=500 INT8</text>
+      <rect x="196" y="228" width="24" height="26" fill="var(--you)" />
+      <text x="228" y="246" fill="var(--main)" font-size="12" font-weight="600">0.5× (2,000× less)</text>
+
+      <!-- Right Panel: Trimmed Mean Visualization -->
+      <rect x="554" y="18" width="510" height="274" fill="var(--bg)" stroke="var(--rule)" stroke-width="1.5" />
+      <text x="574" y="48" fill="var(--ink)" font-size="15" font-weight="600">Coordinate-Wise Trimmed Mean (n = 9, f = 2)</text>
+
+      <!-- Number line -->
+      <line x1="584" y1="168" x2="1034" y2="168" stroke="var(--rule)" stroke-width="2" />
+
+      <!-- Kept shaded zone -->
+      <rect x="704" y="114" width="210" height="108" fill="var(--panel)" stroke="var(--main)" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="809" y="134" fill="var(--main)" font-size="12" font-weight="600" text-anchor="middle">KEPT WINDOW (n − 2f = 5)</text>
+
+      <!-- Poisoned left outliers (2) -->
+      <circle cx="606" cy="168" r="8" fill="var(--warn)" />
+      <circle cx="644" cy="168" r="8" fill="var(--warn)" />
+      <text x="625" y="200" fill="var(--warn)" font-size="11" font-weight="600" text-anchor="middle">Trimmed (f=2)</text>
+
+      <!-- Honest cluster (5) -->
+      <circle cx="732" cy="168" r="8" fill="var(--main)" />
+      <circle cx="766" cy="168" r="8" fill="var(--main)" />
+      <circle cx="806" cy="168" r="8" fill="var(--main)" />
+      <circle cx="848" cy="168" r="8" fill="var(--main)" />
+      <circle cx="886" cy="168" r="8" fill="var(--main)" />
+
+      <!-- Mean marker -->
+      <line x1="808" y1="146" x2="808" y2="212" stroke="var(--you)" stroke-width="3" />
+      <text x="808" y="246" fill="var(--ink)" font-size="13" font-weight="600" text-anchor="middle">Safe Aggregate g_k</text>
+      <text x="808" y="264" fill="var(--muted)" font-size="12" text-anchor="middle">Bounded inside honest range</text>
+
+      <!-- Poisoned right outliers (2) -->
+      <circle cx="964" cy="168" r="8" fill="var(--warn)" />
+      <circle cx="1012" cy="168" r="8" fill="var(--warn)" />
+      <text x="988" y="200" fill="var(--warn)" font-size="11" font-weight="600" text-anchor="middle">Trimmed (f=2)</text>
+    </svg>
+    <figcaption>Figure 5. Left: WAN communication reduction across inner-step intervals and quantization modes. Right: Coordinate-wise trimming strips adversarial tail updates before computing the outer Nesterov step.</figcaption>
+  </figure>
+</div></section>
+
+<section class="band dark" id="security-model"><div class="wrap">
+  <div class="split">
+    <h2>6. Security model,<br> attestation &amp; isolation</h2>
+    <div class="text">
+      <p class="lead">Permanent Underclass states its adversary assumptions explicitly so users and donors never rely on hidden trust boundaries.</p>
+      <p>Network anonymity, activation confidentiality, and donor host safety are enforced through separate, independently auditable mechanisms that fail closed on error.</p>
+    </div>
+  </div>
+
+  <div class="doc-table-wrap">
+    <table class="doc-table">
+      <thead>
+        <tr>
+          <th>Adversary Class</th>
+          <th>Assumed Capabilities</th>
+          <th>System Guarantee</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>A1 · Network / Censor</strong></td>
+          <td>Logs ISP traffic, blocks centralized model hubs, requires accounts, injects DNS replies.</td>
+          <td><strong>Defended:</strong> Tor v3 onion circuits, pinned Ed25519 keys, content-addressed P2P BLAKE3 shards, no clearnet or external DNS.</td>
+        </tr>
+        <tr>
+          <td><strong>A2 · Byzantine Donor</strong></td>
+          <td>Returns corrupted tensors, drops mid-stream, sends poisoned training deltas, or sends memory-bomb frames.</td>
+          <td><strong>Defended:</strong> Header-first framing, exact/spot-check verification, journaled failover, trimmed training aggregation, and host sandboxing.</td>
+        </tr>
+        <tr>
+          <td><strong>A3 · Curious Route Operators</strong></td>
+          <td>Logs every activation, router index, and session frame passing through their nodes to invert prompts.</td>
+          <td><strong>Tier-dependent:</strong> Tier 0 hides IP identity only (early activations remain invertible). Tier 1 defends content inside dual-attested confidential hardware and fails closed if unavailable.</td>
+        </tr>
+        <tr>
+          <td><strong>A4 · Global Passive / Compromised OS</strong></td>
+          <td>Correlates timing across both ends of Tor circuits globally, or compromises the user's own operating system.</td>
+          <td><strong>Explicit non-goal:</strong> Outside the threat boundary of Tor onion routing and client-side software.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="formula">
+    Quote_bind = Sign_HW(Measurement_CPU || Measurement_GPU || PK_ephemeral || nonce_client)
+    <small><strong>Tier 1 dual hardware attestation:</strong> Confidential compute donors present both a CPU enclave quote (AMD SEV-SNP or Intel TDX) and a confidential GPU attestation quote (SPDM). Both hardware signatures bind verified firmware and worker image measurements to an ephemeral X25519 public key <code>PK_ephemeral</code> generated strictly inside the enclave and fresh client nonce <code>nonce_client</code>. Clients encrypt activations and KV state directly to <code>PK_ephemeral</code> and refuse the request locally if any quote check fails—never silently downgrading to Tier 0.</small>
+  </div>
+
+  <div class="cols three">
+    <div>
+      <h3>Network namespace lock</h3>
+      <p>Every donor worker launches inside an empty OS network namespace with no sockets, routing tables, or DNS resolvers. Only the outer control daemon opens Tor onion circuits and holds long-term peer keys.</p>
+    </div>
+    <div>
+      <h3>Read-only verified mounts</h3>
+      <p>Landlock and OS mount rules expose only the BLAKE3-verified <code>safetensors</code> shard directory as read-only. Arbitrary user code uploads, custom dynamic kernels, and Python <code>pickle</code> files are rejected before load.</p>
+    </div>
+    <div>
+      <h3>Syscall &amp; resource bounds</h3>
+      <p>A strict <code>seccomp</code> syscall allowlist, closed tensor operation table, and hard memory, VRAM, CPU, and wall-clock caps ensure any anomalous worker is terminated immediately by its supervisor.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="next"><div class="wrap"><h2>Explore the live codebase docs</h2><a class="button" href="docs.html">Open Developer Docs</a></div></section>
+</main>
+<footer><div class="wrap"><a class="logo" href="index.html">permanent underclass</a><nav aria-label="Footer"><a href="how-it-works.html">How it works</a><a href="privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="technical.html">Technical</a><a href="docs.html">Docs</a><a href="progress.html">Progress</a><a href="contribute.html">Contribute</a><a href="https://github.com/The-Permanent-Underclass/permanentunderclass">GitHub</a></nav><a href="mailto:support@permanentunderclass.me">support@permanentunderclass.me</a><a href="#top">Back to top</a></div></footer>
+</body>
+</html>

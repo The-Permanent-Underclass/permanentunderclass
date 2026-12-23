@@ -45,7 +45,7 @@ p { max-width:64ch; }
 .logo { color:var(--ink); border-color:var(--main) !important; font-weight:600; text-decoration:none; align-self:center; line-height:1.15; margin-block:.9rem; }
 .logo::before { content:""; display:block; height:11px; margin-bottom:.3rem; background:linear-gradient(var(--main) 0 1px,transparent 1px 4px,var(--main) 4px 6px,transparent 6px 8px,var(--main) 8px 11px); }
 .masthead nav { display:flex; flex-wrap:wrap; }
-.masthead nav a { text-decoration:none; padding:1.05rem 1rem; border-bottom:4px solid transparent; }
+.masthead nav a { text-decoration:none; padding:1.05rem .78rem; border-bottom:4px solid transparent; font-size:1.02rem; white-space:nowrap; }
 .masthead nav a:last-child { margin-right:-1rem; }
 .masthead nav a:hover { background:var(--rule); color:var(--ink); }
 .masthead nav a[aria-current] { border-color:var(--main); color:var(--main); }
@@ -78,11 +78,11 @@ p { max-width:64ch; }
 .intro.short { padding-bottom:clamp(3rem,6vw,5.5rem); }
 .intro .text { align-self:end; }
 
-.steps { margin-top:clamp(2.5rem,5vw,4rem); }
-.steps li { counter-increment:s; } .steps { counter-reset:s; }
-.steps h3 { font-size:1.75rem; font-weight:400; letter-spacing:-.01em; }
-.steps h3::before { content:counter(s) ". "; }
-.steps p { margin-top:.75rem; }
+.steps { margin-top:clamp(2rem,4vw,3rem); }
+.steps li { padding-block:1.85rem; border-top:1px solid var(--rule); cursor:pointer; }
+.steps li:last-child { border-bottom:1px solid var(--rule); }
+.steps h3 { font-size:clamp(1.5rem,2.2cqw,2.1rem); font-weight:400; letter-spacing:-.015em; line-height:1.2; }
+.steps p { margin-top:.65rem; }
 
 .lab { display:grid; grid-template-columns:1fr 1.15fr; gap:3rem 5rem; align-items:start; }
 .lab article > * + * { margin-top:1.35rem; }
@@ -134,7 +134,7 @@ canvas { display:block; width:100%; height:100%; }
 .share { margin-top:175svh; min-height:100svh; display:grid; align-content:center; padding-block:0; background:none; } .share .duo { grid-template-columns:minmax(0,.56fr) 1fr; }
 .run { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); gap:clamp(2rem,5vw,5rem); margin-left:calc((100cqw - min(100cqw - 3rem,80rem)) / -2); margin-top:clamp(2.5rem,5vw,4rem); }
 .rig { position:sticky; top:0; height:100svh; }
-.steps { margin:0; } .steps li { min-height:88svh; display:grid; align-content:center; } .steps h3 { font-size:clamp(1.75rem,2.6cqw,2.5rem); font-weight:300; line-height:1.12; }
+.steps { margin:0; align-self:center; } .steps li { min-height:0; display:block; }
 .scene { height:100%; }
 .now { position:absolute; min-height:4rem; inset:auto 0 0; display:flex; justify-content:center; align-items:stretch; gap:clamp(1rem,1.8vw,2rem); padding:0 1.5rem; background:var(--desk); color:#d0e2ff; font-size:1rem; line-height:1.25; }
 .now p { white-space:nowrap; align-self:center; font-weight:600; color:#fff; } .jobs { display:flex; } .now button { font:600 1rem/1.25 "IBM Plex Sans",Arial,sans-serif; color:#fff; background:none; border:0; border-inline:1px solid var(--bg); margin-left:-1px; padding:1.15rem 1.15rem; cursor:pointer; }
@@ -240,12 +240,14 @@ main { container-type:normal; } main > section { container-type:inline-size; } .
 .scale i { display:block; height:4.5rem; background:repeating-linear-gradient(to bottom,var(--case2) 0 .35rem,transparent .35rem .5rem); } .scale .gpu i { background:var(--ink); }
 .w527 { width:100%; } .w346 { width:65.65%; } .w24 { width:4.55%; }
 
-/* How it works: shorter steps, and numbers that jump to each one. */
-.run { container-type:inline-size; } .run { grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); }
-.rig { top:calc(var(--mast) + var(--local)); height:calc(100svh - var(--mast) - var(--local)); display:flex; flex-direction:column; background:var(--bg); }
-.rig .scene { flex:1; min-height:0; height:auto; padding:clamp(1rem,3vh,2rem) 1.5rem; }
-.dots { display:flex; background:var(--desk); } .dots li { flex:1; } .dots a { display:block; text-align:center; line-height:3.25rem; color:#fff; text-decoration:none; font-weight:600; } .dots a:hover { background:#001d6c; } .dots a[aria-current] { background:#fff; color:#0043ce; } .dots a:focus-visible { outline:3px solid #fff; outline-offset:-6px; box-shadow:none; }
-.steps li { min-height:64svh; transition:opacity .3s; scroll-margin-top:calc(var(--mast) + var(--local) - 8svh); } .js .steps li:not(.on) { opacity:.55; }
+/* How it works: compact steps, descriptive stage switcher, zero excess whitespace. */
+.run { container-type:inline-size; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); align-items:start; }
+.rig { top:calc(var(--mast) + var(--local) + 1rem); height:min(36rem,calc(100svh - var(--mast) - var(--local) - 2rem)); display:flex; flex-direction:column; background:var(--bg); }
+.rig .scene { flex:1; min-height:0; height:auto; padding:clamp(1rem,2.5vh,1.75rem) 1.25rem; }
+.dots { display:flex; background:var(--desk); } .dots li { flex:1; } .dots a { display:block; text-align:center; line-height:3rem; color:#fff; text-decoration:none; font-weight:600; font-size:.9rem; padding-inline:.35rem; } .dots a:hover { background:#001d6c; } .dots a[aria-current] { background:#fff; color:#0043ce; } .dots a:focus-visible { outline:3px solid #fff; outline-offset:-6px; box-shadow:none; }
+.steps li { min-height:0; padding:1.75rem 1.25rem; border-left:4px solid transparent; transition:opacity .25s, border-color .25s, background-color .25s; scroll-margin-top:calc(var(--mast) + var(--local) + 1.5rem); }
+.js .steps li:not(.on) { opacity:.62; }
+.js .steps li.on { opacity:1; border-left-color:var(--main); background:var(--panel); }
 
 /* The striped lettering, held still. */
 .plates { display:grid; grid-template-columns:.95fr 1.25fr 1.05fr; gap:1.25rem; align-items:start; } .plates.n2 { grid-template-columns:1.3fr 1fr; } .reach .plates { grid-template-columns:1fr; gap:1px; }
@@ -266,13 +268,13 @@ footer nav a:not(:hover) { text-decoration:none; }
   .local a { padding-inline:.9rem; } .local a:first-child { margin-left:-.9rem; }
   .show { height:calc(100svh - var(--mast)); min-height:36rem; } .show .scene { padding:1rem; } .show .now { flex-direction:row; padding:0; } .show .now p { display:none; } .show .jobs { flex:1; }
   .share .duo { grid-template-columns:minmax(0,1fr); } .band.share { padding-bottom:clamp(4rem,8vw,7.5rem); }
-  .run { grid-template-columns:minmax(0,1fr); } .rig { height:50svh; } .dots a { line-height:2.5rem; } .steps li { display:block; min-height:46svh; padding-block:0 2rem; } .rig .scene { padding:.75rem 1rem; }
+  .run { grid-template-columns:minmax(0,1fr); } .rig { height:24rem; position:sticky; top:calc(var(--mast) + var(--local)); } .dots a { line-height:2.5rem; font-size:.82rem; } .steps li { display:block; min-height:0; padding:1.35rem 1.25rem; } .rig .scene { padding:.75rem 1rem; }
   .plates,.plates.n2 { gap:.5rem; } .plates:not(.bare) { grid-template-columns:1fr; } .plates:not(.bare) span { font-size:2.25rem; padding-top:.7em; }
   footer .wrap a:last-child { margin-left:0; }
 }
 @media (prefers-reduced-motion:reduce) { @view-transition { navigation:none; } .steps li,.local a { transition:none; } }
 
-/* Progress board */
+/* Progress board, Tier cards, Architecture/Technical docs, and Copyable Agent Prompt */
 .board-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(11rem,1fr)); gap:1px; background:var(--rule); border:1px solid var(--rule); margin-top:2rem; }
 .board-stats div { background:var(--bg); padding:1.5rem 1.75rem; }
 .stat-val { display:block; font-size:clamp(2rem,3.4vw,2.8rem); font-weight:300; color:var(--ink); line-height:1.1; }
@@ -284,3 +286,58 @@ footer nav a:not(:hover) { text-decoration:none; }
 .board-meta { font-size:.9rem; color:var(--muted); white-space:nowrap; }
 .pill { display:inline-block; font-size:.8rem; font-weight:600; padding:.15rem .55rem; background:var(--panel); border:1px solid var(--rule); color:var(--ink); margin-right:.35rem; }
 .pill-gfi { border-color:var(--main); color:var(--main); }
+
+/* Tier comparison visual cards */
+.tier-grid { display:grid; grid-template-columns:1fr 1fr; gap:1.5rem; margin-top:2.5rem; }
+.tier-card { border:1px solid var(--rule); background:var(--panel); display:flex; flex-direction:column; }
+.tier-head { padding:1.75rem 2rem; background:var(--main); color:var(--on-main); }
+.tier-card.t1 .tier-head { background:var(--scr); color:#ffffff; }
+.tier-badge { display:inline-block; font-size:.82rem; font-weight:600; letter-spacing:.06em; text-transform:uppercase; padding:.2rem .6rem; border:1px solid currentColor; margin-bottom:.85rem; opacity:.9; }
+.tier-head h3 { color:inherit; font-size:1.75rem; font-weight:400; }
+.tier-head p { color:inherit; opacity:.9; margin-top:.45rem; font-size:1rem; }
+.tier-body { padding:1.75rem 2rem 2rem; display:grid; gap:1.1rem; }
+.tier-row { display:grid; grid-template-columns:10.5rem 1fr; gap:1rem; padding-top:.9rem; border-top:1px solid var(--rule); font-size:1rem; }
+.tier-row:first-child { border-top:0; padding-top:0; }
+.tier-row dt { font-weight:600; color:var(--ink); }
+.tier-row dd { font-size:1rem; font-weight:400; color:var(--body); }
+
+/* Clean technical tables, formula boxes, code blocks, and diagrams */
+.doc-table-wrap { overflow-x:auto; margin-top:2rem; border:1px solid var(--rule); }
+.doc-table { width:100%; border-collapse:collapse; font-size:.98rem; text-align:left; }
+.doc-table th, .doc-table td { padding:.9rem 1.15rem; border-bottom:1px solid var(--rule); vertical-align:top; }
+.doc-table th { background:var(--panel); color:var(--ink); font-weight:600; white-space:nowrap; }
+.doc-table tr:last-child td { border-bottom:0; }
+.formula { margin-top:1.5rem; padding:1.25rem 1.5rem; background:var(--panel); border-left:4px solid var(--main); font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.98rem; color:var(--ink); overflow-x:auto; }
+.formula small { display:block; margin-top:.55rem; font-family:"IBM Plex Sans",Arial,sans-serif; font-size:.92rem; color:var(--muted); }
+.diagram-box { margin-top:2.25rem; padding:1.75rem; background:var(--panel); border:1px solid var(--rule); }
+.grey .diagram-box { background:var(--bg); }
+.diagram-box figcaption { margin-top:1rem; font-size:.95rem; color:var(--muted); }
+pre.codeblock { margin-top:1.25rem; padding:1.35rem 1.5rem; background:var(--scr); color:#e5f0ff; font:400 .92rem/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; overflow-x:auto; white-space:pre-wrap; word-break:break-word; }
+
+/* Copyable agent prompt box */
+.prompt-box { margin-top:2rem; border:1px solid var(--main); background:var(--bg); }
+.prompt-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.75rem; padding:.85rem 1.25rem; background:var(--panel); border-bottom:1px solid var(--rule); }
+.prompt-bar strong { color:var(--ink); font-size:1rem; }
+.copy-btn { font:600 .92rem/1 "IBM Plex Sans",Arial,sans-serif; background:var(--main); color:var(--on-main); border:0; padding:.6rem 1.1rem; cursor:pointer; }
+.copy-btn:hover { background:var(--main-top); color:#111; }
+.copy-btn.copied { background:var(--you); color:var(--on-you); }
+.prompt-box pre { margin:0; padding:1.35rem 1.5rem; background:var(--bg); color:var(--ink); font:400 .95rem/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; white-space:pre-wrap; overflow-x:auto; }
+
+/* Step cards for Contribute */
+.guide-steps { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1px; background:var(--rule); border:1px solid var(--rule); margin-top:2.25rem; }
+.guide-steps li { background:var(--bg); padding:2rem; }
+.guide-steps .step-kicker { display:inline-block; font-size:.82rem; font-weight:600; letter-spacing:.05em; text-transform:uppercase; color:var(--main); margin-bottom:.65rem; }
+.guide-steps h3 { font-size:1.35rem; margin-bottom:.65rem; }
+.guide-steps pre.codeblock { font-size:.85rem; padding:.9rem 1rem; margin-top:.9rem; }
+
+/* Callout / Hero button row */
+.cta-row { display:flex; flex-wrap:wrap; gap:1rem; margin-top:1.75rem; }
+.button.ghost { background:none; color:var(--ink); border:2px solid var(--ink); padding:.85rem 1.6rem; }
+.mint .button.ghost { color:var(--on-main); border-color:var(--on-main); background:none; }
+.button.ghost:hover { background:var(--ink); color:var(--bg); }
+.mint .button.ghost:hover { background:var(--on-main); color:var(--main); }
+
+@media (max-width:56rem) {
+  .tier-grid, .guide-steps { grid-template-columns:1fr; }
+  .tier-row { grid-template-columns:1fr; gap:.25rem; }
+}
